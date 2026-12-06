@@ -19,8 +19,8 @@ from functools import lru_cache
 from pathlib import Path
 from contextvars import ContextVar
 from threading import RLock
-from types import SimpleNamespace
-from typing import Any
+from types import GenericAlias, SimpleNamespace, UnionType
+from typing import Any, Tuple, Union, get_args, get_origin
 from .cache_integrity import _mkdir_durable, atomic_write_bytes
 from .source_dependencies import callable_sources, source_dependencies
 from .compile_options import clear_options_cache, resolve_compile_options
@@ -2248,6 +2248,78 @@ def _load_cute_compile_from_disk(cache_key: str):
     return _read_cute_object(cache_key)
 
 
+_REWRITE_UNION_TYPE = UnionType is not Union
+
+
+def _normalize_aot_annotation(annotation: Any) -> Any:
+    """Rewrite PEP 604 Optional and fixed-arity PEP 585 tuple annotations for CUTLASS DSL 4.9.0.
+
+    nvidia-cutlass-dsl 4.9.0 replaces pickle.loads with a restricted unpickler
+    in cutlass.cute.export.export that accepts typing.Optional[leaf] and
+    fixed-arity typing.Tuple[leaf, ...] via _operator.getitem, but rejects
+    Python <3.14 PEP 604 UnionType (_functools.reduce) and PEP 585 tuple[...]
+    (types.GenericAlias). Annotations outside the 4.9.0 allowlist (non-Optional
+    unions, nested Optional/Tuple combinations, variadic Tuple[T, ...], or
+    list[T]) cannot be rescued by spelling alone.
+    """
+    if _REWRITE_UNION_TYPE and isinstance(annotation, UnionType):
+        normalized_args = tuple(
+            _normalize_aot_annotation(arg) for arg in annotation.__args__
+        )
+        return Union[normalized_args]
+    origin = get_origin(annotation)
+    if origin is Union:
+        raw_args = get_args(annotation)
+        normalized_args = tuple(_normalize_aot_annotation(arg) for arg in raw_args)
+        if any(a is not b for a, b in zip(normalized_args, raw_args)):
+            return Union[normalized_args]
+        return annotation
+    if origin is tuple:
+        raw_args = get_args(annotation)
+        normalized_args = tuple(_normalize_aot_annotation(arg) for arg in raw_args)
+        if isinstance(annotation, GenericAlias) or any(
+            a is not b for a, b in zip(normalized_args, raw_args)
+        ):
+            return Tuple[()] if not normalized_args else Tuple[normalized_args]
+        return annotation
+    return annotation
+
+
+def _normalize_aot_signature(signature: inspect.Signature) -> inspect.Signature:
+    changed = False
+    params = []
+    for param in signature.parameters.values():
+        normalized_ann = _normalize_aot_annotation(param.annotation)
+        if normalized_ann is not param.annotation:
+            changed = True
+            params.append(param.replace(annotation=normalized_ann))
+        else:
+            params.append(param)
+    normalized_return = _normalize_aot_annotation(signature.return_annotation)
+    if normalized_return is not signature.return_annotation:
+        changed = True
+    if not changed:
+        return signature
+    return signature.replace(parameters=params, return_annotation=normalized_return)
+
+
+def _dump_compiled_object(compiled: Any, prefix: str) -> bytes:
+    # _store_cute_compile_to_disk runs on a freshly compiled object before it
+    # is published to _MEMORY_CACHE, so temporarily swapping signature is
+    # single-owner and restored in finally.
+    execution_args = getattr(compiled, "execution_args", None)
+    original_signature = getattr(execution_args, "signature", None)
+    if isinstance(original_signature, inspect.Signature):
+        normalized_signature = _normalize_aot_signature(original_signature)
+        if normalized_signature is not original_signature:
+            execution_args.signature = normalized_signature
+            try:
+                return compiled.dump_to_object(prefix)
+            finally:
+                execution_args.signature = original_signature
+    return compiled.dump_to_object(prefix)
+
+
 def _store_cute_compile_to_disk(
     cache_key: str,
     compiled: Any,
@@ -2259,7 +2331,7 @@ def _store_cute_compile_to_disk(
         return
 
     object_path = _cache_object_path(cache_key)
-    object_bytes = compiled.dump_to_object(_cache_prefix(cache_key))
+    object_bytes = _dump_compiled_object(compiled, _cache_prefix(cache_key))
     atomic_write_bytes(object_path, object_bytes)
 
 

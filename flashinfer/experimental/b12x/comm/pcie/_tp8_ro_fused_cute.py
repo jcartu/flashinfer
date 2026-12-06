@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64, Uint32
@@ -345,7 +346,7 @@ class _TP8RoMix7168Launch:
         eps: Float32,
         oeps: Float32,
         eager_slot: Int32,
-        stream: object,
+        stream: cuda.CUstream,
     ):
         self.kernel(
             peer_ptrs,
@@ -881,7 +882,7 @@ class _TP8RoNorm3584Launch:
         plain_capacity_packs: Int64,
         eps: Float32,
         eager_slot: Int32,
-        stream: object,
+        stream: cuda.CUstream,
     ):
         self.kernel(
             peer_ptrs,
@@ -1093,7 +1094,7 @@ class _TP8RoResNorm7168Launch:
         nout_s: Int64,
         eps: Float32,
         eager_slot: Int32,
-        stream: object,
+        stream: cuda.CUstream,
     ):
         self.kernel(
             peer_ptrs,

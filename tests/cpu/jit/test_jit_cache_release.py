@@ -284,3 +284,64 @@ def test_release_pr_dry_run_watches_shared_workflow():
     paths = release.get("on", release.get(True))["pull_request"]["paths"]
 
     assert ".github/workflows/release-build.yml" in paths
+
+
+@pytest.mark.cpu_only
+def test_dependency_policy_validates_optional_upper_bounds(cuda_config_module):
+    config = json.loads((REPO_ROOT / "ci" / "cuda-versions.json").read_text())
+    dsl = config["dependency_policy"]["nvidia-cutlass-dsl"]
+    assert dsl["provider_build_specifier"] == ">=4.8.0,<4.9.0"
+    assert dsl["cuda_extra_specifier"] == ">=4.8.0,<4.9.0"
+    cuda_config_module.validate_cuda_config(config, REPO_ROOT)
+
+    # Inclusive `<=` upper bound and PEP 440 final-release `<` prerelease exclusion.
+    assert cuda_config_module._satisfies_upper_bound("4.8.0", "<=", "4.8.0") is True
+    assert cuda_config_module._satisfies_upper_bound("4.8.1", "<=", "4.8.0") is False
+    assert cuda_config_module._satisfies_upper_bound("4.9.0rc1", "<", "4.9.0") is False
+    assert cuda_config_module._satisfies_upper_bound("4.9.0rc1", "<=", "4.9.0") is True
+
+    bad_exact_upper = deepcopy(config)
+    bad_exact_upper["dependency_policy"]["nvidia-cutlass-dsl"]["ci_image_specifier"] = (
+        "==4.8.0,<4.9.0"
+    )
+    with pytest.raises(
+        cuda_config_module.ConfigError, match="must not declare an upper bound"
+    ):
+        cuda_config_module.validate_cuda_config(bad_exact_upper, REPO_ROOT)
+
+    for bad_spec in (">=4.9.0,<4.8.0", ">=4.9.0,<4.9.0", ">=4.9.0rc1,<4.9.0"):
+        bad_range = deepcopy(config)
+        bad_range["dependency_policy"]["nvidia-cutlass-dsl"]["cuda_extra_specifier"] = (
+            bad_spec
+        )
+        with pytest.raises(
+            cuda_config_module.ConfigError, match="non-empty version range"
+        ):
+            cuda_config_module.validate_cuda_config(bad_range, REPO_ROOT)
+
+    for bad_ci in ("==4.9.0", "==4.9.0rc1"):
+        bad_ci_ceiling = deepcopy(config)
+        bad_ci_ceiling["dependency_policy"]["nvidia-cutlass-dsl"][
+            "ci_image_specifier"
+        ] = bad_ci
+        with pytest.raises(
+            cuda_config_module.ConfigError, match="must satisfy .* upper bound <4.9.0"
+        ):
+            cuda_config_module.validate_cuda_config(bad_ci_ceiling, REPO_ROOT)
+
+    for provider_spec, extra_spec in (
+        (">=4.8.0,<4.9.0", ">=4.8.0,<=4.9.0"),
+        (">=4.8.0,<4.9.0", ">=4.8.0"),
+        (">=4.8.0,<4.10.0", ">=4.8.0,<4.9.0"),
+    ):
+        bad_mismatch = deepcopy(config)
+        bad_mismatch["dependency_policy"]["nvidia-cutlass-dsl"][
+            "provider_build_specifier"
+        ] = provider_spec
+        bad_mismatch["dependency_policy"]["nvidia-cutlass-dsl"][
+            "cuda_extra_specifier"
+        ] = extra_spec
+        with pytest.raises(
+            cuda_config_module.ConfigError, match="must share the same upper bound"
+        ):
+            cuda_config_module.validate_cuda_config(bad_mismatch, REPO_ROOT)

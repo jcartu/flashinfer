@@ -22,7 +22,8 @@ DEPENDENCY_VERSION_PATTERN = re.compile(
     r"^(?P<release>[0-9]+(?:\.[0-9]+)*)(?:(?P<phase>a|b|rc)(?P<serial>[0-9]+))?$"
 )
 DEPENDENCY_SPECIFIER_PATTERN = re.compile(
-    r"^(?P<operator>==|>=)(?P<version>[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?)$"
+    r"^(?P<operator>==|>=)(?P<version>[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?)"
+    r"(?:,(?P<upper_operator><|<=)(?P<upper_version>[0-9]+(?:\.[0-9]+)*(?:(?:a|b|rc)[0-9]+)?))?$"
 )
 DEPENDENCY_EXTRA_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 CUDA_MAJOR_PATTERN = re.compile(r"^[0-9]+$")
@@ -130,6 +131,23 @@ def _version_key(version: str) -> tuple[int, ...]:
     return (*release, phase_rank, serial)
 
 
+_FINAL_PHASE_RANK = 3
+
+
+def _satisfies_upper_bound(
+    candidate: str, upper_operator: str, upper_version: str
+) -> bool:
+    candidate_key = _version_key(candidate)
+    upper_key = _version_key(upper_version)
+    if upper_operator == "<":
+        # Per PEP 440, `<X.Y.Z` on a final release excludes prereleases of X.Y.Z.
+        # _version_key returns (*release, phase_rank, serial), so [-2] is phase_rank.
+        if upper_key[-2] == _FINAL_PHASE_RANK and candidate_key[:-2] == upper_key[:-2]:
+            return False
+        return candidate_key < upper_key
+    return candidate_key <= upper_key
+
+
 def _toml_string_arrays(path: Path, section: str) -> dict[str, list[str]]:
     """Read the simple string arrays used by a pyproject table."""
     values: dict[str, list[str]] = {}
@@ -210,6 +228,7 @@ def _validate_dependency_policy(
             )
 
         versions = {}
+        upper_bounds: dict[str, tuple[str, str] | None] = {}
         expected_operators = {
             "provider_build_specifier": ">=",
             "cuda_extra_specifier": ">=",
@@ -226,7 +245,24 @@ def _validate_dependency_policy(
                     f"{context}.{field} must use {expected_operator!r}, "
                     f"got {specifier!r}"
                 )
-            versions[field] = match.group("version")
+            version = match.group("version")
+            upper_operator = match.group("upper_operator")
+            upper_version = match.group("upper_version")
+            if upper_version is not None:
+                if expected_operator == "==":
+                    raise ConfigError(
+                        f"{context}.{field} must not declare an upper bound: "
+                        f"{specifier!r}"
+                    )
+                if not _satisfies_upper_bound(version, upper_operator, upper_version):
+                    raise ConfigError(
+                        f"{context}.{field} must define a non-empty version range: "
+                        f"{specifier!r}"
+                    )
+            versions[field] = version
+            upper_bounds[field] = (
+                None if upper_version is None else (upper_operator, upper_version)
+            )
         if _version_key(versions["provider_build_specifier"]) > _version_key(
             versions["cuda_extra_specifier"]
         ):
@@ -234,12 +270,35 @@ def _validate_dependency_policy(
                 f"{context}.provider_build_specifier must not exceed "
                 f"{context}.cuda_extra_specifier"
             )
-        if _version_key(versions["ci_image_specifier"]) < _version_key(
-            versions["cuda_extra_specifier"]
-        ):
+        provider_upper = upper_bounds["provider_build_specifier"]
+        extra_upper = upper_bounds["cuda_extra_specifier"]
+        provider_upper_key = (
+            None
+            if provider_upper is None
+            else (provider_upper[0], _version_key(provider_upper[1]))
+        )
+        extra_upper_key = (
+            None
+            if extra_upper is None
+            else (extra_upper[0], _version_key(extra_upper[1]))
+        )
+        if provider_upper_key != extra_upper_key:
+            raise ConfigError(
+                f"{context}.provider_build_specifier and "
+                f"{context}.cuda_extra_specifier must share the same upper bound"
+            )
+        ci_version = versions["ci_image_specifier"]
+        if _version_key(ci_version) < _version_key(versions["cuda_extra_specifier"]):
             raise ConfigError(
                 f"{context}.ci_image_specifier must satisfy the CUDA-extra specifier"
             )
+        if extra_upper is not None:
+            upper_operator, upper_version = extra_upper
+            if not _satisfies_upper_bound(ci_version, upper_operator, upper_version):
+                raise ConfigError(
+                    f"{context}.ci_image_specifier must satisfy cuda_extra_specifier "
+                    f"upper bound {upper_operator}{upper_version}"
+                )
 
         extras_by_major = _mapping(
             dependency["cuda_major_extras"], f"{context}.cuda_major_extras"
