@@ -411,13 +411,18 @@ def _prepare_trial(
     requirement = obligation.request.collective
     contract = obligation.request.plan.contract
     job._phase = "preparing candidates"
-    if ledger is not None:
+    if ledger is not None and index not in ledger.precompiled:
         ledger.note_precompiled(
             index,
             obligation.programs.get(contract.config_payload(config), frozenset()),
         )
-    programs = yield from job._compile(obligation, config, required=True)
-    yield from job._wait_programs(programs, obligation)
+    compile_started = time.perf_counter()
+    try:
+        programs = yield from job._compile(obligation, config, required=True)
+        yield from job._wait_programs(programs, obligation)
+    finally:
+        if ledger is not None:
+            ledger.add_phase("compile", time.perf_counter() - compile_started)
     compile_assignment = obligation.configuration.space.compile_assignment(assignment)
     previous = obligation.compile_assignments.setdefault(compile_assignment, programs)
     if previous != programs:
@@ -596,17 +601,39 @@ def race(job, obligation, *, bucket=None):
         _same(peers, "indices")
 
     try:
+        if (
+            job.session.compile_workers > 0
+            and not job.session.cache_only
+            and not job.session._stop.is_set()
+        ):
+            compile_started = time.perf_counter()
+            try:
+                for index, (_, config) in enumerate(obligation.candidates):
+                    if job.session._stop.is_set():
+                        break
+                    ledger.note_precompiled(
+                        index,
+                        obligation.programs.get(
+                            contract.config_payload(config),
+                            frozenset(),
+                        ),
+                    )
+                    yield from job._compile(obligation, config, required=False)
+            finally:
+                ledger.add_phase("compile", time.perf_counter() - compile_started)
         for index, (assignment, config) in enumerate(obligation.candidates):
+            compile_before = ledger.phase_seconds.get("compile", 0.0)
             trial_started = time.perf_counter()
             trial = yield from _prepare_trial(
                 job, obligation, index, assignment, config, live, ledger=ledger
             )
+            compile_delta = ledger.phase_seconds.get("compile", 0.0) - compile_before
             repetitions = trial.call.benchmark_repetitions
             job._candidates_prepared += 1
             job._batch_index += 1
             ledger.prepared(
                 trial,
-                seconds=time.perf_counter() - trial_started,
+                seconds=max(0.0, time.perf_counter() - trial_started - compile_delta),
                 batch=job._batch_index,
             )
             trials = ([] if champion is None else [champion]) + [trial]

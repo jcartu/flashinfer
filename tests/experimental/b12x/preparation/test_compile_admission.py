@@ -230,3 +230,115 @@ def test_program_key_metadata_is_not_an_executable_dependency():
 
     with pytest.raises(TypeError):
         load_programs(ProgramBundle((ProgramKey("cute", "metadata-only"),)))
+
+
+def test_discovery_progresses_with_bounded_slot_while_required_compiles_run(
+    monkeypatch,
+):
+    class DispatchWorkers:
+        def __init__(self, **kwargs):
+            self._pool = tuple(
+                SimpleNamespace(pid=index + 1, exitcode=None)
+                for index in range(kwargs["processes"])
+            )
+            self.calls = []
+
+        def apply_async(self, function, args, callback, error_callback):
+            self.calls.append((function, args, callback, error_callback))
+
+        def close(self):
+            pass
+
+        def terminate(self):
+            pass
+
+        def join(self):
+            pass
+
+    def make_pool(limit):
+        workers = DispatchWorkers(processes=limit)
+        context = SimpleNamespace(
+            Array=lambda kind, values: Activity(values),
+            Pool=lambda **kwargs: workers,
+        )
+        monkeypatch.setattr(
+            compile_pool.multiprocessing, "get_context", lambda kind: context
+        )
+        engine = CompilePool(
+            device_ordinal=0,
+            compute_capability=(12, 0),
+            device_uuid="synthetic-device",
+            product_name="synthetic-gpu",
+            sm_count=1,
+            max_shared_memory_per_block=1024,
+            max_shared_memory_per_multiprocessor=2048,
+            workers=limit,
+        )
+        return engine, workers
+
+    # With limit=1, required compiles still preempt discovery strictly.
+    engine1, workers1 = make_pool(1)
+    req1 = CompilationPlan(
+        CompileJob.create("integration.producer:compile", 0),
+        (ProgramKey("cute", "req-0"),),
+    )
+    engine1.submit_plans((req1,), required=True)
+    assert len(workers1.calls) == 1
+    assert workers1.calls[0][0] is compile_pool._run_job
+    engine1.describe((CompileJob.create("integration.producer:desc", 0),))
+    req2 = CompilationPlan(
+        CompileJob.create("integration.producer:compile", 1),
+        (ProgramKey("cute", "req-1"),),
+    )
+    engine1.submit_plans((req2,), required=True)
+    workers1.calls[0][2]((1, 1, 0, req1.programs))
+    assert len(workers1.calls) == 2
+    assert workers1.calls[1][0] is compile_pool._run_job
+    workers1.calls[1][2]((1, 1, 0, req2.programs))
+    assert len(workers1.calls) == 3
+    assert workers1.calls[2][0] is compile_pool._describe_jobs
+    engine1.close(terminate=True)
+
+    # With limit=2, at most one concurrent discovery batch shares the pool with
+    # required compiles so future obligations do not starve.
+    engine2, workers2 = make_pool(2)
+    req_plans = tuple(
+        CompilationPlan(
+            CompileJob.create("integration.producer:compile", i),
+            (ProgramKey("cute", f"r-{i}"),),
+        )
+        for i in range(4)
+    )
+    desc_jobs = tuple(
+        CompileJob.create("integration.producer:desc", i) for i in range(40)
+    )
+    engine2.submit_plans(req_plans[:1], required=True)
+    assert len(workers2.calls) == 1
+    keys = engine2.describe(desc_jobs)
+    # Second slot picks up 1 description batch (32 jobs) immediately.
+    assert len(workers2.calls) == 2
+    assert workers2.calls[1][0] is compile_pool._describe_jobs
+    assert len(workers2.calls[1][1][0]) == 32
+    engine2.submit_plans(req_plans[1:], required=True)
+    # Finish the compile job first: with 1 discovery batch already inflight and
+    # required compiles queued, the freed slot must run a required compile, not
+    # a second concurrent discovery batch.
+    workers2.calls[0][2]((1, 1, 0, req_plans[0].programs))
+    assert len(workers2.calls) == 3
+    assert workers2.calls[2][0] is compile_pool._run_job
+    # Finish the first discovery batch: now the remaining 8 descriptions can run
+    # in the single bounded discovery slot.
+    payloads = workers2.calls[1][1][0]
+    workers2.calls[1][2](
+        tuple((payload, (ProgramKey("cute", "d"),)) for payload in payloads)
+    )
+    assert len(workers2.calls) == 4
+    assert workers2.calls[3][0] is compile_pool._describe_jobs
+    assert len(workers2.calls[3][1][0]) == 8
+    # Verify _fail_descriptions decrements _inflight_descriptions cleanly and
+    # surfaces the failure on descriptions().
+    workers2.calls[3][3](RuntimeError("desc boom"))
+    assert engine2._inflight_descriptions == 0
+    with pytest.raises(RuntimeError, match="desc boom"):
+        engine2.descriptions(keys)
+    engine2.close(terminate=True)

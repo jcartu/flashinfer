@@ -2166,22 +2166,54 @@ class PreparationJob:
                 pool.submit_plans(missing, required=required)
         return programs
 
-    def _wait_programs(self, programs, current=None):
+    def _require_compile_pool(self):
+        pool = self.session._pool
+        if pool is None:
+            raise LookupError("required compiler artifacts are unavailable")
+        return pool
+
+    def _check_pool_ready(self, pool, programs):
+        if not pool.ready(tuple(programs)):
+            return False
+        if self._programs_available(programs):
+            return True
+        raise RuntimeError("compiler completed without publishing required artifacts")
+
+    def _wait_for_programs(
+        self,
+        programs,
+        current=None,
+        *,
+        stop_on_cancel=False,
+        warmup_return=False,
+        check_pending=False,
+        recheck_ready=False,
+    ):
         while not self._programs_available(programs):
-            if self._warmup_only:
-                return
-            pool = self.session._pool
-            if pool is None:
-                raise LookupError("required compiler artifacts are unavailable")
-            if pool.ready(tuple(programs)) and not self._programs_available(programs):
-                raise RuntimeError(
-                    "compiler completed without publishing required artifacts"
-                )
+            if warmup_return and self._warmup_only:
+                return True
+            if stop_on_cancel and self.session._stop.is_set():
+                return False
+            pool = self._require_compile_pool()
+            if self._check_pool_ready(pool, programs) and recheck_ready:
+                break
             yield from self._pump_pipeline(current)
+            if stop_on_cancel and self.session._stop.is_set():
+                return False
+            if recheck_ready and self._programs_available(programs):
+                break
             yield "compile"
-        if self.session._pool is not None:
+        if stop_on_cancel and self.session._stop.is_set():
+            return False
+        if check_pending and self.session._pool is not None:
             # Surface a factory failure even if another job published shared code.
             self.session._pool.pending
+        return True
+
+    def _wait_programs(self, programs, current=None):
+        yield from self._wait_for_programs(
+            programs, current, warmup_return=True, check_pending=True
+        )
 
     def _instantiate(
         self,
@@ -2308,18 +2340,12 @@ class PreparationJob:
         programs = obligation.programs[self._payload(obligation, config)]
         if not self._programs_available(programs):
             yield from self._compile(obligation, config, required=True)
-        while not self._programs_available(programs):
-            if self.session._stop.is_set():
-                return None
-            pool = self.session._pool
-            if pool is None:
-                raise LookupError("required compiler artifacts are unavailable")
-            if pool.ready(tuple(programs)) and not self._programs_available(programs):
-                raise RuntimeError(
-                    "compiler completed without publishing required artifacts"
-                )
-            yield from self._pump_pipeline(obligation)
-            yield "compile"
+        if not (
+            yield from self._wait_for_programs(
+                programs, obligation, stop_on_cancel=True
+            )
+        ):
+            return None
         selection = self._selection(obligation, config, "tuned", assignment)
         state, call, guard, retained = self._call(
             obligation,
@@ -2507,9 +2533,45 @@ class PreparationJob:
         champion = None
         live = []
         rejected_count = 0
+        promoted_required: set[int] = set()
+        in_pending_promoted = 0
+
+        def _first_ready_pos(prefetched):
+            if prefetched:
+                for pos, (cand_index, (_, cand_config)) in enumerate(pending):
+                    if cand_index not in prefetched:
+                        continue
+                    if self._programs_available(
+                        obligation.programs[self._payload(obligation, cand_config)]
+                    ):
+                        return pos
+            for pos, (_, (_, cand_config)) in enumerate(pending):
+                if self._programs_available(
+                    obligation.programs[self._payload(obligation, cand_config)]
+                ):
+                    return pos
+            return None
+
         try:
             if pending and best_index is not None:
                 assignment, config = obligation.candidates[best_index]
+                champ_programs = obligation.programs[self._payload(obligation, config)]
+                if not self._programs_available(champ_programs):
+                    wait_started = time.perf_counter()
+                    try:
+                        yield from self._compile(obligation, config, required=True)
+                        ready = yield from self._wait_for_programs(
+                            champ_programs,
+                            obligation,
+                            stop_on_cancel=True,
+                            recheck_ready=True,
+                        )
+                    finally:
+                        ledger.add_phase("compile", time.perf_counter() - wait_started)
+                    if not ready:
+                        return None
+                if self.session._stop.is_set():
+                    return None
                 try:
                     champion = yield from self._trial(
                         obligation, best_index, assignment, config
@@ -2533,13 +2595,120 @@ class PreparationJob:
                 self._completed_rounds = self._total_rounds = self._active_count = 0
                 self._latest_round_us = ()
                 pending, cold = self._ready_first(obligation, pending)
-                self._prefetch(obligation, pending[: len(pending) - cold])
-                if cold and len(pending) - cold < self.session.race_batch:
-                    for _, (_, config) in pending[len(pending) - cold :]:
-                        yield from self._compile(obligation, config, required=True)
+                ready_count = len(pending) - cold
+                initial_ready = pending[: min(ready_count, self.session.race_batch)]
+                self._prefetch(obligation, initial_ready)
+                prefetched_indices = {cand_index for cand_index, _ in initial_ready}
+                if cold and ready_count < self.session.race_batch:
+                    deficit = self.session.race_batch - ready_count
+                    compile_promote_started = time.perf_counter()
+                    try:
+                        promoted_now = 0
+                        for cand_index, (_, config) in pending[ready_count:]:
+                            if cand_index in promoted_required:
+                                promoted_now += 1
+                            else:
+                                yield from self._compile(
+                                    obligation, config, required=True
+                                )
+                                promoted_required.add(cand_index)
+                                in_pending_promoted += 1
+                                promoted_now += 1
+                            if promoted_now >= deficit:
+                                break
+                    finally:
+                        ledger.add_phase(
+                            "compile", time.perf_counter() - compile_promote_started
+                        )
                 batch = []
                 while pending and len(batch) < self.session.race_batch:
-                    index, (assignment, config) = pending.pop(0)
+                    ready_pos = None
+                    while ready_pos is None:
+                        if self.session._stop.is_set():
+                            return None
+                        # Prefer candidates already prefetched for this batch so
+                        # every prefetched load is consumed before race timing.
+                        ready_pos = _first_ready_pos(prefetched_indices)
+                        if ready_pos is not None:
+                            break
+                        # Ensure at least the remaining batch deficit is promoted
+                        # (e.g. after launch rejections or when compile_workers == 0).
+                        needed = self.session.race_batch - len(batch)
+                        if in_pending_promoted < min(needed, len(pending)):
+                            promote_started = time.perf_counter()
+                            try:
+                                for cand_index, (_, cand_config) in pending:
+                                    if cand_index in promoted_required:
+                                        continue
+                                    yield from self._compile(
+                                        obligation, cand_config, required=True
+                                    )
+                                    promoted_required.add(cand_index)
+                                    in_pending_promoted += 1
+                                    if in_pending_promoted >= min(needed, len(pending)):
+                                        break
+                            finally:
+                                ledger.add_phase(
+                                    "compile", time.perf_counter() - promote_started
+                                )
+                            continue
+                        pool = self._require_compile_pool()
+                        for pos, (cand_index, (_, cand_config)) in enumerate(pending):
+                            if cand_index not in promoted_required:
+                                continue
+                            cand_programs = obligation.programs[
+                                self._payload(obligation, cand_config)
+                            ]
+                            if self._check_pool_ready(pool, cand_programs):
+                                ready_pos = pos
+                                break
+                        if ready_pos is not None:
+                            break
+                        wait_started = time.perf_counter()
+                        try:
+                            yield from self._pump_pipeline(obligation)
+                            if self.session._stop.is_set():
+                                return None
+                            ready_pos = _first_ready_pos(prefetched_indices)
+                            if ready_pos is not None:
+                                break
+                            yield "compile"
+                        finally:
+                            ledger.add_phase(
+                                "compile", time.perf_counter() - wait_started
+                            )
+                    # Prefetch newly ready peers up to the remaining capacity
+                    # of this batch so every prefetched candidate is consumed
+                    # before race timing begins.
+                    slots_after_current = self.session.race_batch - len(batch) - 1
+                    if slots_after_current > 0:
+                        selected_index = pending[ready_pos][0]
+                        already_prefetched = len(prefetched_indices) - (
+                            1 if selected_index in prefetched_indices else 0
+                        )
+                        need_prefetch = slots_after_current - already_prefetched
+                        if need_prefetch > 0:
+                            ready_peers = []
+                            for idx, item in enumerate(pending):
+                                if idx == ready_pos or item[0] in prefetched_indices:
+                                    continue
+                                if self._programs_available(
+                                    obligation.programs[
+                                        self._payload(obligation, item[1][1])
+                                    ]
+                                ):
+                                    ready_peers.append(item)
+                                    if len(ready_peers) >= need_prefetch:
+                                        break
+                            if ready_peers:
+                                self._prefetch(obligation, ready_peers)
+                                prefetched_indices.update(
+                                    cand_index for cand_index, _ in ready_peers
+                                )
+                    index, (assignment, config) = pending.pop(ready_pos)
+                    prefetched_indices.discard(index)
+                    if index in promoted_required:
+                        in_pending_promoted -= 1
                     trial_started = time.perf_counter()
                     try:
                         trial = yield from self._trial(

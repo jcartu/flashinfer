@@ -315,3 +315,221 @@ def test_shard_records_merge_into_one_run_per_start_order():
     rows = tuning_ledger.replications(runs)
     assert len(rows) == 1 and rows[0]["replications"] == 2
     assert rows[0]["distinct_winners"] == 2
+
+
+def test_ledger_attributes_compile_wait_to_compile_phase_not_prepare(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from b12x._lib.compile_plan import ProgramKey
+    from b12x._lib.compile_pool import CompilationPlan, CompileJob
+    from b12x.preparation import MemoryRequirements, Plan
+    from b12x.preparation import session as session_module
+    from .test_defaults import Query
+
+    _deterministic_timer(monkeypatch)
+    now = [100.0]
+    monkeypatch.setattr(session_module.time, "perf_counter", lambda: now[0])
+
+    available = {ProgramKey("cute", "w-99")}
+
+    class DelayedPool:
+        pending = False
+        active_compilations = 0
+
+        def cancel_optional(self):
+            pass
+
+        def close(self, *, terminate=False):
+            pass
+
+        def summary(self):
+            return SimpleNamespace(cute_compilations=0, triton_compilations=0)
+
+        def submit_plans(self, plans, *, required=True):
+            pass
+
+        def ready(self, batch):
+            return False
+
+        def wait_for_progress(self, timeout=0.05):
+            # Simulate 2.5s spent waiting for background compile workers.
+            now[0] += 2.5
+            available.update(
+                {
+                    ProgramKey("cute", "w-1"),
+                    ProgramKey("cute", "w-2"),
+                }
+            )
+
+    pool = DelayedPool()
+    monkeypatch.setattr(
+        session_module,
+        "describe_compilation",
+        lambda job: CompilationPlan(job, (ProgramKey("cute", f"w-{job.args[0]}"),)),
+    )
+    monkeypatch.setattr(
+        session_module, "compiled_program_available", available.__contains__
+    )
+
+    def materialize(selection, device):
+        # Simulate 0.01s actual host prepare time.
+        now[0] += 0.01
+        return SimpleNamespace(
+            width=selection.config.width, value=selection.config.width * 3
+        )
+
+    plan = Plan(
+        contract=contract(default=99, values=(1, 2)),
+        query=Query(3),
+        _compile_jobs=lambda config, device: (
+            CompileJob.create("test.ledger:compile", config.width),
+        ),
+        _memory_requirements=lambda config, device: MemoryRequirements(),
+        _materialize=materialize,
+    )
+    req = plan.request(
+        name="delayed",
+        prepare_call=lambda state: PreparedCall(run=lambda: None),
+        benchmark_call=_benchmark,
+    )
+    with session(tmp_path, compile_workers=2) as engine:
+        monkeypatch.setattr(engine, "_compiler", lambda: pool)
+        engine._pool = pool
+        engine.prepare((req,))
+        rows = engine._race_progress_cache().ledger_records()
+
+    assert len(rows) == 1
+    record = rows[0]["record"]
+    # The 2.5s worker wait must be in phase_seconds["compile"], not "prepare"!
+    assert record["phase_seconds"]["compile"] >= 2.5
+    assert record["phase_seconds"]["prepare"] == pytest.approx(0.02, abs=1e-6)
+    for cand in record["candidates"]:
+        assert cand["precompiled"] is False
+        assert cand["prepare_seconds"] == pytest.approx(0.01, abs=1e-6)
+
+
+def test_collective_race_presubmits_candidates_and_splits_compile_wait_from_prepare(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from b12x._lib.compile_plan import ProgramKey
+    from b12x._lib.compile_pool import CompilationPlan, CompileJob
+    from b12x.preparation import CollectiveRequirement, MemoryRequirements, Plan
+    from b12x.preparation import _collective as collective_module
+    from b12x.preparation import session as session_module
+    from .test_defaults import Query
+
+    _deterministic_timer(monkeypatch)
+    now = [200.0]
+    monkeypatch.setattr(session_module.time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(collective_module.time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(
+        collective_module,
+        "capture_benchmark_call",
+        lambda call, *, repetitions=1: call,
+    )
+
+    available = set()
+    submissions = []
+
+    class CollectivePool:
+        pending = False
+        active_compilations = 0
+
+        def cancel_optional(self):
+            pass
+
+        def close(self, *, terminate=False):
+            pass
+
+        def summary(self):
+            return SimpleNamespace(cute_compilations=0, triton_compilations=0)
+
+        def submit_plans(self, plans, *, required=True):
+            for plan in plans:
+                submissions.append((plan.programs, required))
+
+        def ready(self, batch):
+            return False
+
+        def wait_for_progress(self, timeout=0.05):
+            now[0] += 1.25
+            available.update(
+                {
+                    ProgramKey("cute", "c-1"),
+                    ProgramKey("cute", "c-2"),
+                    ProgramKey("cute", "c-4"),
+                }
+            )
+
+    pool = CollectivePool()
+    monkeypatch.setattr(
+        session_module,
+        "describe_compilation",
+        lambda job: CompilationPlan(job, (ProgramKey("cute", f"c-{job.args[0]}"),)),
+    )
+    monkeypatch.setattr(
+        session_module, "compiled_program_available", available.__contains__
+    )
+
+    def materialize(selection, device):
+        now[0] += 0.02
+        return SimpleNamespace(
+            width=selection.config.width, value=selection.config.width * 3
+        )
+
+    from dataclasses import replace
+
+    plan = Plan(
+        contract=replace(
+            contract(default=1, values=(1, 2, 4)),
+            collective_signature=lambda query: {"rows": query.rows},
+        ),
+        query=Query(3),
+        _compile_jobs=lambda config, device: (
+            CompileJob.create("test.collective:compile", config.width),
+        ),
+        _memory_requirements=lambda config, device: MemoryRequirements(),
+        _materialize=materialize,
+    )
+    req = plan.request(
+        name="coll",
+        prepare_call=lambda state: PreparedCall(run=lambda: None),
+        benchmark_call=lambda state: PreparedCall(
+            run=lambda: state.value, produce=lambda: None, capture_safe=False
+        ),
+        collective=CollectiveRequirement(key="coll-key", ranks=(0,)),
+    )
+
+    def coordinator(state):
+        if state.ready_collective_tuning is not None:
+            return (state.ready_collective_tuning,)
+        if state.ready_collectives:
+            return state.ready_collectives[0].key
+        return None
+
+    with session(tmp_path, compile_workers=2) as engine:
+        monkeypatch.setattr(engine, "_compiler", lambda: pool)
+        engine._pool = pool
+        result = engine.prepare((req,), coordinator=coordinator)
+        rows = engine._race_progress_cache().ledger_records()
+
+    assert result.selections["coll"].config.width == 2
+    # All 3 collective candidates were pre-submitted as optional upfront before
+    # candidate 0 became required.
+    optional_prefix = [
+        programs for programs, required in submissions[:3] if not required
+    ]
+    assert optional_prefix == [
+        (ProgramKey("cute", "c-1"),),
+        (ProgramKey("cute", "c-2"),),
+        (ProgramKey("cute", "c-4"),),
+    ]
+    assert len(rows) == 1
+    record = rows[0]["record"]
+    assert record["phase_seconds"]["compile"] >= 1.25
+    assert record["phase_seconds"]["prepare"] == pytest.approx(0.06, abs=1e-6)
+    for cand in record["candidates"]:
+        assert cand["precompiled"] is False
+        assert cand["prepare_seconds"] == pytest.approx(0.02, abs=1e-6)

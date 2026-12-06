@@ -594,6 +594,7 @@ class CompilePool:
         self._queued: dict[ProgramKey, CompilationPlan] = {}
         self._required_ids: set[int] = set()
         self._inflight = 0
+        self._inflight_descriptions = 0
         self._limit = workers
         self._optional_cancelled = False
         self._errors: list[BaseException] = []
@@ -669,7 +670,15 @@ class CompilePool:
                     self._planning_jobs.pop(payload), programs
                 )
             self._inflight -= 1
+            self._inflight_descriptions -= 1
             self._dispatch()
+            self._condition.notify_all()
+
+    def _fail_descriptions(self, error):
+        with self._condition:
+            self._errors.append(error)
+            self._inflight -= 1
+            self._inflight_descriptions -= 1
             self._condition.notify_all()
 
     def plan(self, jobs: Iterable[CompileJob]) -> tuple[CompilationPlan, ...]:
@@ -684,17 +693,24 @@ class CompilePool:
         while (
             self._pool is not None and self._inflight < self._limit and not self._errors
         ):
-            if not self._required and self._descriptions:
+            # Dedicate at most one worker to fast metadata discovery while
+            # required compiles are queued (when limit > 1) so future races do
+            # not starve behind the current race's compile queue.
+            if self._descriptions and (
+                not self._required
+                or (self._limit > 1 and self._inflight_descriptions == 0)
+            ):
                 payloads = tuple(
                     self._descriptions.popleft()
                     for _ in range(min(32, len(self._descriptions)))
                 )
                 self._inflight += 1
+                self._inflight_descriptions += 1
                 self._pool.apply_async(
                     _describe_jobs,
                     (payloads,),
                     callback=self._finish_descriptions,
-                    error_callback=self._fail,
+                    error_callback=self._fail_descriptions,
                 )
                 continue
             queue = self._required if self._required else self._optional
