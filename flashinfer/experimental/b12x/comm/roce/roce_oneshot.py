@@ -29,7 +29,9 @@ Runtime constraints:
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import logging
+import operator
 import os
 import threading
 from contextlib import contextmanager
@@ -92,6 +94,8 @@ def default_pipe_threshold(world_size: int) -> int:
 
 
 DEFAULT_GID_INDEX = 3
+_MAX_GID_INDEX = 255
+_INFINIBAND_ROOT = Path("/sys/class/infiniband")
 # Devices one rank may open (a switchless DGX Spark ring uses all four functions of
 # its two cabled ports); each peer is reached over at most MAX_RAILS of them.
 MAX_HCAS = 4
@@ -124,49 +128,376 @@ def _env_list(*names: str) -> tuple[str, ...]:
     return ()
 
 
-def _env_int(*names: str, default: int) -> int:
-    """First integer-valued environment variable among ``names``, else ``default``."""
+def _env_optional_int(*names: str) -> Optional[int]:
+    """First integer-valued environment variable among ``names``, else None."""
     for name in names:
         raw = os.getenv(name)
-        if raw:
+        if raw is not None and raw.strip():
             return int(raw)
-    return default
+    return None
+
+
+def _env_int(*names: str, default: int) -> int:
+    """First integer-valued environment variable among ``names``, else ``default``."""
+    value = _env_optional_int(*names)
+    return default if value is None else value
+
+
+def _validate_gid_index(gid_index: int, *, source: str = "gid_index") -> int:
+    """Validate an integer GID index in ``0.._MAX_GID_INDEX`` (rejecting bool/float/str)."""
+    if isinstance(gid_index, bool):
+        raise TypeError(f"{source} must be an int, not bool")
+    try:
+        idx = operator.index(gid_index)
+    except TypeError as exc:
+        raise TypeError(
+            f"{source} must be an int, got {type(gid_index).__name__}"
+        ) from exc
+    if not 0 <= idx <= _MAX_GID_INDEX:
+        raise ValueError(f"{source} must be in 0..{_MAX_GID_INDEX}, got {idx}")
+    return idx
+
+
+def _parse_ascii_int(token: str) -> Optional[int]:
+    """Parse a strict ASCII base-10 integer (optional leading ``-``), else None."""
+    if not token or not token.isascii():
+        return None
+    digits = token[1:] if token.startswith("-") else token
+    if not digits.isdigit():
+        return None
+    return int(token)
+
+
+def _env_gid_index() -> Optional[int]:
+    """Explicit GID index from ``B12X_ROCE_GID_INDEX`` or ``NCCL_IB_GID_INDEX``, else None.
+
+    ``NCCL_IB_GID_INDEX=-1`` or ``AUTO`` (case-insensitive) requests automatic
+    selection, matching NCCL's documented auto-selection sentinel.
+    """
+    raw = os.getenv("B12X_ROCE_GID_INDEX")
+    if raw is not None and raw.strip():
+        parsed = _parse_ascii_int(raw.strip())
+        if parsed is None:
+            raise ValueError(
+                f"B12X_ROCE_GID_INDEX must be an integer in 0..{_MAX_GID_INDEX}, got {raw!r}"
+            )
+        return _validate_gid_index(parsed, source="B12X_ROCE_GID_INDEX")
+
+    raw = os.getenv("NCCL_IB_GID_INDEX")
+    if raw is not None and raw.strip():
+        token = raw.strip()
+        if token == "-1" or token.casefold() == "auto":
+            return None
+        parsed = _parse_ascii_int(token)
+        if parsed is None:
+            raise ValueError(
+                f"NCCL_IB_GID_INDEX must be an integer in 0..{_MAX_GID_INDEX}, -1, or AUTO, got {raw!r}"
+            )
+        return _validate_gid_index(parsed, source="NCCL_IB_GID_INDEX")
+
+    return None
+
+
+def _validate_hca_name(name: str) -> str:
+    """Validate that ``name`` is a single RDMA device basename, not a path."""
+    if (
+        not isinstance(name, str)
+        or not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+    ):
+        raise ValueError(f"invalid RDMA device name {name!r}")
+    return name
+
+
+def _port1_active(dev: Path) -> bool:
+    """True when ``dev`` reports port 1 in the exact ACTIVE state in sysfs."""
+    try:
+        state = (dev / "ports" / "1" / "state").read_text().strip()
+    except OSError:
+        return False
+    _, _, label = state.partition(":")
+    return (label or state).strip() == "ACTIVE"
+
+
+def _is_ipv4_mapped_gid(text: str) -> bool:
+    """True when ``text`` is a non-zero IPv4-mapped IPv6 GID (``::ffff:a.b.c.d``)."""
+    try:
+        mapped = ipaddress.IPv6Address(text.strip()).ipv4_mapped
+    except ValueError:
+        return False
+    return mapped is not None and not mapped.is_unspecified
+
+
+def _has_populated_gid(dev: Path, index: int) -> bool:
+    """True when port 1 has a valid non-zero GID address at ``index``."""
+    if not 0 <= index <= _MAX_GID_INDEX:
+        return False
+    try:
+        text = (dev / "ports" / "1" / "gids" / str(index)).read_text().strip()
+        addr = ipaddress.IPv6Address(text)
+    except (OSError, ValueError):
+        return False
+    if addr.is_unspecified:
+        return False
+    return addr.ipv4_mapped is None or not addr.ipv4_mapped.is_unspecified
+
+
+def _has_rocev2_ipv4_gid(dev: Path, index: int) -> bool:
+    """True when port 1 advertises an IPv4-mapped RoCE v2 GID at ``index``."""
+    if not 0 <= index <= _MAX_GID_INDEX:
+        return False
+    port = dev / "ports" / "1"
+    try:
+        gid_type = (port / "gid_attrs" / "types" / str(index)).read_text().strip()
+        if gid_type.casefold() != "roce v2":
+            return False
+        gid_text = (port / "gids" / str(index)).read_text()
+    except OSError:
+        return False
+    return _is_ipv4_mapped_gid(gid_text)
+
+
+def _select_rocev2_ipv4_gid_index(
+    dev: Path,
+    *,
+    preferred: int = DEFAULT_GID_INDEX,
+) -> Optional[int]:
+    """Return ``preferred`` if it holds a RoCE v2 IPv4 GID, else the lowest index that does."""
+    if _has_rocev2_ipv4_gid(dev, preferred):
+        return preferred
+    gids_dir = dev / "ports" / "1" / "gids"
+    try:
+        entries = list(gids_dir.iterdir())
+    except OSError:
+        return None
+    indices: list[int] = []
+    for entry in entries:
+        name = entry.name
+        if not (name.isascii() and name.isdigit()):
+            continue
+        idx = int(name)
+        if name != str(idx) or idx == preferred or idx > _MAX_GID_INDEX:
+            continue
+        indices.append(idx)
+    for idx in sorted(indices):
+        if _has_rocev2_ipv4_gid(dev, idx):
+            return idx
+    return None
+
+
+def _discover_hcas_with_gids(
+    gid_index: Optional[int] = None,
+    *,
+    root: Optional[Path] = None,
+) -> tuple[tuple[str, int], ...]:
+    """Discover active port-1 RDMA devices and their GID indices, at most ``MAX_HCAS``.
+
+    When ``gid_index`` is given, every active device with a populated GID at that
+    index is selected. Otherwise each active device prefers ``DEFAULT_GID_INDEX``
+    when it holds a RoCE v2 IPv4-mapped GID, else its lowest RoCE v2 IPv4-mapped
+    GID index; if no active device advertises a RoCE v2 IPv4-mapped GID, falls back
+    to active devices with a populated GID at ``DEFAULT_GID_INDEX``.
+    """
+    sysfs_root = _INFINIBAND_ROOT if root is None else root
+    target = (
+        None
+        if gid_index is None
+        else _validate_gid_index(gid_index, source="gid_index")
+    )
+    try:
+        devices = sorted(sysfs_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return ()
+    active = [dev for dev in devices if _port1_active(dev)]
+    if target is not None:
+        found = [
+            (dev.name, target) for dev in active if _has_populated_gid(dev, target)
+        ]
+        return tuple(found[:MAX_HCAS])
+    rocev2_ipv4: list[tuple[str, int]] = []
+    for dev in active:
+        selected = _select_rocev2_ipv4_gid_index(dev)
+        if selected is not None:
+            rocev2_ipv4.append((dev.name, selected))
+            if len(rocev2_ipv4) == MAX_HCAS:
+                break
+    if rocev2_ipv4:
+        return tuple(rocev2_ipv4)
+    fallback = [
+        (dev.name, DEFAULT_GID_INDEX)
+        for dev in active
+        if _has_populated_gid(dev, DEFAULT_GID_INDEX)
+    ]
+    return tuple(fallback[:MAX_HCAS])
+
+
+def _discover_hcas_for_gid_indices(
+    gid_indices: tuple[int, ...],
+    *,
+    root: Path,
+) -> tuple[str, ...]:
+    """Discover active port-1 HCAs matching an explicit positional ``gid_indices`` override."""
+    if not gid_indices:
+        return tuple(
+            name for name, _ in _discover_hcas_with_gids(gid_index=None, root=root)
+        )
+    unique_gids = set(gid_indices)
+    if len(unique_gids) == 1:
+        only_gid = gid_indices[0]
+        return tuple(
+            name for name, _ in _discover_hcas_with_gids(gid_index=only_gid, root=root)
+        )
+    auto_names = tuple(
+        name for name, _ in _discover_hcas_with_gids(gid_index=None, root=root)
+    )
+    if len(auto_names) == len(gid_indices) and all(
+        _has_populated_gid(root / name, gid)
+        for name, gid in zip(auto_names, gid_indices)
+    ):
+        return auto_names
+    try:
+        devices = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return ()
+    candidates = [
+        dev
+        for dev in devices
+        if _port1_active(dev) and any(_has_populated_gid(dev, g) for g in unique_gids)
+    ][:MAX_HCAS]
+    names = tuple(dev.name for dev in candidates)
+    if len(names) == len(gid_indices) and not all(
+        _has_populated_gid(dev, gid) for dev, gid in zip(candidates, gid_indices)
+    ):
+        raise ValueError(
+            f"active RDMA devices {names} do not have populated GIDs at "
+            f"gid_indices {gid_indices}; pass hca_names explicitly"
+        )
+    return names
+
+
+def _resolve_hcas_and_gids(
+    hca_names: Optional[Sequence[str]] = None,
+    gid_index: Optional[int] = None,
+    gid_indices: Optional[Sequence[int]] = None,
+    *,
+    root: Optional[Path] = None,
+) -> tuple[tuple[str, ...], tuple[int, ...]]:
+    """Resolve HCA names and aligned per-HCA GID indices for a RoCE runtime.
+
+    Precedence for GID selection: explicit ``gid_indices`` > explicit ``gid_index``
+    > ``B12X_ROCE_GID_INDEX`` > ``NCCL_IB_GID_INDEX`` > per-HCA RoCE v2 IPv4 scan.
+    """
+    sysfs_root = _INFINIBAND_ROOT if root is None else root
+    if hca_names is not None and isinstance(hca_names, (str, bytes)):
+        raise TypeError("hca_names must be a sequence of device names, not str/bytes")
+
+    if gid_indices is not None:
+        if isinstance(gid_indices, (str, bytes)):
+            raise TypeError("gid_indices must be a sequence of ints")
+        per_hca_override: Optional[tuple[int, ...]] = tuple(
+            _validate_gid_index(g, source="gid_indices") for g in gid_indices
+        )
+        explicit_gid: Optional[int] = None
+    else:
+        per_hca_override = None
+        explicit_gid = (
+            _validate_gid_index(gid_index, source="gid_index")
+            if gid_index is not None
+            else _env_gid_index()
+        )
+
+    if hca_names:
+        resolved_names = tuple(_validate_hca_name(n) for n in hca_names)[:MAX_HCAS]
+        discovered_gids: Optional[tuple[int, ...]] = None
+    else:
+        explicit_hcas = _env_list("B12X_ROCE_HCA", "NCCL_IB_HCA")
+        if explicit_hcas:
+            resolved_names = tuple(_validate_hca_name(n) for n in explicit_hcas)[
+                :MAX_HCAS
+            ]
+            discovered_gids = None
+        elif per_hca_override is not None:
+            resolved_names = _discover_hcas_for_gid_indices(
+                per_hca_override, root=sysfs_root
+            )
+            discovered_gids = None
+        else:
+            pairs = _discover_hcas_with_gids(
+                gid_index=explicit_gid,
+                root=sysfs_root,
+            )
+            resolved_names = tuple(name for name, _ in pairs)
+            discovered_gids = tuple(gid for _, gid in pairs)
+
+    if not resolved_names:
+        raise RuntimeError("no active RDMA device found for the RoCE all-reduce")
+
+    if per_hca_override is not None:
+        if len(per_hca_override) != len(resolved_names):
+            raise ValueError(
+                f"gid_indices has {len(per_hca_override)} entries for {len(resolved_names)} HCAs"
+            )
+        return resolved_names, per_hca_override
+
+    if explicit_gid is not None:
+        return resolved_names, (explicit_gid,) * len(resolved_names)
+
+    if discovered_gids is not None:
+        return resolved_names, discovered_gids
+
+    per_hca_gids = tuple(
+        gid
+        if (gid := _select_rocev2_ipv4_gid_index(sysfs_root / name)) is not None
+        else DEFAULT_GID_INDEX
+        for name in resolved_names
+    )
+    return resolved_names, per_hca_gids
 
 
 def default_gid_index() -> int:
-    """``B12X_ROCE_GID_INDEX``, else NCCL's ``NCCL_IB_GID_INDEX``, else 3."""
+    """``B12X_ROCE_GID_INDEX``, else ``NCCL_IB_GID_INDEX``, else the first selected HCA's RoCE v2 IPv4 GID index (falling back to 3).
 
-    return _env_int(
-        "B12X_ROCE_GID_INDEX", "NCCL_IB_GID_INDEX", default=DEFAULT_GID_INDEX
-    )
+    When multiple HCAs hold RoCE v2 IPv4 GIDs at different indices, this returns
+    the first HCA's index; ``RoceOneshotAllReduce`` resolves a per-HCA tuple.
+    """
+
+    explicit_gid = _env_gid_index()
+    if explicit_gid is not None:
+        return explicit_gid
+    explicit_hcas = _env_list("B12X_ROCE_HCA", "NCCL_IB_HCA")
+    if explicit_hcas:
+        validated = tuple(_validate_hca_name(n) for n in explicit_hcas)[:MAX_HCAS]
+        selected = _select_rocev2_ipv4_gid_index(_INFINIBAND_ROOT / validated[0])
+        return selected if selected is not None else DEFAULT_GID_INDEX
+    discovered = _discover_hcas_with_gids()
+    return discovered[0][1] if discovered else DEFAULT_GID_INDEX
 
 
 def discover_hcas(gid_index: Optional[int] = None) -> tuple[str, ...]:
     """Return the RDMA devices to open, at most four.
 
-    ``B12X_ROCE_HCA`` (or NCCL's ``NCCL_IB_HCA``) selects explicitly; otherwise
-    every active device with a populated GID at ``gid_index`` is used. Each peer
-    is then reached over at most two of them (rails); see ``_routes``.
+    ``B12X_ROCE_HCA`` (or NCCL's ``NCCL_IB_HCA``) selects explicitly. Otherwise,
+    when ``gid_index`` (or ``B12X_ROCE_GID_INDEX`` / ``NCCL_IB_GID_INDEX``) is
+    specified, every active device with a populated GID at that index is used;
+    when none is specified, each active device selects its RoCE v2 IPv4-mapped
+    GID (preferring ``DEFAULT_GID_INDEX``, else its lowest matching index),
+    falling back to a populated ``DEFAULT_GID_INDEX`` when no RoCE v2 IPv4 GID
+    exists. Each peer is then reached over at most two of them (rails); see
+    ``_routes``.
     """
 
+    explicit_gid = (
+        _env_gid_index()
+        if gid_index is None
+        else _validate_gid_index(gid_index, source="gid_index")
+    )
     explicit = _env_list("B12X_ROCE_HCA", "NCCL_IB_HCA")
     if explicit:
-        return explicit[:MAX_HCAS]
-    gid_index = default_gid_index() if gid_index is None else int(gid_index)
-    found = []
-    root = Path("/sys/class/infiniband")
-    for dev in sorted(root.glob("*")):
-        state = dev / "ports" / "1" / "state"
-        gid = dev / "ports" / "1" / "gids" / str(gid_index)
-        try:
-            if "ACTIVE" not in state.read_text():
-                continue
-            if gid.read_text().strip().replace(":", "").strip("0") == "":
-                continue
-        except OSError:
-            continue
-        found.append(dev.name)
-    return tuple(found[:MAX_HCAS])
+        return tuple(_validate_hca_name(n) for n in explicit)[:MAX_HCAS]
+    return tuple(name for name, _ in _discover_hcas_with_gids(gid_index=explicit_gid))
 
 
 def is_supported(device: torch.device | int | str | None = None) -> bool:
@@ -184,7 +515,10 @@ def is_supported(device: torch.device | int | str | None = None) -> bool:
     props = torch.cuda.get_device_properties(index if index is not None else 0)
     if not getattr(props, "is_integrated", False):
         return False
-    return len(discover_hcas()) > 0
+    try:
+        return len(discover_hcas()) > 0
+    except ValueError:
+        return False
 
 
 def _normalize_device(device: torch.device | int | str) -> torch.device:
@@ -378,7 +712,6 @@ class RoceOneshotAllReduce:
         self._ring_ag_min_bytes = DEFAULT_RING_AG_MIN_BYTES
         self._ring_chunk_packs = DEFAULT_RING_CHUNK_BYTES // PACK_BYTES
         self.ring_rsag_allreduce = bool(ring_rsag_allreduce and self.ring_rs_ag)
-        self.gid_index = default_gid_index() if gid_index is None else int(gid_index)
         self.spin_limit = _env_int("B12X_ROCE_SPIN_LIMIT", default=DEFAULT_SPIN_LIMIT)
         self.lanes = (
             _env_int("B12X_ROCE_LANES", default=DEFAULT_LANES)
@@ -394,20 +727,9 @@ class RoceOneshotAllReduce:
         )
         # The relay plan in effect (``Proxy.set_relay``), or None.
         self.relay_plan: Optional[list[int]] = None
-        names = tuple(hca_names) if hca_names else discover_hcas(self.gid_index)
-        if not names:
-            raise RuntimeError("no active RDMA device found for the RoCE all-reduce")
-        self.hca_names = names[:MAX_HCAS]
-        if gid_indices is not None:
-            per_hca_gids = tuple(int(g) for g in gid_indices)
-            if len(per_hca_gids) != len(self.hca_names):
-                raise ValueError(
-                    f"gid_indices has {len(per_hca_gids)} entries for {len(self.hca_names)} HCAs"
-                )
-            self.gid_indices = per_hca_gids
-            self.gid_index = per_hca_gids[0]
-        else:
-            self.gid_indices = (self.gid_index,) * len(self.hca_names)
+        self.hca_names: tuple[str, ...] = ()
+        self.gid_indices: tuple[int, ...] = ()
+        self.gid_index: int = DEFAULT_GID_INDEX
         # Stripes per peer; set from every rank's devices once they are exchanged.
         self.rail_count = 0
         self.routes: list[list[tuple[int, int]]] = []
@@ -512,6 +834,12 @@ class RoceOneshotAllReduce:
 
         error: Optional[str] = None
         try:
+            self.hca_names, self.gid_indices = _resolve_hcas_and_gids(
+                hca_names=hca_names,
+                gid_index=gid_index,
+                gid_indices=gid_indices,
+            )
+            self.gid_index = self.gid_indices[0]
             self._proxy = Proxy(
                 world_size=self.world_size,
                 rank=self.rank,
@@ -527,7 +855,9 @@ class RoceOneshotAllReduce:
                 lanes=self.lanes,
             )
             blob = self._proxy.local_blob()
-            endpoints = local_endpoints(self.hca_names, self.gid_indices)
+            endpoints = local_endpoints(
+                self.hca_names, self.gid_indices, root=_INFINIBAND_ROOT
+            )
         except Exception as exc:  # noqa: BLE001 - reported collectively below
             error = str(exc)
             blob = b""
