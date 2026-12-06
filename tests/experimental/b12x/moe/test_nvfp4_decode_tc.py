@@ -662,18 +662,63 @@ def test_nvfp4_decode_tc_csf_inline_scales_gating() -> None:
     )
     tc_inline = replace(tc_expanded, csf_inline_scales=True)
 
-    # Expanded scales remain eligible when compressed CSF planes are available to race.
+    # Both expanded and inline CSF nvfp4_decode_tc configs are eligible when
+    # compressed CSF planes are prepared.
     assert (
         TUNING.configure(csf_query, device=DEVICE, override=tc_expanded).pinned
         == tc_expanded
     )
-    # Combining nvfp4_decode_tc with inline CSF decoding is rejected.
-    with pytest.raises(ValueError, match="nvfp4_decode_tc"):
-        TUNING.configure(csf_query, device=DEVICE, override=tc_inline)
-    assert not any(
+    assert (
+        TUNING.configure(csf_query, device=DEVICE, override=tc_inline).pinned
+        == tc_inline
+    )
+    assert any(
         cfg.nvfp4_decode_tc and cfg.csf_inline_scales
         for _, cfg in TUNING.eligible_plan(csf_query, DEVICE).candidates
     )
+    # Inline CSF is rejected when compressed planes are not prepared.
+    with pytest.raises(ValueError, match="prepared compressed planes"):
+        TUNING.configure(base_query, device=DEVICE, override=tc_inline)
+    assert not any(
+        cfg.nvfp4_decode_tc and cfg.csf_inline_scales
+        for _, cfg in TUNING.eligible_plan(base_query, DEVICE).candidates
+    )
+    # Unversioned (inference_mode) CSF storage excludes nvfp4_decode_tc inline CSF
+    # so autotune/torch.compile never selects a candidate that fails graph capture.
+    unver_query = replace(csf_query, csf_inline_scales_versioned=False)
+    assert not any(
+        cfg.nvfp4_decode_tc and cfg.csf_inline_scales
+        for _, cfg in TUNING.eligible_plan(unver_query, DEVICE).candidates
+    )
+    assert any(
+        cfg.nvfp4_decode_tc and not cfg.csf_inline_scales
+        for _, cfg in TUNING.eligible_plan(unver_query, DEVICE).candidates
+    )
+    with pytest.raises(ValueError, match="prepared compressed planes"):
+        TUNING.configure(unver_query, device=DEVICE, override=tc_inline)
+    # Legacy micro (nvfp4_decode_tc=False) still rejects inline CSF scales.
+    legacy_inline = replace(tc_inline, nvfp4_decode_tc=False)
+    with pytest.raises(ValueError, match="prepared compressed planes"):
+        TUNING.configure(csf_query, device=DEVICE, override=legacy_inline)
+    # SM100 rejects nvfp4_decode_tc with or without inline CSF scales.
+    sm100 = replace(DEVICE, compute_capability=(10, 0))
+    assert _nvfp4_decode_tc_query_supported(csf_query, sm100) is False
+    with pytest.raises(ValueError, match="nvfp4_decode_tc"):
+        TUNING.configure(csf_query, device=sm100, override=tc_inline)
+    # Direct-pool slot-map mode rejects inline CSF scales at compile time.
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import compile_nvfp4_decode_tc
+
+    with pytest.raises(ValueError, match="slot-map"):
+        compile_nvfp4_decode_tc(
+            m=4,
+            k=2560,
+            inter=640,
+            top_k=4,
+            num_experts=8,
+            use_slot_map=True,
+            csf_inline_scales=True,
+            device_ordinal=0,
+        )
 
 
 def test_nvfp4_decode_tc_direct_pool_plan_contract_registers_jobs_and_scratch() -> None:
@@ -750,7 +795,12 @@ def test_nvfp4_decode_tc_validates_rank_bf16_dtype_and_contiguity() -> None:
         (nvfp4_decode_tc_scratch_nbytes(m, k, inter, top_k),), dtype=torch.uint8
     )
     bundle = _Nvfp4DecodeTcBundle(
-        (None, None, None, None), max_m=m, top_k=top_k, k=k, inter=inter
+        (None, None, None, None),
+        max_m=m,
+        top_k=top_k,
+        k=k,
+        inter=inter,
+        num_experts=num_experts,
     )
 
     def _call_launch(*, a=a_ok, ids=ids_ok, wts=wts_ok, out=out_ok):
@@ -1308,6 +1358,2081 @@ def test_nvfp4_decode_tc_bundle_pickle_and_copy_roundtrip():
             2560,
             512,
         )
+
+    # Full 16-field metadata round-trip with alternating booleans (catching field swaps)
+    # and backwards-compatible legacy 5-arg restore defaults.
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import _restore_nvfp4_decode_tc_bundle
+
+    def _attrs(b):
+        return (
+            b.max_m,
+            b.top_k,
+            b.k,
+            b.inter,
+            b.num_experts,
+            b.ids_dtype,
+            b.weights_dtype,
+            b.w13_layout,
+            b.per_expert_a1,
+            b.per_expert_a2,
+            b.swiglu_limit,
+            b.swiglu_clamp_after_silu,
+            b.fast_math,
+            b.use_slot_map,
+            b.csf_inline_scales,
+            b.device_ordinal,
+        )
+
+    variants = [
+        (
+            _Nvfp4DecodeTcBundle(
+                ("k_route", "k_fc1", "k_fc2", "k_epilogue"),
+                max_m=25,
+                top_k=8,
+                k=2048,
+                inter=512,
+                num_experts=64,
+                ids_dtype=torch.int32,
+                weights_dtype=torch.bfloat16,
+                w13_layout="w31",
+                per_expert_a1=False,
+                per_expert_a2=True,
+                swiglu_limit=7.0,
+                swiglu_clamp_after_silu=True,
+                fast_math=False,
+                use_slot_map=False,
+                csf_inline_scales=True,
+                device_ordinal=1,
+            ),
+            (
+                25,
+                8,
+                2048,
+                512,
+                64,
+                torch.int32,
+                torch.bfloat16,
+                "w31",
+                False,
+                True,
+                7.0,
+                True,
+                False,
+                False,
+                True,
+                1,
+            ),
+        ),
+        (
+            _Nvfp4DecodeTcBundle(
+                ("k_route", "k_fc1", "k_fc2", "k_epilogue"),
+                max_m=16,
+                top_k=10,
+                k=2560,
+                inter=640,
+                num_experts=512,
+                ids_dtype=torch.int64,
+                weights_dtype=torch.float32,
+                w13_layout="w13",
+                per_expert_a1=True,
+                per_expert_a2=False,
+                swiglu_limit=None,
+                swiglu_clamp_after_silu=False,
+                fast_math=True,
+                use_slot_map=True,
+                csf_inline_scales=False,
+                device_ordinal=0,
+            ),
+            (
+                16,
+                10,
+                2560,
+                640,
+                512,
+                torch.int64,
+                torch.float32,
+                "w13",
+                True,
+                False,
+                None,
+                False,
+                True,
+                True,
+                False,
+                0,
+            ),
+        ),
+    ]
+    for variant, expected_attrs in variants:
+        for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+            restored = pickle.loads(pickle.dumps(variant, protocol=protocol))
+            assert isinstance(restored, _Nvfp4DecodeTcBundle)
+            assert tuple(restored) == ("k_route", "k_fc1", "k_fc2", "k_epilogue")
+            assert _attrs(restored) == expected_attrs
+
+        for copied in (copy.copy(variant), copy.deepcopy(variant)):
+            assert isinstance(copied, _Nvfp4DecodeTcBundle)
+            assert _attrs(copied) == expected_attrs
+
+    legacy = _restore_nvfp4_decode_tc_bundle(
+        ("k_route", "k_fc1", "k_fc2", "k_epilogue"), 128, 8, 2560, 512
+    )
+    assert _attrs(legacy) == (
+        128,
+        8,
+        2560,
+        512,
+        1,
+        None,
+        None,
+        "w13",
+        True,
+        True,
+        None,
+        False,
+        False,
+        False,
+        False,
+        None,
+    )
+
+
+def _make_csf_inline_cpu_fixture():
+    from types import SimpleNamespace
+
+    from b12x._lib.quant.csf_blocks import BlockStorageLayout
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        _Nvfp4DecodeTcBundle,
+        nvfp4_decode_tc_scratch_nbytes,
+    )
+
+    m, k, inter, top_k, num_experts = 2, 256, 128, 2, 4
+    layout13 = BlockStorageLayout(
+        2 * inter, k // 16, num_experts, "nvfp4", group_records=True
+    )
+    layout2 = BlockStorageLayout(
+        k, inter // 16, num_experts, "nvfp4", group_records=True
+    )
+    a = torch.zeros((m, k), dtype=torch.bfloat16)
+    ids = torch.zeros((m, top_k), dtype=torch.int32)
+    wts = torch.ones((m, top_k), dtype=torch.float32)
+    w1 = torch.zeros((num_experts, 2 * inter, k // 2), dtype=torch.uint8)
+    w2 = torch.zeros((num_experts, k, inter // 2), dtype=torch.uint8)
+    ones = torch.ones((num_experts,), dtype=torch.float32)
+    scratch = torch.zeros(
+        nvfp4_decode_tc_scratch_nbytes(m, k, inter, top_k), dtype=torch.uint8
+    )
+    out = torch.zeros((m, k), dtype=torch.bfloat16)
+    tiny_buf = torch.zeros(16, dtype=torch.uint8)
+    valid_zero_13 = torch.zeros(layout13.source_records, dtype=torch.uint8)
+    valid_zero_13[:8].view(torch.int64).fill_(layout13.source_records)
+    valid_zero_2 = torch.zeros(layout2.source_records, dtype=torch.uint8)
+    valid_zero_2[:8].view(torch.int64).fill_(layout2.source_records)
+    good_plane = SimpleNamespace(
+        destination=0,
+        native_codes=True,
+        group_record_bytes=3,
+        sections=1,
+        quantization="nvfp4",
+        rows=2 * inter,
+        columns=k // 16,
+        num_experts=num_experts,
+        storage=valid_zero_13,
+    )
+    good_plane_2 = SimpleNamespace(
+        destination=0,
+        native_codes=True,
+        group_record_bytes=3,
+        sections=1,
+        quantization="nvfp4",
+        rows=k,
+        columns=inter // 16,
+        num_experts=num_experts,
+        storage=valid_zero_2,
+    )
+    expanded_bundle = _Nvfp4DecodeTcBundle(
+        (None, None, None, None),
+        max_m=m,
+        top_k=top_k,
+        k=k,
+        inter=inter,
+        num_experts=num_experts,
+        w13_layout="w13",
+        csf_inline_scales=False,
+    )
+    csf_bundle = _Nvfp4DecodeTcBundle(
+        (None, None, None, None),
+        max_m=m,
+        top_k=top_k,
+        k=k,
+        inter=inter,
+        num_experts=num_experts,
+        w13_layout="w13",
+        csf_inline_scales=True,
+    )
+    return SimpleNamespace(
+        m=m,
+        k=k,
+        inter=inter,
+        top_k=top_k,
+        num_experts=num_experts,
+        layout13=layout13,
+        layout2=layout2,
+        a=a,
+        ids=ids,
+        wts=wts,
+        w1=w1,
+        w2=w2,
+        ones=ones,
+        scratch=scratch,
+        out=out,
+        tiny_buf=tiny_buf,
+        valid_zero_13=valid_zero_13,
+        valid_zero_2=valid_zero_2,
+        good_plane=good_plane,
+        good_plane_2=good_plane_2,
+        expanded_bundle=expanded_bundle,
+        csf_bundle=csf_bundle,
+    )
+
+
+def test_nvfp4_decode_tc_csf_storage_and_header_bounds() -> None:
+    from b12x._lib.quant.csf_blocks import BlockStorageLayout
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        validate_nvfp4_decode_tc_csf_storage,
+    )
+
+    fx = _make_csf_inline_cpu_fixture()
+    k, inter, num_experts = fx.k, fx.inter, fx.num_experts
+    layout13, layout2 = fx.layout13, fx.layout2
+    # Valid 0-exception and 1-exception CSF buffers pass header + extent validation.
+    valid_zero_13 = fx.valid_zero_13
+    validate_nvfp4_decode_tc_csf_storage(
+        valid_zero_13,
+        rows=2 * inter,
+        columns=k // 16,
+        num_experts=num_experts,
+        device=torch.device("cpu"),
+        name="w1s_base",
+    )
+    valid_one_13 = torch.zeros(layout13.source_records + 3, dtype=torch.uint8)
+    valid_one_13[:8].view(torch.int64).fill_(layout13.source_records + 2)
+    validate_nvfp4_decode_tc_csf_storage(
+        valid_one_13,
+        rows=2 * inter,
+        columns=k // 16,
+        num_experts=num_experts,
+        device=torch.device("cpu"),
+        name="w1s_base",
+    )
+    valid_zero_2 = torch.zeros(layout2.source_records, dtype=torch.uint8)
+    valid_zero_2[:8].view(torch.int64).fill_(layout2.source_records)
+
+    # Truncating a 1-exception plane right at source_records or at value_offset
+    # (full position array present, missing only the 1-byte value) must fail closed.
+    for trunc_len in (layout13.source_records, layout13.source_records + 2):
+        truncated_13 = valid_one_13[:trunc_len].clone()
+        with pytest.raises(ValueError, match="truncated"):
+            validate_nvfp4_decode_tc_csf_storage(
+                truncated_13,
+                rows=2 * inter,
+                columns=k // 16,
+                num_experts=num_experts,
+                device=torch.device("cpu"),
+                name="w1s_base",
+            )
+
+    # Invalid value_offset (< source_records or odd delta) must fail closed.
+    for bad_val_off in (layout13.source_records - 2, layout13.source_records + 1):
+        bad_hdr_13 = valid_zero_13.clone()
+        bad_hdr_13[:8].view(torch.int64).fill_(bad_val_off)
+        with pytest.raises(ValueError, match="invalid value_offset"):
+            validate_nvfp4_decode_tc_csf_storage(
+                bad_hdr_13,
+                rows=2 * inter,
+                columns=k // 16,
+                num_experts=num_experts,
+                device=torch.device("cpu"),
+                name="w1s_base",
+            )
+
+    # Declared record_count >= 2^31 must fail closed to keep Uint32 index math wrap-free.
+    huge_hdr_13 = valid_zero_13.clone()
+    huge_hdr_13[:8].view(torch.int64).fill_(layout13.source_records + 2 * (1 << 31))
+    with pytest.raises(ValueError, match=r"exceeding 2\^31 - 1"):
+        validate_nvfp4_decode_tc_csf_storage(
+            huge_hdr_13,
+            rows=2 * inter,
+            columns=k // 16,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+            name="w1s_base",
+        )
+
+    # Forged 0-record plane with a nonempty group interval must fail closed.
+    forged_empty_13 = valid_zero_13.clone()
+    forged_empty_13[layout13.offsets + 2 : layout13.offsets + 4].view(
+        torch.int16
+    ).fill_(1)
+    with pytest.raises(ValueError, match="out-of-bounds or non-monotonic"):
+        validate_nvfp4_decode_tc_csf_storage(
+            forged_empty_13,
+            rows=2 * inter,
+            columns=k // 16,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+            name="w1s_base",
+        )
+
+    # Non-monotonic group bounds (first_rel > end_rel) must fail closed.
+    non_mono_13 = torch.zeros(layout13.source_records + 6, dtype=torch.uint8)
+    non_mono_13[:8].view(torch.int64).fill_(layout13.source_records + 4)
+    non_mono_13[layout13.offsets : layout13.offsets + 4].view(torch.int16).copy_(
+        torch.tensor([2, 1], dtype=torch.int16)
+    )
+    with pytest.raises(ValueError, match="out-of-bounds or non-monotonic"):
+        validate_nvfp4_decode_tc_csf_storage(
+            non_mono_13,
+            rows=2 * inter,
+            columns=k // 16,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+            name="w1s_base",
+        )
+
+    # High-bit page_bases (>= 2^31) must fail closed even on empty groups.
+    for bad_origin in (0x80000000, 0xFFFFFFFF):
+        bad_page_13 = valid_zero_13.clone()
+        bad_page_13[layout13.page_bases : layout13.page_bases + 4].view(
+            torch.uint32
+        ).fill_(bad_origin)
+        with pytest.raises(ValueError, match="out-of-bounds or non-monotonic"):
+            validate_nvfp4_decode_tc_csf_storage(
+                bad_page_13,
+                rows=2 * inter,
+                columns=k // 16,
+                num_experts=num_experts,
+                device=torch.device("cpu"),
+                name="w1s_base",
+            )
+
+    # Multi-page (groups=64, pages=2) bounds check validates page > 0 offsets cleanly.
+    mp_layout = BlockStorageLayout(512, 64, 2, "nvfp4", group_records=True)
+    assert mp_layout.pages == 2
+    mp_buf = torch.zeros(mp_layout.source_records + 6, dtype=torch.uint8)
+    mp_buf[:8].view(torch.int64).fill_(mp_layout.source_records + 4)
+    # Expert 1, page 1: origin=1, first group on page 1 (prefix slots 33..34) = [0, 1] -> 1+1 <= 2.
+    mp_pb = (
+        mp_buf[mp_layout.page_bases : mp_layout.page_bases + 2 * mp_layout.pages * 4]
+        .view(torch.uint32)
+        .reshape(2, mp_layout.pages)
+    )
+    mp_off = (
+        mp_buf[mp_layout.offsets : mp_layout.offsets + 2 * mp_layout.prefixes * 2]
+        .view(torch.uint16)
+        .reshape(2, mp_layout.prefixes)
+    )
+    mp_pb[1, 1] = 1
+    mp_off[1, 33] = 0
+    mp_off[1, 34:] = 1
+    validate_nvfp4_decode_tc_csf_storage(
+        mp_buf,
+        rows=512,
+        columns=64,
+        num_experts=2,
+        device=torch.device("cpu"),
+        name="mp",
+    )
+    # Pushing page-1 suffix to 2 keeps prefixes monotonic while making origin + end_rel = 3 > 2 -> fail closed.
+    mp_off[1, 34:] = 2
+    with pytest.raises(ValueError, match="out-of-bounds or non-monotonic"):
+        validate_nvfp4_decode_tc_csf_storage(
+            mp_buf,
+            rows=512,
+            columns=64,
+            num_experts=2,
+            device=torch.device("cpu"),
+            name="mp",
+        )
+
+
+def test_nvfp4_decode_tc_csf_plane_and_capture_contracts() -> None:
+    from types import SimpleNamespace
+
+    from b12x.moe._shared.kernels import nvfp4_decode_tc as tc_mod
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        _Nvfp4DecodeTcBundle,
+        launch_nvfp4_decode_tc,
+        validate_nvfp4_decode_tc_csf_plane,
+        validate_nvfp4_decode_tc_csf_storage,
+    )
+    from b12x.moe.fused_moe._impl import TPMoEFP4Binding
+
+    fx = _make_csf_inline_cpu_fixture()
+    m, k, inter, top_k, num_experts = fx.m, fx.k, fx.inter, fx.top_k, fx.num_experts
+    layout13 = fx.layout13
+    a, ids, wts, w1, w2, ones = fx.a, fx.ids, fx.wts, fx.w1, fx.w2, fx.ones
+    scratch, out, tiny_buf = fx.scratch, fx.out, fx.tiny_buf
+    valid_zero_13, valid_zero_2 = fx.valid_zero_13, fx.valid_zero_2
+    # Plane contract helper enforces metadata + tensor storage and rejects bad descriptors.
+    good_plane = fx.good_plane
+    assert (
+        validate_nvfp4_decode_tc_csf_plane(
+            good_plane,
+            rows=2 * inter,
+            columns=k // 16,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+            name="w1s_base",
+        )
+        is valid_zero_13
+    )
+    bad_dest_plane = SimpleNamespace(**{**good_plane.__dict__, "destination": 1})
+    with pytest.raises(ValueError, match="destination=0"):
+        validate_nvfp4_decode_tc_csf_plane(
+            bad_dest_plane,
+            rows=2 * inter,
+            columns=k // 16,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+            name="w1s_base",
+        )
+    bad_storage_plane = SimpleNamespace(**{**good_plane.__dict__, "storage": None})
+    with pytest.raises(TypeError, match="Tensor storage"):
+        validate_nvfp4_decode_tc_csf_plane(
+            bad_storage_plane,
+            rows=2 * inter,
+            columns=k // 16,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+            name="w1s_base",
+        )
+    assert (
+        TPMoEFP4Binding.__dataclass_fields__["csf_inline_scales_validated"].default
+        is False
+    )
+
+    # Wrong dtype, non-contiguous, and unaligned buffers must fail closed.
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        validate_nvfp4_decode_tc_csf_storage(
+            valid_zero_13.view(torch.int8),
+            rows=2 * inter,
+            columns=k // 16,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+            name="w1s_base",
+        )
+    unaligned_parent = torch.zeros(layout13.source_records + 16, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        validate_nvfp4_decode_tc_csf_storage(
+            unaligned_parent[1 : 1 + layout13.source_records],
+            rows=2 * inter,
+            columns=k // 16,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+            name="w1s_base",
+        )
+    non_contig = torch.zeros(layout13.source_records * 2, dtype=torch.uint8)[::2]
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        validate_nvfp4_decode_tc_csf_storage(
+            non_contig,
+            rows=2 * inter,
+            columns=k // 16,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+            name="w1s_base",
+        )
+
+    expanded_bundle = _Nvfp4DecodeTcBundle(
+        (None, None, None, None),
+        max_m=m,
+        top_k=top_k,
+        k=k,
+        inter=inter,
+        num_experts=num_experts,
+        w13_layout="w13",
+        csf_inline_scales=False,
+    )
+    with pytest.raises(ValueError, match="csf_inline_scales"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+            compiled=expanded_bundle,
+        )
+
+    csf_bundle = _Nvfp4DecodeTcBundle(
+        (None, None, None, None),
+        max_m=m,
+        top_k=top_k,
+        k=k,
+        inter=inter,
+        num_experts=num_experts,
+        w13_layout="w13",
+        csf_inline_scales=True,
+    )
+    with pytest.raises(ValueError, match="w13_layout"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            w13_layout="w31",
+            csf_inline_scales=True,
+            compiled=csf_bundle,
+        )
+
+    wrong_experts_bundle = _Nvfp4DecodeTcBundle(
+        (None, None, None, None),
+        max_m=m,
+        top_k=top_k,
+        k=k,
+        inter=inter,
+        num_experts=num_experts + 1,
+        w13_layout="w13",
+        csf_inline_scales=True,
+    )
+    with pytest.raises(ValueError, match="num_experts"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+            compiled=wrong_experts_bundle,
+        )
+
+    for off_kwargs in ({"off_w1s": 16}, {"off_w2s": 16}):
+        with pytest.raises(ValueError, match="zero scale base offsets"):
+            launch_nvfp4_decode_tc(
+                a=a,
+                topk_ids=ids,
+                topk_weights=wts,
+                w1_base=w1,
+                w1s_base=valid_zero_13,
+                w2_base=w2,
+                w2s_base=valid_zero_2,
+                w1_alphas=ones,
+                w2_alphas=ones,
+                a1_gscale=ones,
+                a2_gscale=ones,
+                scratch=scratch,
+                output=out,
+                num_experts=num_experts,
+                inter=inter,
+                csf_inline_scales=True,
+                compiled=csf_bundle,
+                **off_kwargs,
+            )
+
+    with pytest.raises(ValueError, match="at least"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=tiny_buf,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+            compiled=csf_bundle,
+        )
+
+    truncated_13 = torch.zeros(layout13.source_records + 2, dtype=torch.uint8)
+    truncated_13[:8].view(torch.int64).fill_(layout13.source_records + 2)
+    truncated_13[8:16].view(torch.int64).fill_(1)
+    with pytest.raises(ValueError, match="truncated"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=truncated_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+            compiled=csf_bundle,
+        )
+
+    with pytest.raises(ValueError, match="use_slot_map"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            gather_src_slots=torch.zeros(num_experts, dtype=torch.int32),
+            csf_inline_scales=True,
+            compiled=csf_bundle,
+        )
+    with pytest.raises(ValueError, match="slot-map"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            gather_src_slots=torch.zeros(num_experts, dtype=torch.int32),
+            csf_inline_scales=True,
+            compiled=None,
+        )
+
+    # Launching unvalidated inline CSF scales during CUDA graph capture must fail closed.
+    orig_cap = tc_mod._is_cuda_stream_capturing
+    try:
+        tc_mod._is_cuda_stream_capturing = lambda _dev: True
+        with pytest.raises(
+            ValueError, match="must be validated before CUDA graph capture"
+        ):
+            launch_nvfp4_decode_tc(
+                a=a,
+                topk_ids=ids,
+                topk_weights=wts,
+                w1_base=w1,
+                w1s_base=valid_zero_13,
+                w2_base=w2,
+                w2s_base=valid_zero_2,
+                w1_alphas=ones,
+                w2_alphas=ones,
+                a1_gscale=ones,
+                a2_gscale=ones,
+                scratch=scratch,
+                output=out,
+                num_experts=num_experts,
+                inter=inter,
+                csf_inline_scales=True,
+                csf_scales_validated=False,
+                compiled=csf_bundle,
+            )
+    finally:
+        tc_mod._is_cuda_stream_capturing = orig_cap
+
+    # Metadata-free compiled tuples must be rejected for both expanded and inline modes.
+    for inline_flag in (False, True):
+        with pytest.raises(TypeError, match="compile_nvfp4_decode_tc"):
+            launch_nvfp4_decode_tc(
+                a=a,
+                topk_ids=ids,
+                topk_weights=wts,
+                w1_base=w1,
+                w1s_base=valid_zero_13,
+                w2_base=w2,
+                w2s_base=valid_zero_2,
+                w1_alphas=ones,
+                w2_alphas=ones,
+                a1_gscale=ones,
+                a2_gscale=ones,
+                scratch=scratch,
+                output=out,
+                num_experts=num_experts,
+                inter=inter,
+                csf_inline_scales=inline_flag,
+                compiled=tuple(csf_bundle),
+            )
+
+
+def test_nvfp4_decode_tc_geometry_scale_and_bundle_validation() -> None:
+    from b12x.moe._shared.kernels import nvfp4_decode_tc as tc_mod
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        _Nvfp4DecodeTcBundle,
+        launch_nvfp4_decode_tc,
+        nvfp4_decode_tc_supported,
+    )
+
+    fx = _make_csf_inline_cpu_fixture()
+    m, k, inter, top_k, num_experts = fx.m, fx.k, fx.inter, fx.top_k, fx.num_experts
+    a, ids, wts, w1, w2, ones = fx.a, fx.ids, fx.wts, fx.w1, fx.w2, fx.ones
+    scratch, out = fx.scratch, fx.out
+    valid_zero_13, valid_zero_2 = fx.valid_zero_13, fx.valid_zero_2
+    expanded_bundle, csf_bundle = fx.expanded_bundle, fx.csf_bundle
+    assert nvfp4_decode_tc_supported(
+        k=2048, inter=512, m=8, top_k=8, csf_inline_scales=True
+    )
+    assert nvfp4_decode_tc_supported(
+        k=2560, inter=640, m=8, top_k=10, csf_inline_scales=True
+    )
+    assert not nvfp4_decode_tc_supported(
+        k=2560, inter=640, m=32, top_k=10, csf_inline_scales=True
+    )
+    assert not nvfp4_decode_tc_supported(
+        k=2560, inter=640, m=8, top_k=10, split_fc1_scales=True, csf_inline_scales=True
+    )
+    assert not nvfp4_decode_tc_supported(
+        k=16640, inter=128, m=1, top_k=1, csf_inline_scales=True
+    )
+    assert nvfp4_decode_tc_supported(
+        k=16384, inter=128, m=1, top_k=1, csf_inline_scales=True
+    )
+
+    # Direct inline CSF compile and launch must reject unaligned geometries (e.g., inter=192 or k=128).
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import compile_nvfp4_decode_tc
+
+    for bad_k, bad_inter in ((256, 192), (128, 128), (384, 128), (16640, 128)):
+        with pytest.raises(ValueError, match="16384|k % 256 == 0"):
+            compile_nvfp4_decode_tc(
+                m=m,
+                k=bad_k,
+                inter=bad_inter,
+                top_k=top_k,
+                num_experts=num_experts,
+                csf_inline_scales=True,
+                device_ordinal=0,
+            )
+        bad_a = torch.zeros((m, bad_k), dtype=torch.bfloat16)
+        bad_out = torch.zeros((m, bad_k), dtype=torch.bfloat16)
+        bad_bundle = _Nvfp4DecodeTcBundle(
+            (None, None, None, None),
+            max_m=m,
+            top_k=top_k,
+            k=bad_k,
+            inter=bad_inter,
+            num_experts=num_experts,
+            w13_layout="w13",
+            csf_inline_scales=True,
+        )
+        with pytest.raises(ValueError, match="16384|k % 256 == 0"):
+            launch_nvfp4_decode_tc(
+                a=bad_a,
+                topk_ids=ids,
+                topk_weights=wts,
+                w1_base=w1,
+                w1s_base=valid_zero_13,
+                w2_base=w2,
+                w2s_base=valid_zero_2,
+                w1_alphas=ones,
+                w2_alphas=ones,
+                a1_gscale=ones,
+                a2_gscale=ones,
+                scratch=scratch,
+                output=bad_out,
+                num_experts=num_experts,
+                inter=bad_inter,
+                csf_inline_scales=True,
+                compiled=bad_bundle,
+            )
+
+    # Compiled bundle per_expert_a1/per_expert_a2 and scale lengths must be enforced before launch.
+    scalar_one = torch.ones((1,), dtype=torch.float32)
+    short_scales = torch.ones((num_experts - 1,), dtype=torch.float32)
+    with pytest.raises(ValueError, match="per_expert_a1"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=scalar_one,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+            compiled=csf_bundle,
+        )
+    with pytest.raises(ValueError, match="per_expert_a2"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=scalar_one,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+            compiled=csf_bundle,
+        )
+    scalar_bundle = _Nvfp4DecodeTcBundle(
+        (None, None, None, None),
+        max_m=m,
+        top_k=top_k,
+        k=k,
+        inter=inter,
+        num_experts=num_experts,
+        w13_layout="w13",
+        per_expert_a1=False,
+        per_expert_a2=False,
+        csf_inline_scales=True,
+    )
+    with pytest.raises(ValueError, match="per_expert_a1"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=scalar_one,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+            compiled=scalar_bundle,
+        )
+    with pytest.raises(ValueError, match="a2_gscale"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=short_scales,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+            compiled=csf_bundle,
+        )
+    with pytest.raises(ValueError, match="w1_alphas/w2_alphas"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=short_scales,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+            compiled=csf_bundle,
+        )
+
+    # Zero-stride expanded scalar views and non-FP32 scale tensors must fail closed.
+    expanded_scalar = torch.ones((1,), dtype=torch.float32).expand(num_experts)
+    for kw in (
+        {"a1_gscale": expanded_scalar},
+        {"a2_gscale": expanded_scalar},
+        {"w1_alphas": expanded_scalar},
+        {"w2_alphas": expanded_scalar},
+    ):
+        params = dict(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+            compiled=csf_bundle,
+        )
+        params.update(kw)
+        with pytest.raises(ValueError, match="contiguous"):
+            launch_nvfp4_decode_tc(**params)
+    with pytest.raises(TypeError, match="float32"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones.to(torch.bfloat16),
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+            compiled=csf_bundle,
+        )
+
+    # Expanded bundles must also enforce num_experts compatibility, and both modes
+    # must enforce swiglu_limit, swiglu_clamp_after_silu, and fast_math compatibility.
+    wrong_exp_dense = _Nvfp4DecodeTcBundle(
+        (None, None, None, None),
+        max_m=m,
+        top_k=top_k,
+        k=k,
+        inter=inter,
+        num_experts=num_experts + 4,
+        w13_layout="w13",
+        csf_inline_scales=False,
+    )
+    with pytest.raises(ValueError, match="num_experts"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=False,
+            compiled=wrong_exp_dense,
+        )
+    for bad_kw, pat in (
+        ({"swiglu_limit": 7.0}, "swiglu_limit"),
+        ({"swiglu_clamp_after_silu": True}, "swiglu_clamp_after_silu"),
+        ({"fast_math": True}, "fast_math"),
+    ):
+        with pytest.raises(ValueError, match=pat):
+            launch_nvfp4_decode_tc(
+                a=a,
+                topk_ids=ids,
+                topk_weights=wts,
+                w1_base=w1,
+                w1s_base=valid_zero_13,
+                w2_base=w2,
+                w2s_base=valid_zero_2,
+                w1_alphas=ones,
+                w2_alphas=ones,
+                a1_gscale=ones,
+                a2_gscale=ones,
+                scratch=scratch,
+                output=out,
+                num_experts=num_experts,
+                inter=inter,
+                csf_inline_scales=True,
+                compiled=csf_bundle,
+                **bad_kw,
+            )
+
+    # Expanded mode must also reject unaligned/oversized geometry (k=384, k=16640) at compile and launch.
+    for bad_exp_k in (384, 16640):
+        with pytest.raises(ValueError, match="16384|k % 256 == 0"):
+            compile_nvfp4_decode_tc(
+                m=m,
+                k=bad_exp_k,
+                inter=inter,
+                top_k=top_k,
+                num_experts=num_experts,
+                csf_inline_scales=False,
+                device_ordinal=0,
+            )
+        with pytest.raises(ValueError, match="16384|k % 256 == 0"):
+            launch_nvfp4_decode_tc(
+                a=torch.zeros((m, bad_exp_k), dtype=torch.bfloat16),
+                topk_ids=ids,
+                topk_weights=wts,
+                w1_base=w1,
+                w1s_base=valid_zero_13,
+                w2_base=w2,
+                w2s_base=valid_zero_2,
+                w1_alphas=ones,
+                w2_alphas=ones,
+                a1_gscale=ones,
+                a2_gscale=ones,
+                scratch=scratch,
+                output=torch.zeros((m, bad_exp_k), dtype=torch.bfloat16),
+                num_experts=num_experts,
+                inter=inter,
+                csf_inline_scales=False,
+            )
+
+    # Oversized routed rows (> 256) and role-swapped routing dtypes must fail closed.
+    with pytest.raises(ValueError, match="<= 256"):
+        compile_nvfp4_decode_tc(
+            m=32,
+            k=k,
+            inter=inter,
+            top_k=10,
+            num_experts=num_experts,
+            csf_inline_scales=True,
+            device_ordinal=0,
+        )
+    with pytest.raises(ValueError, match="<= 256"):
+        launch_nvfp4_decode_tc(
+            a=torch.zeros((32, k), dtype=torch.bfloat16),
+            topk_ids=torch.zeros((32, 10), dtype=torch.int32),
+            topk_weights=torch.ones((32, 10), dtype=torch.float32),
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=torch.zeros((32, k), dtype=torch.bfloat16),
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+        )
+    with pytest.raises(TypeError, match="int32 or int64 topk_ids"):
+        compile_nvfp4_decode_tc(
+            m=m,
+            k=k,
+            inter=inter,
+            top_k=top_k,
+            num_experts=num_experts,
+            ids_dtype=torch.float32,
+            csf_inline_scales=True,
+            device_ordinal=0,
+        )
+    with pytest.raises(TypeError, match="float32 or bfloat16 topk_weights"):
+        compile_nvfp4_decode_tc(
+            m=m,
+            k=k,
+            inter=inter,
+            top_k=top_k,
+            num_experts=num_experts,
+            weights_dtype=torch.int32,
+            csf_inline_scales=True,
+            device_ordinal=0,
+        )
+    with pytest.raises(TypeError, match="int32 or int64 topk_ids"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=torch.zeros((m, top_k), dtype=torch.float32),
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+        )
+    with pytest.raises(TypeError, match="float32 or bfloat16 topk_weights"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=torch.ones((m, top_k), dtype=torch.int32),
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+        )
+
+    # _csf_default_config must handle an inline-eligible micro decode-TC config with
+    # dynamic_tile_m=None without raising TypeError on dynamic_tile_m * num_experts.
+    from b12x.moe.fused_moe._tuning import (
+        MoeDecodeConfig,
+        MoeDecodeQuery,
+        _csf_default_config,
+        _csf_inline_eligible,
+    )
+
+    q_micro_tc = MoeDecodeQuery(
+        quant_mode="nvfp4",
+        quant_modes=("nvfp4",),
+        source_format="modelopt_nvfp4",
+        activation="silu",
+        io_dtype="bfloat16",
+        num_experts=16,
+        hidden_size=256,
+        intermediate_size=128,
+        top_k=1,
+        num_tokens=16,
+        routed_rows=16,
+        route_num_experts=None,
+        route_logits_dtype=None,
+        apply_router_weight_on_input=False,
+        collect_activation_amax=False,
+        deterministic_output=None,
+        swiglu_limit=None,
+        swiglu_alpha=None,
+        swiglu_beta=None,
+        w13_layout="w13",
+        weight_layouts=("w13",),
+        w4a16_weight_layout=None,
+        w4a16_scale_format=None,
+        w4a16_block_size_m=None,
+        fast_math=True,
+        numerical_recipe=None,
+        controls=FrozenMapping({"dynamic_tile_mn": (16, 128)}),
+        csf_inline_scales=True,
+        csf_inline_scales_versioned=True,
+    )
+    cfg_micro_tc = MoeDecodeConfig(
+        backend="micro",
+        route_planner="internal",
+        max_active_clusters=None,
+        dynamic_tile_m=None,
+        dynamic_route_mode=None,
+        nvfp4_decode_tc=True,
+        csf_inline_scales=False,
+    )
+    from dataclasses import replace
+
+    from b12x.moe.fused_moe._tuning import _validate_query
+    from b12x.preparation import DeviceIdentity
+
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "SM120")
+    _validate_query(q_micro_tc, sm120)
+    _validate_query(replace(q_micro_tc, csf_inline_scales_versioned=False), sm120)
+    for bad_versioned in (1, "true", None):
+        with pytest.raises(
+            TypeError, match="csf_inline_scales_versioned must be boolean"
+        ):
+            _validate_query(
+                replace(q_micro_tc, csf_inline_scales_versioned=bad_versioned),
+                sm120,
+            )
+
+    assert _csf_inline_eligible(q_micro_tc, cfg_micro_tc) is True
+    res_cfg = _csf_default_config(q_micro_tc, cfg_micro_tc, sm120)
+    assert res_cfg.csf_inline_scales is False
+
+
+def test_nvfp4_decode_tc_buffer_alignment_and_slot_map_validation() -> None:
+    from b12x.moe._shared.kernels import nvfp4_decode_tc as tc_mod
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        _Nvfp4DecodeTcBundle,
+        launch_nvfp4_decode_tc,
+    )
+
+    fx = _make_csf_inline_cpu_fixture()
+    m, k, inter, top_k, num_experts = fx.m, fx.k, fx.inter, fx.top_k, fx.num_experts
+    a, ids, wts, w1, w2, ones = fx.a, fx.ids, fx.wts, fx.w1, fx.w2, fx.ones
+    scratch, out = fx.scratch, fx.out
+    valid_zero_13, valid_zero_2 = fx.valid_zero_13, fx.valid_zero_2
+    csf_bundle = fx.csf_bundle
+    # Non-contiguous (zero-stride expanded) and unaligned scratch views must fail closed.
+    req_scratch = nvfp4_decode_tc_scratch_nbytes(m, k, inter, top_k)
+    expanded_scratch = torch.zeros((1,), dtype=torch.uint8).expand(req_scratch)
+    unaligned_scratch = torch.zeros((req_scratch + 16,), dtype=torch.uint8)[
+        1 : 1 + req_scratch
+    ]
+    for bad_scratch in (expanded_scratch, unaligned_scratch):
+        with pytest.raises(ValueError, match="16-byte aligned and contiguous"):
+            launch_nvfp4_decode_tc(
+                a=a,
+                topk_ids=ids,
+                topk_weights=wts,
+                w1_base=w1,
+                w1s_base=valid_zero_13,
+                w2_base=w2,
+                w2s_base=valid_zero_2,
+                w1_alphas=ones,
+                w2_alphas=ones,
+                a1_gscale=ones,
+                a2_gscale=ones,
+                scratch=bad_scratch,
+                output=out,
+                num_experts=num_experts,
+                inter=inter,
+                csf_inline_scales=True,
+                compiled=csf_bundle,
+            )
+
+    # Shifted, undersized, unaligned, or non-contiguous weight buffers must fail closed.
+    w1_flat_bytes = w1.nbytes
+    unaligned_w1 = torch.zeros((w1_flat_bytes + 32,), dtype=torch.uint8)[
+        16 : 16 + w1_flat_bytes
+    ]
+    short_w1 = torch.zeros((w1_flat_bytes - 32,), dtype=torch.uint8)
+    noncontig_w1 = torch.zeros((1,), dtype=torch.uint8).expand(w1_flat_bytes)
+    for bad_w_kw, pat in (
+        ({"w1_base": unaligned_w1}, "32-byte aligned"),
+        ({"w1_base": short_w1}, "requires at least"),
+        ({"w1_base": noncontig_w1}, "contiguous w1_base"),
+        ({"off_w1": 16}, "32-byte aligned"),
+        ({"off_w1": 32}, "requires at least"),
+        (
+            {"w2_base": torch.zeros((w2.nbytes - 32,), dtype=torch.uint8)},
+            "requires at least",
+        ),
+        ({"off_w2": 32}, "requires at least"),
+        # Effective address (base+1)+31 is 32-byte aligned, but raw data_ptr is not 16-byte aligned.
+        (
+            {
+                "w1_base": torch.zeros((w1_flat_bytes + 64,), dtype=torch.uint8)[
+                    1 : 1 + w1_flat_bytes + 32
+                ],
+                "off_w1": 31,
+            },
+            "16-byte aligned w1_base",
+        ),
+    ):
+        params = dict(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+            compiled=csf_bundle,
+        )
+        params.update(bad_w_kw)
+        with pytest.raises(ValueError, match=pat):
+            launch_nvfp4_decode_tc(**params)
+
+    # Indirect slot-map mode must NOT perform blocking D2H .item() syncs on eager launches,
+    # while still validating zero-sync metadata (dtype, contiguity, alignment, nonempty active_count, slab bounds).
+    class _NoHostSyncTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data: torch.Tensor):
+            return torch.Tensor._make_subclass(cls, data, require_grad=False)
+
+        def item(self):
+            raise AssertionError(
+                "blocking host .item() sync on hot slot-map launch path"
+            )
+
+        def tolist(self):
+            raise AssertionError(
+                "blocking host .tolist() sync on hot slot-map launch path"
+            )
+
+        def cpu(self):
+            raise AssertionError(
+                "blocking host .cpu() sync on hot slot-map launch path"
+            )
+
+        def numpy(self, *, force=False):
+            raise AssertionError(
+                "blocking host .numpy() sync on hot slot-map launch path"
+            )
+
+        def __bool__(self):
+            raise AssertionError(
+                "blocking host bool() sync on hot slot-map launch path"
+            )
+
+        def __int__(self):
+            raise AssertionError("blocking host int() sync on hot slot-map launch path")
+
+    b_w1 = 2 * inter * (k // 2)
+    b_w2 = k * (inter // 2)
+    b_w1s = 2 * inter * (k // 16)
+    b_w2s = k * (inter // 16)
+    slab = ((b_w1 + b_w2 + b_w1s + b_w2s + 4095) // 4096) * 4096
+    one_slot_pool = torch.zeros((1, slab), dtype=torch.uint8)
+    slot_bundle = _Nvfp4DecodeTcBundle(
+        (None, None, None, None),
+        max_m=m,
+        top_k=top_k,
+        k=k,
+        inter=inter,
+        num_experts=num_experts,
+        w13_layout="w13",
+        use_slot_map=True,
+        csf_inline_scales=False,
+    )
+    # Reaches the CUDA device check without ever reading active_count / slot / expert values on host.
+    with pytest.raises(ValueError, match="requires CUDA tensors"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=one_slot_pool,
+            w1s_base=one_slot_pool,
+            w2_base=one_slot_pool,
+            w2s_base=one_slot_pool,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            off_w1=0,
+            off_w2=b_w1,
+            off_w1s=b_w1 + b_w2,
+            off_w2s=b_w1 + b_w2 + b_w1s,
+            w1_expert_stride=slab,
+            w2_expert_stride=slab,
+            w1s_expert_stride=slab,
+            w2s_expert_stride=slab,
+            active_count=_NoHostSyncTensor(torch.tensor([2], dtype=torch.int32)),
+            active_expert_ids=_NoHostSyncTensor(
+                torch.tensor([0, 1], dtype=torch.int32)
+            ),
+            gather_src_slots=_NoHostSyncTensor(torch.tensor([0, 1], dtype=torch.int32)),
+            csf_inline_scales=False,
+            compiled=slot_bundle,
+        )
+    # Slot-map metadata must be contiguous 4-byte aligned int32 with nonempty active_count,
+    # even during CUDA graph capture.
+    orig_cap_sm = tc_mod._is_cuda_stream_capturing
+    try:
+        tc_mod._is_cuda_stream_capturing = lambda _dev: True
+        base_sm = dict(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=one_slot_pool,
+            w1s_base=one_slot_pool,
+            w2_base=one_slot_pool,
+            w2s_base=one_slot_pool,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            off_w1=0,
+            off_w2=b_w1,
+            off_w1s=b_w1 + b_w2,
+            off_w2s=b_w1 + b_w2 + b_w1s,
+            w1_expert_stride=slab,
+            w2_expert_stride=slab,
+            w1s_expert_stride=slab,
+            w2s_expert_stride=slab,
+            active_count=torch.tensor([1], dtype=torch.int32),
+            active_expert_ids=torch.tensor([0], dtype=torch.int32),
+            gather_src_slots=torch.tensor([0], dtype=torch.int32),
+            csf_inline_scales=False,
+            compiled=slot_bundle,
+        )
+        with pytest.raises(TypeError, match="int32 gather_src_slots"):
+            launch_nvfp4_decode_tc(
+                **{
+                    **base_sm,
+                    "gather_src_slots": torch.tensor([1.0], dtype=torch.float32),
+                }
+            )
+        with pytest.raises(ValueError, match="contiguous gather_src_slots"):
+            launch_nvfp4_decode_tc(
+                **{
+                    **base_sm,
+                    "gather_src_slots": torch.zeros((4,), dtype=torch.int32)[::2],
+                }
+            )
+        with pytest.raises(ValueError, match="active_count must be nonempty"):
+            launch_nvfp4_decode_tc(
+                **{**base_sm, "active_count": torch.empty((0,), dtype=torch.int32)}
+            )
+    finally:
+        tc_mod._is_cuda_stream_capturing = orig_cap_sm
+
+    # Valid nonempty CPU operands must fail closed before CUDA submission.
+    with pytest.raises(ValueError, match="requires CUDA tensors"):
+        launch_nvfp4_decode_tc(
+            a=a,
+            topk_ids=ids,
+            topk_weights=wts,
+            w1_base=w1,
+            w1s_base=valid_zero_13,
+            w2_base=w2,
+            w2s_base=valid_zero_2,
+            w1_alphas=ones,
+            w2_alphas=ones,
+            a1_gscale=ones,
+            a2_gscale=ones,
+            scratch=scratch,
+            output=out,
+            num_experts=num_experts,
+            inter=inter,
+            csf_inline_scales=True,
+            compiled=csf_bundle,
+        )
+
+    # m == 0 returns output cleanly without launching kernels.
+    out_empty = torch.empty((0, k), dtype=torch.bfloat16)
+    res_empty = launch_nvfp4_decode_tc(
+        a=torch.empty((0, k), dtype=torch.bfloat16),
+        topk_ids=torch.empty((0, top_k), dtype=torch.int32),
+        topk_weights=torch.empty((0, top_k), dtype=torch.float32),
+        w1_base=w1,
+        w1s_base=valid_zero_13,
+        w2_base=w2,
+        w2s_base=valid_zero_2,
+        w1_alphas=ones,
+        w2_alphas=ones,
+        a1_gscale=ones,
+        a2_gscale=ones,
+        scratch=scratch,
+        output=out_empty,
+        num_experts=num_experts,
+        inter=inter,
+        csf_inline_scales=True,
+        compiled=csf_bundle,
+    )
+    assert res_empty is out_empty
+
+
+def test_nvfp4_decode_tc_csf_validation_cache_lifecycle() -> None:
+    from types import SimpleNamespace
+
+    from b12x.moe._shared.kernels import nvfp4_decode_tc as tc_mod
+    from b12x.moe.fused_moe._preparation import (
+        _CsfPlaneSnapshot,
+        _CsfValidationCacheEntry,
+    )
+
+    fx = _make_csf_inline_cpu_fixture()
+    k, inter, num_experts = fx.k, fx.inter, fx.num_experts
+    layout13 = fx.layout13
+    valid_zero_13, valid_zero_2 = fx.valid_zero_13, fx.valid_zero_2
+    good_plane, good_plane_2 = fx.good_plane, fx.good_plane_2
+    # Full validation-cache lifecycle: hit, mutate -> capture miss -> out-of-capture rebind
+    # refreshes snapshot -> subsequent capture succeeds; inference_mode storage never crashes
+    # and never populates the version cache.
+    from b12x.moe.fused_moe._preparation import _validate_or_reuse_csf_inline_planes
+
+    cache: list[_CsfValidationCacheEntry] = []
+    assert _validate_or_reuse_csf_inline_planes(
+        cache,
+        good_plane,
+        good_plane_2,
+        k=k,
+        n=inter,
+        num_experts=num_experts,
+        device=torch.device("cpu"),
+    )
+    assert len(cache) == 1
+    orig_cap2 = tc_mod._is_cuda_stream_capturing
+    try:
+        # Unchanged planes hit the cache even during CUDA graph capture.
+        tc_mod._is_cuda_stream_capturing = lambda _dev: True
+        assert _validate_or_reuse_csf_inline_planes(
+            cache,
+            good_plane,
+            good_plane_2,
+            k=k,
+            n=inter,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+        )
+        # Version-tracked in-place mutation invalidates the cache -> capture fails closed (False).
+        valid_zero_13[layout13.bases] = valid_zero_13[layout13.bases] ^ 1
+        assert not _validate_or_reuse_csf_inline_planes(
+            cache,
+            good_plane,
+            good_plane_2,
+            k=k,
+            n=inter,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+        )
+        # Rebinding outside capture revalidates and refreshes the cached snapshot.
+        tc_mod._is_cuda_stream_capturing = lambda _dev: False
+        assert _validate_or_reuse_csf_inline_planes(
+            cache,
+            good_plane,
+            good_plane_2,
+            k=k,
+            n=inter,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+        )
+        # Subsequent capture-time bind hits the refreshed snapshot and succeeds.
+        tc_mod._is_cuda_stream_capturing = lambda _dev: True
+        assert _validate_or_reuse_csf_inline_planes(
+            cache,
+            good_plane,
+            good_plane_2,
+            k=k,
+            n=inter,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+        )
+        valid_zero_13[layout13.bases] = valid_zero_13[layout13.bases] ^ 1
+
+        # Inference-mode storage has no version counter: validates cleanly outside capture
+        # without raising RuntimeError, does not populate the version cache, and fails closed
+        # if bound fresh during capture.
+        with torch.inference_mode():
+            inf_13 = valid_zero_13.clone()
+            inf_2 = valid_zero_2.clone()
+        assert inf_13.is_inference()
+        inf_plane_13 = SimpleNamespace(**{**good_plane.__dict__, "storage": inf_13})
+        inf_plane_2 = SimpleNamespace(**{**good_plane_2.__dict__, "storage": inf_2})
+        inf_cache: list[object] = []
+        tc_mod._is_cuda_stream_capturing = lambda _dev: False
+        assert _validate_or_reuse_csf_inline_planes(
+            inf_cache,
+            inf_plane_13,
+            inf_plane_2,
+            k=k,
+            n=inter,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+        )
+        assert len(inf_cache) == 0
+        tc_mod._is_cuda_stream_capturing = lambda _dev: True
+        assert not _validate_or_reuse_csf_inline_planes(
+            inf_cache,
+            inf_plane_13,
+            inf_plane_2,
+            k=k,
+            n=inter,
+            num_experts=num_experts,
+            device=torch.device("cpu"),
+        )
+    finally:
+        tc_mod._is_cuda_stream_capturing = orig_cap2
+
+    assert len(cache) == 1 and isinstance(cache[0], _CsfValidationCacheEntry)
+    # eq=False avoids auto-generated dataclass __eq__ invoking multi-element Tensor.__eq__
+    # (which raises RuntimeError on distinct same-class instances holding multi-element tensors).
+    other_snap = _CsfPlaneSnapshot(
+        plane=good_plane,
+        storage=valid_zero_13.clone(),
+        data_ptr=int(valid_zero_13.data_ptr()),
+        version=cache[0].first.version,
+    )
+    other_entry = _CsfValidationCacheEntry(
+        first=other_snap,
+        second=cache[0].second,
+        k=k,
+        n=inter,
+        num_experts=num_experts,
+        device=torch.device("cpu"),
+    )
+    assert (cache[0].first == other_snap) is False
+    assert (cache[0] == other_entry) is False
+    # Scale expansion decoder must share the expert weights compressed scale storage.
+    from b12x.moe.fused_moe._preparation import _require_matching_csf_inline_storage
+
+    dec_a = SimpleNamespace(
+        first=SimpleNamespace(scales=good_plane),
+        second=SimpleNamespace(scales=good_plane_2),
+    )
+    dec_same = SimpleNamespace(
+        first=SimpleNamespace(scales=SimpleNamespace(storage=valid_zero_13)),
+        second=SimpleNamespace(scales=SimpleNamespace(storage=valid_zero_2)),
+    )
+    dec_diff = SimpleNamespace(
+        first=SimpleNamespace(scales=SimpleNamespace(storage=valid_zero_13.clone())),
+        second=SimpleNamespace(scales=SimpleNamespace(storage=valid_zero_2)),
+    )
+    _require_matching_csf_inline_storage(dec_same, dec_a)
+    with pytest.raises(ValueError, match="share the expert weights"):
+        _require_matching_csf_inline_storage(dec_diff, dec_a)
+
+
+def _csf_group_record_count(plane, expert: int, group: int) -> int:
+    """Read exact stored exception count for (expert, group) from a prepared CSF plane."""
+    layout = plane.geometry
+    storage = plane.storage.detach().cpu()
+    page = group // 32
+    prefix_idx = expert * layout.prefixes + group + page
+    off_start = layout.offsets + prefix_idx * 2
+    pair = storage[off_start : off_start + 4].view(torch.uint16)
+    return int(pair[1].item()) - int(pair[0].item())
+
+
+def _inject_csf_exception_regimes(
+    swizzled: torch.Tensor, rows: int, columns: int
+) -> torch.Tensor:
+    """Populate 0-exception, sparse, multi-chunk (>32), same-row, multi-page, and tail CSF groups."""
+    e = int(swizzled.shape[0])
+    logical = (
+        swizzled.view(torch.uint8)
+        .reshape(e, rows // 128, columns // 4, 32, 4, 4)
+        .permute(0, 1, 4, 3, 2, 5)
+        .contiguous()
+        .reshape(e, rows, columns)
+        .clone()
+    )
+    # Keep all baseline scales in a tight valid positive E4M3 window [48, 63] so
+    # every row base is <= 48 and every injected value >= 96 is guaranteed to emit
+    # an explicit CSF exception record.
+    logical.clamp_(48, 63)
+
+    # Expert 0: zero exceptions across the entire matrix.
+    logical[0] = 52 + (
+        torch.arange(rows * columns, device=logical.device, dtype=torch.int32).reshape(
+            rows, columns
+        )
+        % 12
+    ).to(torch.uint8)
+
+    # Expert 1: group (rg=0, cg=0) has >32 exceptions (multi-chunk warp ballot)
+    # including 4 exceptions in the SAME row (row 4, cols 0..3) and hits across
+    # multiple 16-row slices; also populate exceptions in quad slices cg=1,2,3
+    # and in the last column group (covering FC2 tail_k64==2 when columns==40).
+    if e > 1:
+        logical[1, :128, :] = 48
+        # 4 exceptions in the same row (row 4, cols 0..3)
+        logical[1, 4, 0] = 96
+        logical[1, 4, 1] = 100
+        logical[1, 4, 2] = 104
+        logical[1, 4, 3] = 108
+        # 40 loop writes across rows 0..127 (1 overlaps row 4 col 1) -> 43 distinct records (> 32 chunk size)
+        for idx in range(40):
+            r = (idx * 3 + 1) % 128
+            c = idx % 4
+            logical[1, r, c] = 98 + (idx % 20)
+        # Exceptions in quad slices s=1,2,3 (cols 4..15) and final column group
+        for cg in (1, 2, 3, columns // 4 - 1):
+            if cg * 4 + 3 < columns:
+                logical[1, 19, cg * 4 + (cg % 4)] = 110 + (cg % 10)
+        # Exceptions in second row group (rg=1 -> gate/up other half) and page > 0
+        if rows >= 256:
+            logical[1, 128:, :] = 48
+            logical[1, 128 + 21, 1] = 114
+            logical[1, rows - 5, columns - 1] = 118
+
+    # Expert 2: single sparse exception in (rg=0, cg=0) + odd-offset group parity.
+    if e > 2:
+        logical[2] = 54
+        logical[2, 17, 3] = 112
+        if rows >= 256:
+            logical[2, 145, 2] = 116
+
+    reswizzled = (
+        logical.reshape(e, rows // 128, 4, 32, columns // 4, 4)
+        .permute(0, 1, 4, 3, 2, 5)
+        .contiguous()
+        .reshape_as(swizzled.view(torch.uint8))
+        .view(swizzled.dtype)
+    )
+    return reswizzled
+
+
+@pytest.mark.parametrize(
+    "m,k,inter,top_k,w13_layout",
+    [
+        (1, 256, 128, 2, "w13"),
+        (8, 2048, 512, 1, "w13"),
+        (8, 2560, 640, 1, "w31"),
+        (8, 2048, 512, 8, "w13"),
+        (8, 2560, 640, 10, "w31"),
+    ],
+)
+def test_fused_moe_nvfp4_decode_tc_csf_inline_parity_and_graph_replay(
+    m: int, k: int, inter: int, top_k: int, w13_layout: str
+) -> None:
+    require_b12x()
+    device = torch.device("cuda:0")
+    num_experts = max(16, top_k + 4)
+    if not nvfp4_decode_tc_supported(
+        k=k,
+        inter=inter,
+        m=m,
+        top_k=top_k,
+        activation="silu",
+        w13_layout=w13_layout,
+        csf_inline_scales=True,
+    ):
+        pytest.skip("SM120+ NVFP4 decode TC inline CSF not supported for this geometry")
+
+    from .test_nvfp4_csf import compress_fixture
+
+    w1_fp4, w1_s, w1_alpha, a1_gs, w2_fp4, w2_s, w2_alpha, a2_gs = _make_nvfp4_weights(
+        num_experts, k, inter, device, seed=901 + m + inter
+    )
+    w1_s = _inject_csf_exception_regimes(w1_s, 2 * inter, k // 16)
+    w2_s = _inject_csf_exception_regimes(w2_s, k, inter // 16)
+
+    weight_plan = fused_moe.plan_weights(
+        source=fused_moe.PackedSource(format="modelopt_nvfp4", w13_layout=w13_layout),
+        activation=fused_moe.ActivationSpec(
+            mode="a4",
+            nonlinearity="silu",
+            io_dtype=torch.bfloat16,
+        ),
+        geometry=fused_moe.MoEGeometry(
+            num_experts=num_experts, hidden_size=k, intermediate_size=inter
+        ),
+    )
+    packed = fused_moe.PackedWeights(
+        w13=w1_fp4.clone(),
+        w2=w2_fp4.clone(),
+        w13_block_scales=w1_s.clone(),
+        w2_block_scales=w2_s.clone(),
+        w13_global_scales=w1_alpha.clone(),
+        w2_global_scales=w2_alpha.clone(),
+        input_scale=a1_gs.clone(),
+        intermediate_scale=a2_gs.clone(),
+        immutable_input_scales=True,
+    )
+    scratch_s1 = torch.empty_like(w1_s)
+    scratch_s2 = torch.empty_like(w2_s)
+    compressed = fused_moe.Nvfp4CsfWeights(
+        packed=fused_moe.PackedWeights(
+            w13=w1_fp4.clone(),
+            w2=w2_fp4.clone(),
+            w13_block_scales=scratch_s1,
+            w2_block_scales=scratch_s2,
+            w13_global_scales=w1_alpha.clone(),
+            w2_global_scales=w2_alpha.clone(),
+            input_scale=a1_gs.clone(),
+            intermediate_scale=a2_gs.clone(),
+            immutable_input_scales=True,
+        ),
+        w13_scales=compress_fixture(w1_s, 2 * inter, k // 16),
+        w2_scales=compress_fixture(w2_s, k, inter // 16),
+    )
+    exp_native = fused_moe.prepare_weights(plan=weight_plan, weights=packed)
+    exp_csf = fused_moe.prepare_weights(plan=weight_plan, weights=compressed)
+
+    # Confirm scratch buffers alias the prepared expanded-scale storage directly.
+    assert scratch_s1.data_ptr() == exp_csf._impl.w1_blockscale.data_ptr()
+    assert scratch_s2.data_ptr() == exp_csf._impl.w2_blockscale.data_ptr()
+
+    # Verify exact encoded CSF exception regimes on the prepared compressed planes:
+    # expert 0 -> 0 exceptions, expert 1 -> multi-chunk (>32), expert 2 -> 1 sparse.
+    p13 = exp_csf._impl.nvfp4_csf.first.scales
+    p2 = exp_csf._impl.nvfp4_csf.second.scales
+    assert _csf_group_record_count(p2, 0, 0) == 0
+    assert _csf_group_record_count(p2, 1, 0) > 32
+    assert _csf_group_record_count(p2, 2, 0) == 1
+    assert _csf_group_record_count(p13, 0, 0) == 0
+    # For w31, row rotation shifts original rg=0 into the second half (rg = inter // 128).
+    rg0_rot = 0 if w13_layout == "w13" else (inter // 128)
+    cg_stride_13 = (k // 16) // 4
+    assert _csf_group_record_count(p13, 1, rg0_rot * cg_stride_13) > 32
+    assert _csf_group_record_count(p13, 2, rg0_rot * cg_stride_13) == 1
+    if p13.geometry.groups > 32:
+        # Confirm at least one exception sits on page > 0 (group >= 32).
+        assert any(
+            _csf_group_record_count(p13, 1, g) > 0
+            for g in range(32, p13.geometry.groups)
+        )
+
+    torch.manual_seed(955 + m)
+    x = torch.randn((m, k), dtype=torch.bfloat16, device=device) * 0.25
+    # Guarantee experts 0, 1, 2 (zero/multi-chunk/sparse exceptions) are routed.
+    if top_k == 1:
+        topk_ids = (
+            torch.arange(m, dtype=torch.int32, device=device) % num_experts
+        ).view(m, 1)
+    else:
+        topk_ids = torch.randint(
+            0, num_experts, (m, top_k), dtype=torch.int32, device=device
+        )
+        topk_ids[0, 0] = 0
+        topk_ids[0, 1] = 1
+        if top_k > 2:
+            topk_ids[0, 2] = 2
+    topk_weights = torch.softmax(
+        torch.randn((m, top_k), dtype=torch.float32, device=device), dim=-1
+    ).contiguous()
+
+    cfg_exp = MoeDecodeConfig(
+        backend="micro",
+        route_planner="internal",
+        max_active_clusters=None,
+        nvfp4_decode_tc=True,
+        csf_inline_scales=False,
+    )
+    cfg_inl = MoeDecodeConfig(
+        backend="micro",
+        route_planner="internal",
+        max_active_clusters=None,
+        nvfp4_decode_tc=True,
+        csf_inline_scales=True,
+    )
+
+    out_exp = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+    out_inl = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+
+    with (
+        _prepare_nvfp4_binding(
+            a=x,
+            experts=exp_native,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            output=out_exp,
+            decode_config=cfg_exp,
+        ) as (b_exp, _st_exp),
+        _prepare_nvfp4_binding(
+            a=x,
+            experts=exp_csf,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            output=out_inl,
+            decode_config=cfg_inl,
+        ) as (b_inl, st_inl),
+    ):
+        assert (
+            st_inl.uses_expanded_nvfp4_scales(
+                num_tokens=m,
+                a4_prefill=False,
+                route_ids_dtype=topk_ids.dtype,
+                has_route_map=False,
+                collect_activation_amax=False,
+            )
+            is False
+        )
+
+        # Poison expanded scale scratch buffers to prove inline CSF never reads them.
+        scratch_s1.view(torch.uint8).fill_(0xFF)
+        scratch_s2.view(torch.uint8).fill_(0xFF)
+
+        fused_moe.run(binding=b_exp)
+        fused_moe.run(binding=b_inl)
+        torch.cuda.synchronize()
+
+        assert torch.isfinite(out_inl).all()
+        assert int(torch.count_nonzero(out_inl).item()) > 0
+        if top_k == 1:
+            # With no cross-expert BF16 atomicAdd contention, inline CSF is bit-exact.
+            assert torch.equal(out_inl, out_exp)
+        else:
+            assert _cos(out_inl, out_exp) >= 0.9999
+
+        # Verify CUDA graph capture and replay with frozen kernel resolution,
+        # mutated inputs, poisoned expanded scale scratch, and an inactive (-1) row.
+        misses_before = compile_cache_info()["compile_misses"]
+        with kernel_resolution_guard("nvfp4_decode_tc csf_inline graph replay"):
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                fused_moe.run(binding=b_inl)
+            torch.cuda.synchronize()
+
+            x.mul_(0.5)
+            if m > 1:
+                topk_ids[-1, :] = -1
+            scratch_s1.view(torch.uint8).fill_(0xAA)
+            scratch_s2.view(torch.uint8).fill_(0xAA)
+            g.replay()
+            torch.cuda.synchronize()
+        assert compile_cache_info()["compile_misses"] == misses_before
+        fused_moe.run(binding=b_exp)
+        torch.cuda.synchronize()
+
+        live_m = m - 1 if m > 1 else m
+        if top_k == 1:
+            assert torch.equal(out_inl[:live_m], out_exp[:live_m])
+        else:
+            assert _cos(out_inl[:live_m], out_exp[:live_m]) >= 0.9999
+        if m > 1:
+            assert float(out_inl[-1].abs().max().item()) == 0.0
+        del g
+
+
+def test_nvfp4_decode_tc_direct_launch_csf_inline_w31_parity() -> None:
+    """Direct launch_nvfp4_decode_tc with w13_layout='w31' matches expanded w13."""
+    require_b12x()
+    device = torch.device("cuda:0")
+    from b12x._lib.quant._csf_prepare import prepare_csf_payload
+    from b12x.loader._csf_source import upload_csf_planes
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        launch_nvfp4_decode_tc,
+        nvfp4_decode_tc_scratch_nbytes,
+    )
+    from .test_nvfp4_csf import compress_fixture
+
+    m, k, inter, top_k, num_experts = 4, 256, 128, 1, 8
+    w1_fp4, w1_s, w1_alpha, a1_gs, w2_fp4, w2_s, w2_alpha, a2_gs = _make_nvfp4_weights(
+        num_experts, k, inter, device, seed=1337
+    )
+    w1_s = _inject_csf_exception_regimes(w1_s, 2 * inter, k // 16)
+    w2_s = _inject_csf_exception_regimes(w2_s, k, inter // 16)
+
+    # Construct independent gate-first (w31) weights and scales by swapping halves.
+    w1_w31 = torch.cat((w1_fp4[:, inter:, :], w1_fp4[:, :inter, :]), dim=1).contiguous()
+    logical_s1 = (
+        w1_s.view(torch.uint8)
+        .reshape(num_experts, (2 * inter) // 128, (k // 16) // 4, 32, 4, 4)
+        .permute(0, 1, 4, 3, 2, 5)
+        .contiguous()
+        .reshape(num_experts, 2 * inter, k // 16)
+    )
+    logical_s1_w31 = torch.cat(
+        (logical_s1[:, inter:, :], logical_s1[:, :inter, :]), dim=1
+    ).contiguous()
+    w1_s_w31 = (
+        logical_s1_w31.reshape(
+            num_experts, (2 * inter) // 128, 4, 32, (k // 16) // 4, 4
+        )
+        .permute(0, 1, 4, 3, 2, 5)
+        .contiguous()
+        .reshape_as(w1_s.view(torch.uint8))
+        .view(w1_s.dtype)
+    )
+
+    p13_w31 = prepare_csf_payload(
+        upload_csf_planes(
+            compress_fixture(w1_s_w31, 2 * inter, k // 16).planes, device
+        ),
+        destination=0,
+        rotation=0,
+    )
+    p2 = prepare_csf_payload(
+        upload_csf_planes(compress_fixture(w2_s, k, inter // 16).planes, device),
+        destination=0,
+        rotation=0,
+    )
+
+    torch.manual_seed(1338)
+    x = torch.randn((m, k), dtype=torch.bfloat16, device=device) * 0.25
+    topk_ids = torch.arange(m, dtype=torch.int32, device=device).view(m, 1)
+    topk_weights = torch.ones((m, 1), dtype=torch.float32, device=device)
+    scratch = torch.empty(
+        nvfp4_decode_tc_scratch_nbytes(m, k, inter, top_k),
+        dtype=torch.uint8,
+        device=device,
+    )
+    out_exp = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+    out_inl = torch.empty((m, k), dtype=torch.bfloat16, device=device)
+
+    launch_nvfp4_decode_tc(
+        a=x,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        w1_base=w1_fp4,
+        w1s_base=w1_s,
+        w2_base=w2_fp4,
+        w2s_base=w2_s,
+        w1_alphas=w1_alpha,
+        w2_alphas=w2_alpha,
+        a1_gscale=a1_gs,
+        a2_gscale=a2_gs,
+        scratch=scratch,
+        output=out_exp,
+        num_experts=num_experts,
+        inter=inter,
+        w13_layout="w13",
+        csf_inline_scales=False,
+    )
+    launch_nvfp4_decode_tc(
+        a=x,
+        topk_ids=topk_ids,
+        topk_weights=topk_weights,
+        w1_base=w1_w31,
+        w1s_base=p13_w31.storage,
+        w2_base=w2_fp4,
+        w2s_base=p2.storage,
+        w1_alphas=w1_alpha,
+        w2_alphas=w2_alpha,
+        a1_gscale=a1_gs,
+        a2_gscale=a2_gs,
+        scratch=scratch,
+        output=out_inl,
+        num_experts=num_experts,
+        inter=inter,
+        w13_layout="w31",
+        csf_inline_scales=True,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(out_inl, out_exp)
 
 
 _FP4_DEQUANT_LUT = (

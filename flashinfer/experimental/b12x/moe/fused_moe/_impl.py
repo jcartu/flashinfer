@@ -1460,6 +1460,7 @@ class TPMoEFP4Binding:
     scales_expanded: bool = False
     a_scales: torch.Tensor | None = None
     csf_route_pack: bool = False
+    csf_inline_scales_validated: bool = False
     mixed_trellis_binding: object | None = None
     mixed_trellis_buffers: object | None = None
     exl3_roofline_launches: object | None = None
@@ -16786,12 +16787,37 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
         return scatter_output
 
     if impl == "micro" and quant_mode == "nvfp4" and plan.decode_config.nvfp4_decode_tc:
-        if inline_scales is not None:
-            raise ValueError("nvfp4_decode_tc does not support inline CSF scales")
         from b12x.moe._shared.kernels.nvfp4_decode_tc import (
             launch_nvfp4_decode_tc,
+            validate_nvfp4_decode_tc_csf_plane,
         )
 
+        if inline_scales is not None:
+            if binding.csf_inline_scales_validated:
+                w1s_inline = inline_scales[0].storage
+                w2s_inline = inline_scales[1].storage
+            else:
+                w1s_inline = validate_nvfp4_decode_tc_csf_plane(
+                    inline_scales[0],
+                    rows=2 * n,
+                    columns=k // 16,
+                    num_experts=weight_E,
+                    device=a.device,
+                    name="w1s_base",
+                    check_header=False,
+                )
+                w2s_inline = validate_nvfp4_decode_tc_csf_plane(
+                    inline_scales[1],
+                    rows=k,
+                    columns=n // 16,
+                    num_experts=weight_E,
+                    device=a.device,
+                    name="w2s_base",
+                    check_header=False,
+                )
+        else:
+            w1s_inline = w1_blockscale
+            w2s_inline = w2_blockscale
         nvfp4_tc = binding.nvfp4_decode_tc_launches
         compiled_tc = (
             nvfp4_tc.kernels.get(flat_ids.dtype) if nvfp4_tc is not None else None
@@ -16801,9 +16827,9 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             topk_ids=flat_ids.view(m, num_topk),
             topk_weights=flat_weights.view(m, num_topk),
             w1_base=w1_fp4,
-            w1s_base=w1_blockscale,
+            w1s_base=w1s_inline,
             w2_base=w2_fp4,
-            w2s_base=w2_blockscale,
+            w2s_base=w2s_inline,
             w1_alphas=wv.w1_alpha,
             w2_alphas=wv.w2_alpha,
             a1_gscale=input_gs,
@@ -16817,6 +16843,10 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             swiglu_limit=swiglu_limit,
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
             fast_math=bool(fast_math),
+            csf_inline_scales=inline_scales is not None,
+            csf_scales_validated=(
+                inline_scales is not None and binding.csf_inline_scales_validated
+            ),
             compiled=compiled_tc,
             max_tokens=plan.max_rows // num_topk,
         )

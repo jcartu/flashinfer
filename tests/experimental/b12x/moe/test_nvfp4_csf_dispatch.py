@@ -25,9 +25,14 @@ def test_prepared_compressed_planes_race_both_scale_decoders(capacity):
     for config in csf_configs:
         assert MoeDecodeConfig.from_config(FrozenMapping(config.to_dict())) == config
         if config.csf_inline_scales:
-            assert config.backend == "dynamic"
+            assert config.backend == "dynamic" or (
+                config.backend == "micro" and config.nvfp4_decode_tc
+            )
             assert not config.nvfp4_materialize_intermediate
-            assert config.dynamic_tile_m in {16, 32}
+            if config.backend == "dynamic":
+                assert config.dynamic_tile_m in {16, 32}
+            else:
+                assert config.dynamic_tile_m is None
 
 
 @pytest.mark.parametrize("mode", ["nvfp4", "w4a8_mx"])
@@ -131,7 +136,9 @@ def test_expansion_only_families_reject_inline_override(mode, n, backend, materi
     expanded = next(
         c
         for c in configs
-        if c.backend == backend and c.nvfp4_materialize_intermediate == materialized
+        if c.backend == backend
+        and c.nvfp4_materialize_intermediate == materialized
+        and not c.nvfp4_decode_tc
     )
     assert not expanded.csf_inline_scales
     with pytest.raises(ValueError, match="prepared compressed planes"):

@@ -78,8 +78,9 @@ configuration and programs before CUDA graph capture. Explicit
 rejected during planning. On SM120,
 untuned preparation prefers inline scales for moderate routing density and
 expansion for tiny calls, compact N64 W4A8, and dense prefill. Inline readers
-cover M16/M32 NVFP4 W4A4 and MXFP4 W4A8 tiles, native compact N64 MXFP4 W4A8
-micro kernels, and packed W4A16 kernels. Scalar kernels,
+cover M16/M32 NVFP4 W4A4 and MXFP4 W4A8 tiles, SM120 NVFP4 W4A4 decode TC
+kernels (`nvfp4_decode_tc`), native compact N64 MXFP4 W4A8 micro kernels, and
+packed W4A16 kernels. Scalar kernels,
 M64/M128 activation-quantized tiles, materialized NVFP4 W4A4,
 source-native W4A16, dense GEMM, and the optional
 W4A16 activation-prefill path consume expanded scales. Unsupported inline

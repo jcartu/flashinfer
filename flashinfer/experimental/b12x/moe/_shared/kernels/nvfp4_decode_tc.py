@@ -23,6 +23,8 @@ same FC1 and FC2 kernels without cooperative grid barriers.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -35,14 +37,17 @@ from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_c
 from b12x._lib.intrinsics.atomics import scatter_add_bf16x2
 from b12x._lib.intrinsics.math import fabs_f32
 from b12x._lib.intrinsics.memory import (
+    ld_global_nc_u8,
+    ld_global_nc_u16,
     ld_global_nc_u32,
+    ld_global_nc_u64,
     ld_global_nc_v4_u32,
     ld_global_u32,
     ld_global_v4_u32,
     st_global_u64,
 )
 from b12x._lib.intrinsics.mma import nvfp4_mma_m16n8k64_f32_e2m1
-from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
+from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, byte_perm
 from b12x._lib.intrinsics.quantization import (
     quantize_block_fp4,
     quantize_block_fp4_fast,
@@ -50,6 +55,7 @@ from b12x._lib.intrinsics.quantization import (
     quantize_lane_fp4_fast,
 )
 from b12x._lib.program_cache import register_program_cache
+from b12x._lib.quant.csf_blocks import BlockStorageLayout
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
@@ -57,6 +63,7 @@ from b12x.gemm.blockscaled._mxfp8_tc_gemv import _ld_global_nc_evict_v8_u32
 
 _LANES = 32
 NVFP4_DECODE_TC_MAX_ROUTED_ROWS = 256
+NVFP4_DECODE_TC_MAX_K = 16384
 
 
 @dsl_user_op
@@ -158,6 +165,28 @@ def _shfl_idx_u32(val: Uint32, src_lane: Int32, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
+def _shfl_idx_u32_convergent(
+    val: Uint32, src_lane: Int32, *, loc=None, ip=None
+) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(val).ir_value(loc=loc, ip=ip),
+                Int32(src_lane).ir_value(loc=loc, ip=ip),
+            ],
+            "shfl.sync.idx.b32 $0, $1, $2, 0x1f, 0xffffffff;",
+            "=r,r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def _st_global_u8(addr: Int64, val: Uint8, *, loc=None, ip=None) -> None:
     llvm.inline_asm(
         None,
@@ -230,6 +259,42 @@ def _transpose4x4_quad(r0: Uint32, r1: Uint32, r2: Uint32, r3: Uint32, c: Int32)
     return v0, v1, v2, v3
 
 
+@dsl_user_op
+def _vote_ballot_sync(pred_i32: Int32, *, loc=None, ip=None) -> Uint32:
+    # Mark has_side_effects=True so LLVM does not hoist or sink this full-warp
+    # collective across preceding lane-divergent control flow.
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(pred_i32).ir_value(loc=loc, ip=ip)],
+            "{ .reg .pred p; setp.ne.s32 p, $1, 0; vote.sync.ballot.b32 $0, p, 0xffffffff; }",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _ctz_u32(mask: Uint32, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(mask).ir_value(loc=loc, ip=ip)],
+            "{ .reg .u32 rev; brev.b32 rev, $1; clz.b32 $0, rev; }",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
 @cute.jit
 def _sfb_addr_f8_128x4(
     base: Int64,
@@ -249,12 +314,203 @@ def _sfb_addr_f8_128x4(
     )
 
 
+@cute.jit
+def _csf_group_bounds_nc(
+    csf_base: Int64,
+    eid: Int32,
+    group: Int32,
+    *,
+    page_bases_off: cutlass.Constexpr,
+    offsets_off: cutlass.Constexpr,
+    pages: cutlass.Constexpr,
+    prefixes: cutlass.Constexpr,
+) -> tuple[Uint32, Uint32]:
+    page = group >> Int32(5)
+    origin = ld_global_nc_u32(
+        csf_base
+        + Int64(page_bases_off)
+        + (Int64(eid) * Int64(pages) + Int64(page)) * Int64(4)
+    )
+    prefix_idx = Int64(eid) * Int64(prefixes) + Int64(group) + Int64(page)
+    pair_addr = csf_base + Int64(offsets_off) + prefix_idx * Int64(2)
+    first = Uint32(0)
+    end = Uint32(0)
+    if (pair_addr & Int64(3)) == Int64(0):
+        pair = ld_global_nc_u32(pair_addr)
+        first = origin + (pair & Uint32(0xFFFF))
+        end = origin + (pair >> Uint32(16))
+    else:
+        first = origin + ld_global_nc_u16(pair_addr).to(Uint32)
+        end = origin + ld_global_nc_u16(pair_addr + Int64(2)).to(Uint32)
+    return first, end
+
+
+@cute.jit
+def _csf_quad_bounds_same_page_nc(
+    csf_base: Int64,
+    eid: Int32,
+    group_base: Int32,
+    *,
+    page_bases_off: cutlass.Constexpr,
+    offsets_off: cutlass.Constexpr,
+    pages: cutlass.Constexpr,
+    prefixes: cutlass.Constexpr,
+):
+    """Load (first, end) bounds for 4 consecutive same-page groups in one batch."""
+    page = group_base >> Int32(5)
+    origin = ld_global_nc_u32(
+        csf_base
+        + Int64(page_bases_off)
+        + (Int64(eid) * Int64(pages) + Int64(page)) * Int64(4)
+    )
+    prefix_idx = Int64(eid) * Int64(prefixes) + Int64(group_base) + Int64(page)
+    addr = csf_base + Int64(offsets_off) + prefix_idx * Int64(2)
+    o0 = Uint32(0)
+    o1 = Uint32(0)
+    o2 = Uint32(0)
+    o3 = Uint32(0)
+    o4 = Uint32(0)
+    if (addr & Int64(3)) == Int64(0):
+        w0 = ld_global_nc_u32(addr)
+        w1 = ld_global_nc_u32(addr + Int64(4))
+        o4 = ld_global_nc_u16(addr + Int64(8)).to(Uint32)
+        o0 = w0 & Uint32(0xFFFF)
+        o1 = w0 >> Uint32(16)
+        o2 = w1 & Uint32(0xFFFF)
+        o3 = w1 >> Uint32(16)
+    else:
+        o0 = ld_global_nc_u16(addr).to(Uint32)
+        w0 = ld_global_nc_u32(addr + Int64(2))
+        w1 = ld_global_nc_u32(addr + Int64(6))
+        o1 = w0 & Uint32(0xFFFF)
+        o2 = w0 >> Uint32(16)
+        o3 = w1 & Uint32(0xFFFF)
+        o4 = w1 >> Uint32(16)
+    return (
+        origin + o0,
+        origin + o1,
+        origin + o2,
+        origin + o3,
+        origin + o4,
+    )
+
+
+@cute.jit
+def _decode_csf_inline_sfa_bounded(
+    csf_base: Int64,
+    code16: Uint32,
+    base_u32: Uint32,
+    val_off: Int64,
+    first: Uint32,
+    end: Uint32,
+    sub_row: Int32,
+    tile_in_128: Int32,
+    lane: Int32,
+    *,
+    source_records_off: cutlass.Constexpr,
+) -> Uint32:
+    """Decode 4 UE4M3 scales for one (sub_row, k64_slice) from destination=0 CSF.
+
+    Warp-uniformity invariant: all 32 lanes must enter active with identical
+    ``(first, end, tile_in_128)`` (guaranteed because ``k % 256 == 0``,
+    ``inter % 128 == 0``, and every warp owns a 16-row slice inside one
+    128-row CSF group). Per-row bases are clamped to <= 240 at encode time so
+    ``base_u32 + offsets`` (offset <= 15) never carries across byte lanes.
+    """
+    offsets = byte_perm(code16, code16 >> Uint32(4), Int32(0x5140)) & Uint32(0x0F0F0F0F)
+    sfa = base_u32 + offsets
+    first_i64 = first.to(Int64)
+    end_i64 = end.to(Int64)
+    if first_i64 < end_i64:
+        pos_base = csf_base + Int64(source_records_off)
+        val_base = csf_base + val_off
+        chunk = first_i64
+        while chunk < end_i64:
+            entry_i64 = chunk + Int64(lane)
+            in_tile = Int32(0)
+            p_lane = Uint32(0)
+            v_lane = Uint32(0)
+            if entry_i64 < end_i64:
+                p_u32 = ld_global_nc_u16(pos_base + entry_i64 * Int64(2)).to(Uint32)
+                p_lane = p_u32
+                if Int32(p_u32 >> Uint32(6)) == tile_in_128:
+                    in_tile = Int32(1)
+                    v_lane = ld_global_nc_u8(val_base + entry_i64).to(Uint32)
+            mask = _vote_ballot_sync(in_tile)
+            while mask != Uint32(0):
+                src = _ctz_u32(mask)
+                mask = mask & (mask - Uint32(1))
+                p_b = _shfl_idx_u32_convergent(p_lane, src)
+                v_b = _shfl_idx_u32_convergent(v_lane, src)
+                if Int32(p_b >> Uint32(2)) == sub_row:
+                    shift = (p_b & Uint32(3)) << Uint32(3)
+                    clear_mask = Uint32(0xFFFFFFFF) ^ (Uint32(0xFF) << shift)
+                    sfa = (sfa & clear_mask) | (v_b << shift)
+            chunk = chunk + Int64(32)
+    return sfa
+
+
+@cute.jit
+def _load_csf_inline_sfa(
+    csf_base: Int64,
+    code_row_base: Int64,
+    base_u32: Uint32,
+    val_off: Int64,
+    eid: Int32,
+    row_group: Int32,
+    sub_row: Int32,
+    tile_in_128: Int32,
+    ks: Int32,
+    lane: Int32,
+    *,
+    col_groups: cutlass.Constexpr,
+    page_bases_off: cutlass.Constexpr,
+    offsets_off: cutlass.Constexpr,
+    source_records_off: cutlass.Constexpr,
+    pages: cutlass.Constexpr,
+    prefixes: cutlass.Constexpr,
+) -> Uint32:
+    code16 = ld_global_nc_u16(code_row_base + Int64(ks) * Int64(256)).to(Uint32)
+    group = row_group * Int32(col_groups) + ks
+    first, end = _csf_group_bounds_nc(
+        csf_base,
+        eid,
+        group,
+        page_bases_off=page_bases_off,
+        offsets_off=offsets_off,
+        pages=pages,
+        prefixes=prefixes,
+    )
+    return _decode_csf_inline_sfa_bounded(
+        csf_base,
+        code16,
+        base_u32,
+        val_off,
+        first,
+        end,
+        sub_row,
+        tile_in_128,
+        lane,
+        source_records_off=source_records_off,
+    )
+
+
 def _select_fc1_warps(k: int) -> int:
     k_blocks256 = k // 256
     for w in (8, 6, 5, 4, 2, 1):
         if k_blocks256 % w == 0:
             return w
     return 1
+
+
+def _nvfp4_decode_tc_geometry_supported(*, k: int, inter: int, w13_layout: str) -> bool:
+    return (
+        256 <= int(k) <= NVFP4_DECODE_TC_MAX_K
+        and int(k) % 256 == 0
+        and int(inter) >= 128
+        and int(inter) % 128 == 0
+        and str(w13_layout) in ("w13", "w31")
+    )
 
 
 def nvfp4_decode_tc_supported(
@@ -268,6 +524,7 @@ def nvfp4_decode_tc_supported(
     io_dtype: str = "bfloat16",
     apply_router_weight_on_input: bool = False,
     collect_activation_amax: bool = False,
+    # Retained for caller compatibility; both expanded and inline CSF scales are supported.
     csf_inline_scales: bool = False,
     split_fc1_scales: bool = False,
     output_layout: str = "token",
@@ -275,23 +532,19 @@ def nvfp4_decode_tc_supported(
     swiglu_alpha: object = None,
     swiglu_beta: object = None,
 ) -> bool:
+    del csf_inline_scales
     routed_rows = int(m) * int(top_k)
     alpha_ok = swiglu_alpha is None or float(swiglu_alpha) == 1.0
     beta_ok = swiglu_beta is None or float(swiglu_beta) == 0.0
     return bool(
         activation == "silu"
-        and w13_layout in ("w13", "w31")
+        and _nvfp4_decode_tc_geometry_supported(k=k, inter=inter, w13_layout=w13_layout)
         and io_dtype == "bfloat16"
         and int(m) >= 1
         and int(top_k) >= 1
         and 0 < routed_rows <= NVFP4_DECODE_TC_MAX_ROUTED_ROWS
-        and int(k) >= 256
-        and int(k) % 256 == 0
-        and int(inter) >= 128
-        and int(inter) % 128 == 0
         and not apply_router_weight_on_input
         and not collect_activation_amax
-        and not csf_inline_scales
         and not split_fc1_scales
         and output_layout == "token"
         and not deterministic_output
@@ -675,12 +928,14 @@ class Nvfp4DecodeTcFc1:
         inter: int,
         r_max: int,
         *,
+        num_experts: int = 1,
         w13_layout: str = "w13",
         per_expert_a2: bool = True,
         swiglu_limit: float | None = None,
         swiglu_clamp_after_silu: bool = False,
         fast_math: bool = False,
         use_pdl: bool = True,
+        csf_inline_scales: bool = False,
     ):
         self.k = int(k)
         self.inter = int(inter)
@@ -699,8 +954,38 @@ class Nvfp4DecodeTcFc1:
         self.clamp_after_silu = bool(swiglu_clamp_after_silu)
         self.fast_math = bool(fast_math)
         self.use_pdl = bool(use_pdl)
+        self.csf_inline_scales = bool(csf_inline_scales)
         self.w13_row_bytes = self.k // 2
         self.sfb13_atom_bytes = self.k64 * 512
+        if self.csf_inline_scales:
+            csf13 = BlockStorageLayout(
+                2 * self.inter,
+                self.k // 16,
+                int(num_experts),
+                "nvfp4",
+                group_records=True,
+            )
+            self.csf13_rows = csf13.rows
+            self.csf13_col_groups = csf13.column_groups
+            self.csf13_code_bytes = csf13.code_bytes
+            self.csf13_bases = csf13.bases
+            self.csf13_codes = csf13.codes
+            self.csf13_page_bases = csf13.page_bases
+            self.csf13_offsets = csf13.offsets
+            self.csf13_source_records = csf13.source_records
+            self.csf13_pages = csf13.pages
+            self.csf13_prefixes = csf13.prefixes
+        else:
+            self.csf13_rows = 0
+            self.csf13_col_groups = 0
+            self.csf13_code_bytes = 0
+            self.csf13_bases = 0
+            self.csf13_codes = 0
+            self.csf13_page_bases = 0
+            self.csf13_offsets = 0
+            self.csf13_source_records = 0
+            self.csf13_pages = 0
+            self.csf13_prefixes = 0
 
     def _smem_cls(self):
         class S:
@@ -822,6 +1107,59 @@ class Nvfp4DecodeTcFc1:
                 sf_gt_n = (
                     Int32(self.gt_row_offset) + ch_base + q + Int32(8) * (c & Int32(1))
                 )
+                csf_val_off = Int64(0)
+                csf_up_rg = Int32(0)
+                csf_gt_rg = Int32(0)
+                csf_up_sub = Int32(0)
+                csf_gt_sub = Int32(0)
+                csf_tile_in_128 = Int32(0)
+                csf_up_base_u32 = Uint32(0)
+                csf_gt_base_u32 = Uint32(0)
+                csf_up_code_row = Int64(0)
+                csf_gt_code_row = Int64(0)
+                if cutlass.const_expr(self.csf_inline_scales):
+                    csf_val_off = ld_global_nc_u64(sfb_base).to(Int64)
+                    csf_up_rg = sf_up_n >> Int32(7)
+                    csf_gt_rg = sf_gt_n >> Int32(7)
+                    csf_up_sub = sf_up_n & Int32(127)
+                    csf_gt_sub = sf_gt_n & Int32(127)
+                    csf_tile_in_128 = (ch_base & Int32(127)) >> Int32(4)
+                    up_lane32 = csf_up_sub & Int32(31)
+                    up_quarter = csf_up_sub >> Int32(5)
+                    gt_lane32 = csf_gt_sub & Int32(31)
+                    gt_quarter = csf_gt_sub >> Int32(5)
+                    eid_bases_base = (
+                        sfb_base
+                        + Int64(self.csf13_bases)
+                        + Int64(eid) * Int64(self.csf13_rows)
+                    )
+                    csf_up_base_u32 = ld_global_nc_u8(
+                        eid_bases_base
+                        + Int64(
+                            csf_up_rg * Int32(128) + up_lane32 * Int32(4) + up_quarter
+                        )
+                    ).to(Uint32) * Uint32(0x01010101)
+                    csf_gt_base_u32 = ld_global_nc_u8(
+                        eid_bases_base
+                        + Int64(
+                            csf_gt_rg * Int32(128) + gt_lane32 * Int32(4) + gt_quarter
+                        )
+                    ).to(Uint32) * Uint32(0x01010101)
+                    eid_codes_base = (
+                        sfb_base
+                        + Int64(self.csf13_codes)
+                        + Int64(eid) * Int64(self.csf13_code_bytes)
+                    )
+                    csf_up_code_row = (
+                        eid_codes_base
+                        + Int64(csf_up_rg * Int32(self.csf13_col_groups)) * Int64(256)
+                        + Int64(up_lane32 * Int32(8) + up_quarter * Int32(2))
+                    )
+                    csf_gt_code_row = (
+                        eid_codes_base
+                        + Int64(csf_gt_rg * Int32(self.csf13_col_groups)) * Int64(256)
+                        + Int64(gt_lane32 * Int32(8) + gt_quarter * Int32(2))
+                    )
 
                 # Prefetch step-0 cold W13 weights before waiting for QuantA activations.
                 k64_pre = (warp * Int32(self.k_steps_per_warp)) * Int32(4)
@@ -878,6 +1216,39 @@ class Nvfp4DecodeTcFc1:
                             + Int64(gt_r1) * Int64(self.w13_row_bytes)
                             + k_byte
                         )
+                    if cutlass.const_expr(self.csf_inline_scales):
+                        up_code_step = csf_up_code_row + Int64(k64_base) * Int64(256)
+                        gt_code_step = csf_gt_code_row + Int64(k64_base) * Int64(256)
+                        up_codes = (
+                            ld_global_nc_u16(up_code_step).to(Uint32),
+                            ld_global_nc_u16(up_code_step + Int64(256)).to(Uint32),
+                            ld_global_nc_u16(up_code_step + Int64(512)).to(Uint32),
+                            ld_global_nc_u16(up_code_step + Int64(768)).to(Uint32),
+                        )
+                        gt_codes = (
+                            ld_global_nc_u16(gt_code_step).to(Uint32),
+                            ld_global_nc_u16(gt_code_step + Int64(256)).to(Uint32),
+                            ld_global_nc_u16(gt_code_step + Int64(512)).to(Uint32),
+                            ld_global_nc_u16(gt_code_step + Int64(768)).to(Uint32),
+                        )
+                        up_bounds = _csf_quad_bounds_same_page_nc(
+                            sfb_base,
+                            eid,
+                            csf_up_rg * Int32(self.csf13_col_groups) + k64_base,
+                            page_bases_off=self.csf13_page_bases,
+                            offsets_off=self.csf13_offsets,
+                            pages=self.csf13_pages,
+                            prefixes=self.csf13_prefixes,
+                        )
+                        gt_bounds = _csf_quad_bounds_same_page_nc(
+                            sfb_base,
+                            eid,
+                            csf_gt_rg * Int32(self.csf13_col_groups) + k64_base,
+                            page_bases_off=self.csf13_page_bases,
+                            offsets_off=self.csf13_offsets,
+                            pages=self.csf13_pages,
+                            prefixes=self.csf13_prefixes,
+                        )
                     ua0 = _transpose4x4_quad(wu0[0], wu0[1], wu0[2], wu0[3], c)
                     ua2 = _transpose4x4_quad(wu0[4], wu0[5], wu0[6], wu0[7], c)
                     ua1 = _transpose4x4_quad(wu1[0], wu1[1], wu1[2], wu1[3], c)
@@ -896,26 +1267,52 @@ class Nvfp4DecodeTcFc1:
                             b0 = ld_global_u32(a_row_addr + b_off)
                             b1 = ld_global_u32(a_row_addr + b_off + Int64(16))
                             sfb = ld_global_u32(asf_row_addr + Int64(ks * Int32(4)))
-                        sfa_up = ld_global_nc_u32(
-                            _sfb_addr_f8_128x4(
+                        if cutlass.const_expr(self.csf_inline_scales):
+                            sfa_up = _decode_csf_inline_sfa_bounded(
                                 sfb_base,
-                                slot,
-                                sfb13_expert_stride,
-                                sfb_atom,
-                                sf_up_n,
-                                ks,
+                                up_codes[s],
+                                csf_up_base_u32,
+                                csf_val_off,
+                                up_bounds[s],
+                                up_bounds[s + 1],
+                                csf_up_sub,
+                                csf_tile_in_128,
+                                lane,
+                                source_records_off=self.csf13_source_records,
                             )
-                        )
-                        sfa_gt = ld_global_nc_u32(
-                            _sfb_addr_f8_128x4(
+                            sfa_gt = _decode_csf_inline_sfa_bounded(
                                 sfb_base,
-                                slot,
-                                sfb13_expert_stride,
-                                sfb_atom,
-                                sf_gt_n,
-                                ks,
+                                gt_codes[s],
+                                csf_gt_base_u32,
+                                csf_val_off,
+                                gt_bounds[s],
+                                gt_bounds[s + 1],
+                                csf_gt_sub,
+                                csf_tile_in_128,
+                                lane,
+                                source_records_off=self.csf13_source_records,
                             )
-                        )
+                        else:
+                            sfa_up = ld_global_nc_u32(
+                                _sfb_addr_f8_128x4(
+                                    sfb_base,
+                                    slot,
+                                    sfb13_expert_stride,
+                                    sfb_atom,
+                                    sf_up_n,
+                                    ks,
+                                )
+                            )
+                            sfa_gt = ld_global_nc_u32(
+                                _sfb_addr_f8_128x4(
+                                    sfb_base,
+                                    slot,
+                                    sfb13_expert_stride,
+                                    sfb_atom,
+                                    sf_gt_n,
+                                    ks,
+                                )
+                            )
                         u0, u1, u2, u3 = nvfp4_mma_m16n8k64_f32_e2m1(
                             u0,
                             u1,
@@ -1087,7 +1484,15 @@ class Nvfp4DecodeTcFc2:
     """Zero-split-K NVFP4 Tensor-Core FC2 with early weight prefetch before PDL wait."""
 
     def __init__(
-        self, k: int, inter: int, r_max: int, *, warps: int = 4, use_pdl: bool = True
+        self,
+        k: int,
+        inter: int,
+        r_max: int,
+        *,
+        num_experts: int = 1,
+        warps: int = 4,
+        use_pdl: bool = True,
+        csf_inline_scales: bool = False,
     ):
         self.k = int(k)
         self.inter = int(inter)
@@ -1100,8 +1505,38 @@ class Nvfp4DecodeTcFc2:
         self.r_max = int(r_max)
         self.threads = self.warps * _LANES
         self.use_pdl = bool(use_pdl)
+        self.csf_inline_scales = bool(csf_inline_scales)
         self.w2_row_bytes = self.inter // 2
         self.sfb2_atom_bytes = self.i64 * 512
+        if self.csf_inline_scales:
+            csf2 = BlockStorageLayout(
+                self.k,
+                self.inter // 16,
+                int(num_experts),
+                "nvfp4",
+                group_records=True,
+            )
+            self.csf2_rows = csf2.rows
+            self.csf2_col_groups = csf2.column_groups
+            self.csf2_code_bytes = csf2.code_bytes
+            self.csf2_bases = csf2.bases
+            self.csf2_codes = csf2.codes
+            self.csf2_page_bases = csf2.page_bases
+            self.csf2_offsets = csf2.offsets
+            self.csf2_source_records = csf2.source_records
+            self.csf2_pages = csf2.pages
+            self.csf2_prefixes = csf2.prefixes
+        else:
+            self.csf2_rows = 0
+            self.csf2_col_groups = 0
+            self.csf2_code_bytes = 0
+            self.csf2_bases = 0
+            self.csf2_codes = 0
+            self.csf2_page_bases = 0
+            self.csf2_offsets = 0
+            self.csf2_source_records = 0
+            self.csf2_pages = 0
+            self.csf2_prefixes = 0
 
     @cute.jit
     def __call__(
@@ -1205,10 +1640,36 @@ class Nvfp4DecodeTcFc2:
                 a_row_addr = a_base + Int64(q) * Int64(self.inter // 2)
                 asf_row_addr = asf_base + Int64(q) * Int64(self.i64 * 4)
 
-                # Prefetch step 0 weights before waiting for FC1 intermediate quantization.
+                # Prefetch step 0 weights (and constant CSF headers/bases) before waiting for FC1.
                 if cutlass.const_expr(self.full_v8_steps > 0):
                     w0_pre = _ld_global_nc_evict_v8_u32(r0_addr + Int64(c * Int32(32)))
                     w1_pre = _ld_global_nc_evict_v8_u32(r1_addr + Int64(c * Int32(32)))
+                csf_val_off = Int64(0)
+                csf_rg = Int32(0)
+                csf_sub = Int32(0)
+                csf_tile_in_128 = Int32(0)
+                csf_base_u32 = Uint32(0)
+                csf_code_row = Int64(0)
+                if cutlass.const_expr(self.csf_inline_scales):
+                    csf_val_off = ld_global_nc_u64(sfb_base).to(Int64)
+                    csf_rg = row_base >> Int32(7)
+                    csf_sub = sf_n & Int32(127)
+                    csf_tile_in_128 = (row_base & Int32(127)) >> Int32(4)
+                    w2_lane32 = csf_sub & Int32(31)
+                    w2_quarter = csf_sub >> Int32(5)
+                    csf_base_u32 = ld_global_nc_u8(
+                        sfb_base
+                        + Int64(self.csf2_bases)
+                        + Int64(eid) * Int64(self.csf2_rows)
+                        + Int64(csf_rg * Int32(128) + w2_lane32 * Int32(4) + w2_quarter)
+                    ).to(Uint32) * Uint32(0x01010101)
+                    csf_code_row = (
+                        sfb_base
+                        + Int64(self.csf2_codes)
+                        + Int64(eid) * Int64(self.csf2_code_bytes)
+                        + Int64(csf_rg * Int32(self.csf2_col_groups)) * Int64(256)
+                        + Int64(w2_lane32 * Int32(8) + w2_quarter * Int32(2))
+                    )
                 if cutlass.const_expr(self.use_pdl):
                     _pdl_wait()
 
@@ -1224,6 +1685,24 @@ class Nvfp4DecodeTcFc2:
                     else:
                         w0 = _ld_global_nc_evict_v8_u32(r0_addr + k_byte)
                         w1 = _ld_global_nc_evict_v8_u32(r1_addr + k_byte)
+                    if cutlass.const_expr(self.csf_inline_scales):
+                        code_step = csf_code_row + Int64(k64_base) * Int64(256)
+                        w2_codes = (
+                            ld_global_nc_u16(code_step).to(Uint32),
+                            ld_global_nc_u16(code_step + Int64(256)).to(Uint32),
+                            ld_global_nc_u16(code_step + Int64(512)).to(Uint32),
+                            ld_global_nc_u16(code_step + Int64(768)).to(Uint32),
+                        )
+                        if cutlass.const_expr(self.csf2_col_groups % 4 == 0):
+                            w2_bounds = _csf_quad_bounds_same_page_nc(
+                                sfb_base,
+                                eid,
+                                csf_rg * Int32(self.csf2_col_groups) + k64_base,
+                                page_bases_off=self.csf2_page_bases,
+                                offsets_off=self.csf2_offsets,
+                                pages=self.csf2_pages,
+                                prefixes=self.csf2_prefixes,
+                            )
                     a0 = _transpose4x4_quad(w0[0], w0[1], w0[2], w0[3], c)
                     a2 = _transpose4x4_quad(w0[4], w0[5], w0[6], w0[7], c)
                     a1 = _transpose4x4_quad(w1[0], w1[1], w1[2], w1[3], c)
@@ -1238,11 +1717,54 @@ class Nvfp4DecodeTcFc2:
                             b0 = ld_global_u32(a_row_addr + b_off)
                             b1 = ld_global_u32(a_row_addr + b_off + Int64(16))
                             sfb = ld_global_u32(asf_row_addr + Int64(ks * Int32(4)))
-                        sfa = ld_global_nc_u32(
-                            _sfb_addr_f8_128x4(
-                                sfb_base, slot, sfb2_expert_stride, sfb_atom, sf_n, ks
+                        if cutlass.const_expr(self.csf_inline_scales):
+                            if cutlass.const_expr(self.csf2_col_groups % 4 == 0):
+                                sfa = _decode_csf_inline_sfa_bounded(
+                                    sfb_base,
+                                    w2_codes[s],
+                                    csf_base_u32,
+                                    csf_val_off,
+                                    w2_bounds[s],
+                                    w2_bounds[s + 1],
+                                    csf_sub,
+                                    csf_tile_in_128,
+                                    lane,
+                                    source_records_off=self.csf2_source_records,
+                                )
+                            else:
+                                grp = csf_rg * Int32(self.csf2_col_groups) + ks
+                                f_s, e_s = _csf_group_bounds_nc(
+                                    sfb_base,
+                                    eid,
+                                    grp,
+                                    page_bases_off=self.csf2_page_bases,
+                                    offsets_off=self.csf2_offsets,
+                                    pages=self.csf2_pages,
+                                    prefixes=self.csf2_prefixes,
+                                )
+                                sfa = _decode_csf_inline_sfa_bounded(
+                                    sfb_base,
+                                    w2_codes[s],
+                                    csf_base_u32,
+                                    csf_val_off,
+                                    f_s,
+                                    e_s,
+                                    csf_sub,
+                                    csf_tile_in_128,
+                                    lane,
+                                    source_records_off=self.csf2_source_records,
+                                )
+                        else:
+                            sfa = ld_global_nc_u32(
+                                _sfb_addr_f8_128x4(
+                                    sfb_base,
+                                    slot,
+                                    sfb2_expert_stride,
+                                    sfb_atom,
+                                    sf_n,
+                                    ks,
+                                )
                             )
-                        )
                         d0, d1, d2, d3 = nvfp4_mma_m16n8k64_f32_e2m1(
                             d0, d1, d2, d3, a0[s], a1[s], a2[s], a3[s], b0, b1, sfa, sfb
                         )
@@ -1316,11 +1838,36 @@ class Nvfp4DecodeTcFc2:
                             b0 = ld_global_u32(a_row_addr + b_off)
                             b1 = ld_global_u32(a_row_addr + b_off + Int64(16))
                             sfb = ld_global_u32(asf_row_addr + Int64(ks * Int32(4)))
-                        sfa = ld_global_nc_u32(
-                            _sfb_addr_f8_128x4(
-                                sfb_base, slot, sfb2_expert_stride, sfb_atom, sf_n, ks
+                        if cutlass.const_expr(self.csf_inline_scales):
+                            sfa = _load_csf_inline_sfa(
+                                sfb_base,
+                                csf_code_row,
+                                csf_base_u32,
+                                csf_val_off,
+                                eid,
+                                csf_rg,
+                                csf_sub,
+                                csf_tile_in_128,
+                                ks,
+                                lane,
+                                col_groups=self.csf2_col_groups,
+                                page_bases_off=self.csf2_page_bases,
+                                offsets_off=self.csf2_offsets,
+                                source_records_off=self.csf2_source_records,
+                                pages=self.csf2_pages,
+                                prefixes=self.csf2_prefixes,
                             )
-                        )
+                        else:
+                            sfa = ld_global_nc_u32(
+                                _sfb_addr_f8_128x4(
+                                    sfb_base,
+                                    slot,
+                                    sfb2_expert_stride,
+                                    sfb_atom,
+                                    sf_n,
+                                    ks,
+                                )
+                            )
                         d0, d1, d2, d3 = nvfp4_mma_m16n8k64_f32_e2m1(
                             d0, d1, d2, d3, ta0, ta1, ta2, ta3, b0, b1, sfa, sfb
                         )
@@ -1380,21 +1927,311 @@ class Nvfp4DecodeTcFc2:
                         )
 
 
+def _is_cuda_stream_capturing(device: torch.device) -> bool:
+    if device.type != "cuda":
+        return False
+    with torch.cuda.device(device):
+        return bool(torch.cuda.is_current_stream_capturing())
+
+
+def _validate_nvfp4_decode_tc_expert_buffer(
+    buf: torch.Tensor,
+    *,
+    name: str,
+    offset: int,
+    stride: int,
+    expert_bytes: int,
+    num_experts: int,
+    use_slot_map: bool,
+    align_bytes: int,
+) -> int:
+    if not buf.is_contiguous():
+        raise ValueError(f"NVFP4 decode TC requires contiguous {name}")
+    if int(buf.data_ptr()) % 16 != 0:
+        raise ValueError(f"NVFP4 decode TC requires 16-byte aligned {name}")
+    if int(offset) < 0:
+        raise ValueError(f"NVFP4 decode TC {name} offset must be >= 0, got {offset}")
+    if int(stride) < int(expert_bytes):
+        raise ValueError(
+            f"NVFP4 decode TC {name} expert stride {stride} is smaller than "
+            f"per-expert payload {expert_bytes}"
+        )
+    if (int(buf.data_ptr()) + int(offset)) % int(align_bytes) != 0 or int(stride) % int(
+        align_bytes
+    ) != 0:
+        raise ValueError(
+            f"NVFP4 decode TC {name} effective base and stride must be "
+            f"{align_bytes}-byte aligned"
+        )
+    if use_slot_map:
+        if int(offset) + int(expert_bytes) > int(stride):
+            raise ValueError(
+                f"NVFP4 decode TC {name} section [{offset}, {int(offset) + int(expert_bytes)}) "
+                f"exceeds slab stride {stride}"
+            )
+        min_bytes = int(offset) + int(expert_bytes)
+        if int(buf.nbytes) < min_bytes:
+            raise ValueError(
+                f"NVFP4 decode TC {name} requires at least {min_bytes} bytes, "
+                f"got {int(buf.nbytes)}"
+            )
+        return (int(buf.nbytes) - int(offset) - int(expert_bytes)) // int(stride) + 1
+    last_byte = int(offset) + (int(num_experts) - 1) * int(stride) + int(expert_bytes)
+    if int(buf.nbytes) < last_byte:
+        raise ValueError(
+            f"NVFP4 decode TC {name} requires at least {last_byte} bytes, "
+            f"got {int(buf.nbytes)}"
+        )
+    return int(num_experts)
+
+
+def _validate_nvfp4_decode_tc_geometry(
+    *, k: int, inter: int, num_experts: int, w13_layout: str
+) -> None:
+    if str(w13_layout) not in ("w13", "w31"):
+        raise ValueError(
+            f"NVFP4 decode TC requires w13_layout in ('w13', 'w31'), got {w13_layout!r}"
+        )
+    if (
+        not _nvfp4_decode_tc_geometry_supported(k=k, inter=inter, w13_layout=w13_layout)
+        or int(num_experts) <= 0
+    ):
+        raise ValueError(
+            f"NVFP4 decode TC requires 256 <= k <= {NVFP4_DECODE_TC_MAX_K} "
+            "(k % 256 == 0), inter >= 128 (inter % 128 == 0), and num_experts > 0, "
+            f"got k={k}, inter={inter}, num_experts={num_experts}"
+        )
+
+
+def validate_nvfp4_decode_tc_csf_storage(
+    buf: torch.Tensor,
+    *,
+    rows: int,
+    columns: int,
+    num_experts: int,
+    device: torch.device,
+    name: str,
+    check_header: bool = True,
+) -> None:
+    """Validate a destination=0 4-bit compact CSF storage buffer for nvfp4_decode_tc.
+
+    When ``check_header`` is True (outside CUDA graph capture), also verifies:
+
+    1. The 8-byte ``value_offset`` header defines a non-negative even delta with
+       ``record_count < 2**31`` and both the 2-byte exception position array and
+       1-byte exception value array fit within ``buf``.
+    2. Every reachable ``(expert, group)`` interval satisfies
+       ``0 <= first_rel <= end_rel`` and
+       ``origin + end_rel <= record_count < 2**31`` in 64-bit arithmetic, which
+       guarantees that the device kernel Uint32 ``origin + prefix`` addition
+       cannot wrap and every exception read is strictly in-bounds.
+
+    Callers that pass ``csf_scales_validated=True`` (including across CUDA graph
+    capture and replay) must treat validated CSF header and index storage as
+    immutable through the final replay; mutating validated storage in place
+    requires re-validation and CUDA graph recapture.
+    """
+    layout = BlockStorageLayout(
+        int(rows), int(columns), int(num_experts), "nvfp4", group_records=True
+    )
+    if (
+        buf.dtype != torch.uint8
+        or buf.ndim != 1
+        or not buf.is_contiguous()
+        or buf.device != device
+        or int(buf.numel()) < layout.source_records
+        or int(buf.data_ptr()) % 16 != 0
+    ):
+        raise ValueError(
+            f"NVFP4 decode TC inline CSF {name} must be a 16-byte aligned "
+            f"contiguous uint8 buffer of at least {layout.source_records} bytes on {device}"
+        )
+    if check_header:
+        val_off = int(buf[:8].view(torch.int64).item())
+        if (
+            val_off < layout.source_records
+            or (val_off - layout.source_records) % 2 != 0
+        ):
+            raise ValueError(
+                f"NVFP4 decode TC inline CSF {name} has invalid value_offset={val_off} "
+                f"(expected >= {layout.source_records} and even delta)"
+            )
+        record_count = (val_off - layout.source_records) // 2
+        if record_count >= (1 << 31):
+            raise ValueError(
+                f"NVFP4 decode TC inline CSF {name} has record_count={record_count} "
+                "exceeding 2^31 - 1"
+            )
+        required_bytes = val_off + record_count
+        if int(buf.numel()) < required_bytes:
+            raise ValueError(
+                f"NVFP4 decode TC inline CSF {name} is truncated: buffer has "
+                f"{int(buf.numel())} bytes but header requires at least {required_bytes} "
+                f"bytes ({record_count} exception records)"
+            )
+        page_bases = (
+            buf[
+                layout.page_bases : layout.page_bases
+                + int(num_experts) * layout.pages * 4
+            ]
+            .view(torch.int32)
+            .reshape(int(num_experts), layout.pages)
+            .to(torch.int64)
+            & 0xFFFFFFFF
+        )
+        offsets = (
+            buf[
+                layout.offsets : layout.offsets + int(num_experts) * layout.prefixes * 2
+            ]
+            .view(torch.int16)
+            .reshape(int(num_experts), layout.prefixes)
+            .to(torch.int64)
+            & 0xFFFF
+        )
+        groups = torch.arange(layout.groups, device=buf.device, dtype=torch.int64)
+        group_pages = groups // 32
+        prefix_idx = groups + group_pages
+        origins = page_bases.index_select(1, group_pages)
+        first_rel = offsets.index_select(1, prefix_idx)
+        end_rel = offsets.index_select(1, prefix_idx + 1)
+        if bool(
+            ((first_rel > end_rel) | ((origins + end_rel) > record_count)).any().item()
+        ):
+            raise ValueError(
+                f"NVFP4 decode TC inline CSF {name} has out-of-bounds or "
+                f"non-monotonic group exception bounds (record_count={record_count})"
+            )
+
+
+def validate_nvfp4_decode_tc_csf_plane(
+    plane: object,
+    *,
+    rows: int,
+    columns: int,
+    num_experts: int,
+    device: torch.device,
+    name: str,
+    check_header: bool = True,
+) -> torch.Tensor:
+    """Validate CSF plane contract metadata and backing storage for inline decode TC."""
+    if (
+        getattr(plane, "destination", None) != 0
+        or getattr(plane, "native_codes", None) is not True
+        or getattr(plane, "group_record_bytes", None) != 3
+        or getattr(plane, "sections", None) != 1
+        or getattr(plane, "quantization", None) != "nvfp4"
+        or getattr(plane, "rows", None) != int(rows)
+        or getattr(plane, "columns", None) != int(columns)
+        or getattr(plane, "num_experts", None) != int(num_experts)
+    ):
+        raise ValueError(
+            f"nvfp4_decode_tc inline CSF {name} requires destination=0 4-bit "
+            "native-code group-record planes matching expert geometry"
+        )
+    storage = getattr(plane, "storage", None)
+    if not isinstance(storage, torch.Tensor):
+        raise TypeError(
+            f"nvfp4_decode_tc inline CSF {name} plane must expose a Tensor storage"
+        )
+    validate_nvfp4_decode_tc_csf_storage(
+        storage,
+        rows=rows,
+        columns=columns,
+        num_experts=num_experts,
+        device=device,
+        name=name,
+        check_header=check_header,
+    )
+    return storage
+
+
+def _normalize_swiglu_limit(swiglu_limit: float | None) -> float | None:
+    if swiglu_limit is None or float(swiglu_limit) >= 1.0e30:
+        return None
+    return float(swiglu_limit)
+
+
 def _restore_nvfp4_decode_tc_bundle(
-    kernels, max_m: int, top_k: int, k: int, inter: int
+    kernels,
+    max_m: int,
+    top_k: int,
+    k: int,
+    inter: int,
+    num_experts: int = 1,
+    ids_dtype: torch.dtype | None = None,
+    weights_dtype: torch.dtype | None = None,
+    w13_layout: str = "w13",
+    per_expert_a1: bool = True,
+    per_expert_a2: bool = True,
+    swiglu_limit: float | None = None,
+    swiglu_clamp_after_silu: bool = False,
+    fast_math: bool = False,
+    use_slot_map: bool = False,
+    csf_inline_scales: bool = False,
+    device_ordinal: int | None = None,
 ) -> "_Nvfp4DecodeTcBundle":
-    return _Nvfp4DecodeTcBundle(kernels, max_m=max_m, top_k=top_k, k=k, inter=inter)
+    return _Nvfp4DecodeTcBundle(
+        kernels,
+        max_m=max_m,
+        top_k=top_k,
+        k=k,
+        inter=inter,
+        num_experts=num_experts,
+        ids_dtype=ids_dtype,
+        weights_dtype=weights_dtype,
+        w13_layout=w13_layout,
+        per_expert_a1=per_expert_a1,
+        per_expert_a2=per_expert_a2,
+        swiglu_limit=swiglu_limit,
+        swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+        fast_math=fast_math,
+        use_slot_map=use_slot_map,
+        csf_inline_scales=csf_inline_scales,
+        device_ordinal=device_ordinal,
+    )
 
 
 class _Nvfp4DecodeTcBundle(tuple):
     """Compiled 4-kernel NVFP4 decode TC bundle carrying compiled capacity metadata."""
 
-    def __new__(cls, kernels, *, max_m: int, top_k: int, k: int, inter: int):
+    def __new__(
+        cls,
+        kernels,
+        *,
+        max_m: int,
+        top_k: int,
+        k: int,
+        inter: int,
+        num_experts: int = 1,
+        ids_dtype: torch.dtype | None = None,
+        weights_dtype: torch.dtype | None = None,
+        w13_layout: str = "w13",
+        per_expert_a1: bool = True,
+        per_expert_a2: bool = True,
+        swiglu_limit: float | None = None,
+        swiglu_clamp_after_silu: bool = False,
+        fast_math: bool = False,
+        use_slot_map: bool = False,
+        csf_inline_scales: bool = False,
+        device_ordinal: int | None = None,
+    ):
         obj = super().__new__(cls, kernels)
         obj.max_m = int(max_m)
         obj.top_k = int(top_k)
         obj.k = int(k)
         obj.inter = int(inter)
+        obj.num_experts = int(num_experts)
+        obj.ids_dtype = ids_dtype
+        obj.weights_dtype = weights_dtype
+        obj.w13_layout = str(w13_layout)
+        obj.per_expert_a1 = bool(per_expert_a1)
+        obj.per_expert_a2 = bool(per_expert_a2)
+        obj.swiglu_limit = _normalize_swiglu_limit(swiglu_limit)
+        obj.swiglu_clamp_after_silu = bool(swiglu_clamp_after_silu)
+        obj.fast_math = bool(fast_math)
+        obj.use_slot_map = bool(use_slot_map)
+        obj.csf_inline_scales = bool(csf_inline_scales)
+        obj.device_ordinal = None if device_ordinal is None else int(device_ordinal)
         return obj
 
     def __reduce__(self):
@@ -1404,11 +2241,36 @@ class _Nvfp4DecodeTcBundle(tuple):
             self.top_k,
             self.k,
             self.inter,
+            self.num_experts,
+            self.ids_dtype,
+            self.weights_dtype,
+            self.w13_layout,
+            self.per_expert_a1,
+            self.per_expert_a2,
+            self.swiglu_limit,
+            self.swiglu_clamp_after_silu,
+            self.fast_math,
+            self.use_slot_map,
+            self.csf_inline_scales,
+            self.device_ordinal,
         )
 
 
 _COMPILED_CACHE: dict[tuple[object, ...], _Nvfp4DecodeTcBundle] = {}
 register_program_cache(_COMPILED_CACHE)
+
+
+def _validate_nvfp4_decode_tc_routing_dtypes(
+    ids_dtype: torch.dtype, weights_dtype: torch.dtype
+) -> None:
+    if ids_dtype not in (torch.int32, torch.int64):
+        raise TypeError(
+            f"NVFP4 decode TC requires int32 or int64 topk_ids, got {ids_dtype}"
+        )
+    if weights_dtype not in (torch.float32, torch.bfloat16):
+        raise TypeError(
+            f"NVFP4 decode TC requires float32 or bfloat16 topk_weights, got {weights_dtype}"
+        )
 
 
 def _dtype_to_cute(dt: torch.dtype):
@@ -1439,8 +2301,26 @@ def compile_nvfp4_decode_tc(
     swiglu_clamp_after_silu: bool = False,
     fast_math: bool = False,
     use_slot_map: bool = False,
+    csf_inline_scales: bool = False,
     device_ordinal: int | None = None,
 ) -> _Nvfp4DecodeTcBundle:
+    _validate_nvfp4_decode_tc_geometry(
+        k=k, inter=inter, num_experts=num_experts, w13_layout=w13_layout
+    )
+    if (
+        int(m) < 1
+        or int(top_k) < 1
+        or int(m) * int(top_k) > NVFP4_DECODE_TC_MAX_ROUTED_ROWS
+    ):
+        raise ValueError(
+            f"NVFP4 decode TC requires 0 < m * top_k <= {NVFP4_DECODE_TC_MAX_ROUTED_ROWS}, "
+            f"got m={m}, top_k={top_k}"
+        )
+    _validate_nvfp4_decode_tc_routing_dtypes(ids_dtype, weights_dtype)
+    if csf_inline_scales and use_slot_map:
+        raise ValueError(
+            "NVFP4 decode TC inline CSF scales do not support indirect slot-map storage"
+        )
     dev_idx = (
         torch.cuda.current_device() if device_ordinal is None else int(device_ordinal)
     )
@@ -1467,6 +2347,7 @@ def compile_nvfp4_decode_tc(
         bool(fast_math),
         bool(use_slot_map),
         bool(use_pdl),
+        *(("csf_inline_scales",) if csf_inline_scales else ()),
     )
     cached = _COMPILED_CACHE.get(key)
     if cached is not None:
@@ -1544,12 +2425,14 @@ def compile_nvfp4_decode_tc(
                 k,
                 inter,
                 r_max,
+                num_experts=num_experts,
                 w13_layout=w13_layout,
                 per_expert_a2=per_expert_a2,
                 swiglu_limit=lim_key,
                 swiglu_clamp_after_silu=swiglu_clamp_after_silu,
                 fast_math=fast_math,
                 use_pdl=use_pdl,
+                csf_inline_scales=csf_inline_scales,
             ),
             p_u32,
             p_u32,
@@ -1582,11 +2465,24 @@ def compile_nvfp4_decode_tc(
                     bool(swiglu_clamp_after_silu),
                     bool(fast_math),
                     bool(use_pdl),
+                    *(
+                        ("csf_inline_scales", int(num_experts))
+                        if csf_inline_scales
+                        else ()
+                    ),
                 ),
             ),
         )
         k_fc2 = b12x_compile(
-            Nvfp4DecodeTcFc2(k, inter, r_max, warps=4, use_pdl=use_pdl),
+            Nvfp4DecodeTcFc2(
+                k,
+                inter,
+                r_max,
+                num_experts=num_experts,
+                warps=4,
+                use_pdl=use_pdl,
+                csf_inline_scales=csf_inline_scales,
+            ),
             p_u32,
             p_u32,
             p_u8,
@@ -1607,7 +2503,18 @@ def compile_nvfp4_decode_tc(
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_decode_tc.fc2",
                 1,
-                (dev_idx, int(k), int(inter), r_max, bool(use_pdl)),
+                (
+                    dev_idx,
+                    int(k),
+                    int(inter),
+                    r_max,
+                    bool(use_pdl),
+                    *(
+                        ("csf_inline_scales", int(num_experts))
+                        if csf_inline_scales
+                        else ()
+                    ),
+                ),
             ),
         )
     bundle = _Nvfp4DecodeTcBundle(
@@ -1616,6 +2523,18 @@ def compile_nvfp4_decode_tc(
         top_k=int(top_k),
         k=int(k),
         inter=int(inter),
+        num_experts=int(num_experts),
+        ids_dtype=ids_dtype,
+        weights_dtype=weights_dtype,
+        w13_layout=str(w13_layout),
+        per_expert_a1=bool(per_expert_a1),
+        per_expert_a2=bool(per_expert_a2),
+        swiglu_limit=lim_key,
+        swiglu_clamp_after_silu=bool(swiglu_clamp_after_silu),
+        fast_math=bool(fast_math),
+        use_slot_map=bool(use_slot_map),
+        csf_inline_scales=bool(csf_inline_scales),
+        device_ordinal=dev_idx,
     )
     _COMPILED_CACHE[key] = bundle
     return bundle
@@ -1653,6 +2572,8 @@ def launch_nvfp4_decode_tc(
     active_count: torch.Tensor | None = None,
     active_expert_ids: torch.Tensor | None = None,
     gather_src_slots: torch.Tensor | None = None,
+    csf_inline_scales: bool = False,
+    csf_scales_validated: bool = False,
     compiled: tuple[object, object, object, object] | None = None,
     max_tokens: int | None = None,
 ) -> torch.Tensor:
@@ -1665,6 +2586,7 @@ def launch_nvfp4_decode_tc(
             f"NVFP4 decode TC requires bfloat16 a and output, "
             f"got a={a.dtype}, output={output.dtype}"
         )
+    _validate_nvfp4_decode_tc_routing_dtypes(topk_ids.dtype, topk_weights.dtype)
     if (
         not a.is_contiguous()
         or not topk_ids.is_contiguous()
@@ -1686,7 +2608,59 @@ def launch_nvfp4_decode_tc(
             f"topk_ids={tuple(topk_ids.shape)}, topk_weights={tuple(topk_weights.shape)}, "
             f"output={tuple(output.shape)}"
         )
-    compiled_max_m = getattr(compiled, "max_m", None)
+    _validate_nvfp4_decode_tc_geometry(
+        k=k, inter=inter, num_experts=num_experts, w13_layout=w13_layout
+    )
+    for scale_name, scale_t in (
+        ("a1_gscale", a1_gscale),
+        ("a2_gscale", a2_gscale),
+        ("w1_alphas", w1_alphas),
+        ("w2_alphas", w2_alphas),
+    ):
+        if scale_t.dtype != torch.float32:
+            raise TypeError(
+                f"NVFP4 decode TC requires float32 {scale_name}, got {scale_t.dtype}"
+            )
+        if (
+            not scale_t.is_contiguous()
+            or scale_t.device != a.device
+            or int(scale_t.data_ptr()) % 4 != 0
+        ):
+            raise ValueError(
+                f"NVFP4 decode TC requires 4-byte aligned contiguous {scale_name} on {a.device}"
+            )
+    a1_numel = int(a1_gscale.numel())
+    a2_numel = int(a2_gscale.numel())
+    per_expert_a1 = a1_numel > 1
+    per_expert_a2 = a2_numel > 1
+    if a1_numel < 1 or (per_expert_a1 and a1_numel < int(num_experts)):
+        raise ValueError(
+            f"NVFP4 decode TC a1_gscale must have 1 or >= {int(num_experts)} elements, "
+            f"got {a1_numel}"
+        )
+    if a2_numel < 1 or (per_expert_a2 and a2_numel < int(num_experts)):
+        raise ValueError(
+            f"NVFP4 decode TC a2_gscale must have 1 or >= {int(num_experts)} elements, "
+            f"got {a2_numel}"
+        )
+    if int(w1_alphas.numel()) < int(num_experts) or int(w2_alphas.numel()) < int(
+        num_experts
+    ):
+        raise ValueError(
+            f"NVFP4 decode TC w1_alphas/w2_alphas must have >= {int(num_experts)} elements, "
+            f"got w1_alphas={int(w1_alphas.numel())}, w2_alphas={int(w2_alphas.numel())}"
+        )
+    use_slot_map = gather_src_slots is not None
+    norm_swiglu_limit = _normalize_swiglu_limit(swiglu_limit)
+    if compiled is not None:
+        if not isinstance(compiled, _Nvfp4DecodeTcBundle):
+            raise TypeError(
+                "NVFP4 decode TC compiled must be a bundle returned by "
+                "compile_nvfp4_decode_tc()"
+            )
+        compiled_max_m = compiled.max_m
+    else:
+        compiled_max_m = None
     if compiled_max_m is not None:
         if (
             int(compiled.k) != k
@@ -1697,6 +2671,77 @@ def launch_nvfp4_decode_tc(
                 "NVFP4 decode TC compiled bundle geometry "
                 f"(k={compiled.k}, inter={compiled.inter}, top_k={compiled.top_k}) "
                 f"does not match invocation (k={k}, inter={inter}, top_k={top_k})"
+            )
+        if int(compiled.num_experts) != int(num_experts):
+            raise ValueError(
+                f"NVFP4 decode TC compiled bundle num_experts={compiled.num_experts} "
+                f"does not match invocation num_experts={int(num_experts)}"
+            )
+        compiled_csf = bool(getattr(compiled, "csf_inline_scales", False))
+        if compiled_csf != bool(csf_inline_scales):
+            raise ValueError(
+                f"NVFP4 decode TC compiled bundle csf_inline_scales={compiled_csf} "
+                f"does not match invocation csf_inline_scales={bool(csf_inline_scales)}"
+            )
+        compiled_layout = getattr(compiled, "w13_layout", None)
+        if compiled_layout is not None and str(compiled_layout) != str(w13_layout):
+            raise ValueError(
+                f"NVFP4 decode TC compiled bundle w13_layout={compiled_layout!r} "
+                f"does not match invocation w13_layout={str(w13_layout)!r}"
+            )
+        if compiled.ids_dtype is not None and compiled.ids_dtype != topk_ids.dtype:
+            raise TypeError(
+                f"NVFP4 decode TC compiled bundle ids_dtype={compiled.ids_dtype} "
+                f"does not match invocation topk_ids.dtype={topk_ids.dtype}"
+            )
+        if (
+            compiled.weights_dtype is not None
+            and compiled.weights_dtype != topk_weights.dtype
+        ):
+            raise TypeError(
+                f"NVFP4 decode TC compiled bundle weights_dtype={compiled.weights_dtype} "
+                f"does not match invocation topk_weights.dtype={topk_weights.dtype}"
+            )
+        if int(num_experts) > 1:
+            if bool(compiled.per_expert_a1) != per_expert_a1:
+                raise ValueError(
+                    f"NVFP4 decode TC compiled bundle per_expert_a1={compiled.per_expert_a1} "
+                    f"does not match a1_gscale numel={a1_numel}"
+                )
+            if bool(compiled.per_expert_a2) != per_expert_a2:
+                raise ValueError(
+                    f"NVFP4 decode TC compiled bundle per_expert_a2={compiled.per_expert_a2} "
+                    f"does not match a2_gscale numel={a2_numel}"
+                )
+        if compiled.swiglu_limit != norm_swiglu_limit:
+            raise ValueError(
+                f"NVFP4 decode TC compiled bundle swiglu_limit={compiled.swiglu_limit} "
+                f"does not match invocation swiglu_limit={norm_swiglu_limit}"
+            )
+        if bool(compiled.swiglu_clamp_after_silu) != bool(swiglu_clamp_after_silu):
+            raise ValueError(
+                "NVFP4 decode TC compiled bundle "
+                f"swiglu_clamp_after_silu={compiled.swiglu_clamp_after_silu} "
+                f"does not match invocation swiglu_clamp_after_silu={bool(swiglu_clamp_after_silu)}"
+            )
+        if bool(compiled.fast_math) != bool(fast_math):
+            raise ValueError(
+                f"NVFP4 decode TC compiled bundle fast_math={compiled.fast_math} "
+                f"does not match invocation fast_math={bool(fast_math)}"
+            )
+        if bool(compiled.use_slot_map) != bool(use_slot_map):
+            raise ValueError(
+                f"NVFP4 decode TC compiled bundle use_slot_map={compiled.use_slot_map} "
+                f"does not match invocation use_slot_map={bool(use_slot_map)}"
+            )
+        if (
+            compiled.device_ordinal is not None
+            and a.device.type == "cuda"
+            and int(compiled.device_ordinal) != int(a.device.index)
+        ):
+            raise ValueError(
+                f"NVFP4 decode TC compiled bundle device_ordinal={compiled.device_ordinal} "
+                f"does not match invocation device {a.device}"
             )
         if max_tokens is not None and int(max_tokens) != int(compiled_max_m):
             raise ValueError(
@@ -1711,6 +2756,10 @@ def launch_nvfp4_decode_tc(
     if m == 0:
         if plan_m > 0:
             _, req_bytes = nvfp4_decode_tc_scratch_layout(plan_m, k, inter, top_k)
+            if not scratch.is_contiguous() or int(scratch.data_ptr()) % 16 != 0:
+                raise ValueError(
+                    "NVFP4 decode TC scratch must be 16-byte aligned and contiguous"
+                )
             if scratch.nbytes < req_bytes:
                 raise ValueError(
                     f"NVFP4 decode TC scratch requires {req_bytes} bytes, got {scratch.nbytes}"
@@ -1720,166 +2769,321 @@ def launch_nvfp4_decode_tc(
         raise ValueError(
             f"NVFP4 decode TC runtime tokens {m} exceeds planned capacity {plan_m}"
         )
+    if top_k < 1 or int(plan_m) * top_k > NVFP4_DECODE_TC_MAX_ROUTED_ROWS:
+        raise ValueError(
+            f"NVFP4 decode TC requires 0 < plan_m * top_k <= {NVFP4_DECODE_TC_MAX_ROUTED_ROWS}, "
+            f"got plan_m={plan_m}, top_k={top_k}"
+        )
     if int(a.data_ptr()) % 16 != 0:
         raise ValueError("NVFP4 decode TC requires 16-byte aligned a")
     if int(output.data_ptr()) % 4 != 0:
         raise ValueError("NVFP4 decode TC requires 4-byte aligned output")
-    use_slot_map = gather_src_slots is not None
-    per_expert_a1 = int(a1_gscale.numel()) > 1
-    per_expert_a2 = int(a2_gscale.numel()) > 1
-    if compiled is None:
-        compiled = compile_nvfp4_decode_tc(
-            m=plan_m,
-            k=k,
-            inter=inter,
-            top_k=top_k,
-            num_experts=num_experts,
-            ids_dtype=topk_ids.dtype,
-            weights_dtype=topk_weights.dtype,
-            w13_layout=w13_layout,
-            per_expert_a1=per_expert_a1,
-            per_expert_a2=per_expert_a2,
-            swiglu_limit=swiglu_limit,
-            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
-            fast_math=fast_math,
-            use_slot_map=use_slot_map,
-            device_ordinal=a.device.index,
-        )
-    k_grp, k_qa, k_fc1, k_fc2 = compiled
-    layout, req_bytes = nvfp4_decode_tc_scratch_layout(plan_m, k, inter, top_k)
-    if scratch.nbytes < req_bytes:
+    if not scratch.is_contiguous() or int(scratch.data_ptr()) % 16 != 0:
         raise ValueError(
-            f"NVFP4 decode TC scratch requires {req_bytes} bytes, got {scratch.nbytes}"
+            "NVFP4 decode TC scratch must be 16-byte aligned and contiguous"
         )
-    sb = int(scratch.data_ptr())
-    gmem = cute.AddressSpace.gmem
-    c_id = _dtype_to_cute(topk_ids.dtype)
-    c_wt = _dtype_to_cute(topk_weights.dtype)
-    id_align = 8 if topk_ids.dtype == torch.int64 else 4
-    wt_align = 4 if topk_weights.dtype == torch.float32 else 2
+    device_ctx = (
+        torch.cuda.device(a.device) if a.device.type == "cuda" else nullcontext()
+    )
+    with device_ctx:
+        if csf_inline_scales:
+            if use_slot_map:
+                raise ValueError(
+                    "NVFP4 decode TC inline CSF scales do not support indirect slot-map storage"
+                )
+            if off_w1s != 0 or off_w2s != 0:
+                raise ValueError(
+                    "NVFP4 decode TC inline CSF scales require zero scale base offsets"
+                )
+            if not csf_scales_validated and _is_cuda_stream_capturing(a.device):
+                raise ValueError(
+                    "NVFP4 decode TC inline CSF scales must be validated before CUDA graph capture"
+                )
+            check_hdr = not csf_scales_validated
+            validate_nvfp4_decode_tc_csf_storage(
+                w1s_base,
+                rows=2 * int(inter),
+                columns=k // 16,
+                num_experts=int(num_experts),
+                device=a.device,
+                name="w1s_base",
+                check_header=check_hdr,
+            )
+            validate_nvfp4_decode_tc_csf_storage(
+                w2s_base,
+                rows=k,
+                columns=int(inter) // 16,
+                num_experts=int(num_experts),
+                device=a.device,
+                name="w2s_base",
+                check_header=check_hdr,
+            )
+        w1_expert_bytes = 2 * int(inter) * (k // 2)
+        w2_expert_bytes = k * (int(inter) // 2)
+        eff_w1_stride = (
+            w1_expert_bytes if w1_expert_stride == 0 else int(w1_expert_stride)
+        )
+        eff_w2_stride = (
+            w2_expert_bytes if w2_expert_stride == 0 else int(w2_expert_stride)
+        )
+        _validate_nvfp4_decode_tc_expert_buffer(
+            w1_base,
+            name="w1_base",
+            offset=int(off_w1),
+            stride=eff_w1_stride,
+            expert_bytes=w1_expert_bytes,
+            num_experts=int(num_experts),
+            use_slot_map=use_slot_map,
+            align_bytes=32,
+        )
+        _validate_nvfp4_decode_tc_expert_buffer(
+            w2_base,
+            name="w2_base",
+            offset=int(off_w2),
+            stride=eff_w2_stride,
+            expert_bytes=w2_expert_bytes,
+            num_experts=int(num_experts),
+            use_slot_map=use_slot_map,
+            align_bytes=32,
+        )
+        if not csf_inline_scales:
+            w1s_expert_bytes = 2 * int(inter) * (k // 16)
+            w2s_expert_bytes = k * (int(inter) // 16)
+            eff_w1s_stride = (
+                int(w1s_base.nbytes) // int(num_experts)
+                if w1s_expert_stride == 0
+                else int(w1s_expert_stride)
+            )
+            eff_w2s_stride = (
+                int(w2s_base.nbytes) // int(num_experts)
+                if w2s_expert_stride == 0
+                else int(w2s_expert_stride)
+            )
+            _validate_nvfp4_decode_tc_expert_buffer(
+                w1s_base,
+                name="w1s_base",
+                offset=int(off_w1s),
+                stride=eff_w1s_stride,
+                expert_bytes=w1s_expert_bytes,
+                num_experts=int(num_experts),
+                use_slot_map=use_slot_map,
+                align_bytes=16,
+            )
+            _validate_nvfp4_decode_tc_expert_buffer(
+                w2s_base,
+                name="w2s_base",
+                offset=int(off_w2s),
+                stride=eff_w2s_stride,
+                expert_bytes=w2s_expert_bytes,
+                num_experts=int(num_experts),
+                use_slot_map=use_slot_map,
+                align_bytes=16,
+            )
+        if use_slot_map:
+            for sm_name, sm_t in (
+                ("active_count", active_count),
+                ("active_expert_ids", active_expert_ids),
+                ("gather_src_slots", gather_src_slots),
+            ):
+                if sm_t is None:
+                    raise ValueError(
+                        f"NVFP4 decode TC slot-map mode requires {sm_name}"
+                    )
+                if sm_t.dtype != torch.int32:
+                    raise TypeError(
+                        f"NVFP4 decode TC requires int32 {sm_name}, got {sm_t.dtype}"
+                    )
+                if not sm_t.is_contiguous() or int(sm_t.data_ptr()) % 4 != 0:
+                    raise ValueError(
+                        f"NVFP4 decode TC requires 4-byte aligned contiguous {sm_name}"
+                    )
+            if int(active_count.numel()) < 1:
+                raise ValueError("NVFP4 decode TC active_count must be nonempty")
+        if a.device.type != "cuda":
+            raise ValueError(
+                f"NVFP4 decode TC requires CUDA tensors, got a.device={a.device}"
+            )
+        for op_name, op_t in (
+            ("topk_ids", topk_ids),
+            ("topk_weights", topk_weights),
+            ("output", output),
+            ("w1_base", w1_base),
+            ("w1s_base", w1s_base),
+            ("w2_base", w2_base),
+            ("w2s_base", w2s_base),
+            ("scratch", scratch),
+            ("active_count", active_count),
+            ("active_expert_ids", active_expert_ids),
+            ("gather_src_slots", gather_src_slots),
+        ):
+            if op_t is not None and op_t.device != a.device:
+                raise ValueError(
+                    f"NVFP4 decode TC requires {op_name} on {a.device}, got {op_t.device}"
+                )
+        if compiled is None:
+            compiled = compile_nvfp4_decode_tc(
+                m=plan_m,
+                k=k,
+                inter=inter,
+                top_k=top_k,
+                num_experts=num_experts,
+                ids_dtype=topk_ids.dtype,
+                weights_dtype=topk_weights.dtype,
+                w13_layout=w13_layout,
+                per_expert_a1=per_expert_a1,
+                per_expert_a2=per_expert_a2,
+                swiglu_limit=swiglu_limit,
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                fast_math=fast_math,
+                use_slot_map=use_slot_map,
+                csf_inline_scales=csf_inline_scales,
+                device_ordinal=a.device.index,
+            )
+        k_grp, k_qa, k_fc1, k_fc2 = compiled
+        layout, req_bytes = nvfp4_decode_tc_scratch_layout(plan_m, k, inter, top_k)
+        if scratch.nbytes < req_bytes:
+            raise ValueError(
+                f"NVFP4 decode TC scratch requires {req_bytes} bytes, got {scratch.nbytes}"
+            )
+        sb = int(scratch.data_ptr())
+        gmem = cute.AddressSpace.gmem
+        c_id = _dtype_to_cute(topk_ids.dtype)
+        c_wt = _dtype_to_cute(topk_weights.dtype)
+        id_align = 8 if topk_ids.dtype == torch.int64 else 4
+        wt_align = 4 if topk_weights.dtype == torch.float32 else 2
 
-    u_expert_p = make_ptr(Int32, sb + layout["u_expert"][0], gmem, assumed_align=16)
-    u_slot_p = make_ptr(Int32, sb + layout["u_slot"][0], gmem, assumed_align=16)
-    u_count_p = make_ptr(Int32, sb + layout["u_count"][0], gmem, assumed_align=16)
-    u_num_p = make_ptr(Int32, sb + layout["u_num"][0], gmem, assumed_align=16)
-    u_tok_p = make_ptr(Int32, sb + layout["u_tok"][0], gmem, assumed_align=16)
-    u_wt_p = make_ptr(Float32, sb + layout["u_wt"][0], gmem, assumed_align=16)
-    a_fp4_u8 = make_ptr(Uint8, sb + layout["a_fp4"][0], gmem, assumed_align=16)
-    a_fp4_u32 = make_ptr(Uint32, sb + layout["a_fp4"][0], gmem, assumed_align=16)
-    a_sf_u8 = make_ptr(Uint8, sb + layout["a_sf"][0], gmem, assumed_align=16)
-    a_sf_u32 = make_ptr(Uint32, sb + layout["a_sf"][0], gmem, assumed_align=16)
-    inter_fp4_u8 = make_ptr(Uint8, sb + layout["inter_fp4"][0], gmem, assumed_align=16)
-    inter_fp4_u32 = make_ptr(
-        Uint32, sb + layout["inter_fp4"][0], gmem, assumed_align=16
-    )
-    inter_sf_u8 = make_ptr(Uint8, sb + layout["inter_sf"][0], gmem, assumed_align=16)
-    inter_sf_u32 = make_ptr(Uint32, sb + layout["inter_sf"][0], gmem, assumed_align=16)
+        u_expert_p = make_ptr(Int32, sb + layout["u_expert"][0], gmem, assumed_align=16)
+        u_slot_p = make_ptr(Int32, sb + layout["u_slot"][0], gmem, assumed_align=16)
+        u_count_p = make_ptr(Int32, sb + layout["u_count"][0], gmem, assumed_align=16)
+        u_num_p = make_ptr(Int32, sb + layout["u_num"][0], gmem, assumed_align=16)
+        u_tok_p = make_ptr(Int32, sb + layout["u_tok"][0], gmem, assumed_align=16)
+        u_wt_p = make_ptr(Float32, sb + layout["u_wt"][0], gmem, assumed_align=16)
+        a_fp4_u8 = make_ptr(Uint8, sb + layout["a_fp4"][0], gmem, assumed_align=16)
+        a_fp4_u32 = make_ptr(Uint32, sb + layout["a_fp4"][0], gmem, assumed_align=16)
+        a_sf_u8 = make_ptr(Uint8, sb + layout["a_sf"][0], gmem, assumed_align=16)
+        a_sf_u32 = make_ptr(Uint32, sb + layout["a_sf"][0], gmem, assumed_align=16)
+        inter_fp4_u8 = make_ptr(
+            Uint8, sb + layout["inter_fp4"][0], gmem, assumed_align=16
+        )
+        inter_fp4_u32 = make_ptr(
+            Uint32, sb + layout["inter_fp4"][0], gmem, assumed_align=16
+        )
+        inter_sf_u8 = make_ptr(
+            Uint8, sb + layout["inter_sf"][0], gmem, assumed_align=16
+        )
+        inter_sf_u32 = make_ptr(
+            Uint32, sb + layout["inter_sf"][0], gmem, assumed_align=16
+        )
 
-    dummy_i32 = u_num_p
-    ac_p = (
-        make_ptr(Int32, active_count.data_ptr(), gmem, assumed_align=4)
-        if active_count is not None
-        else dummy_i32
-    )
-    ae_p = (
-        make_ptr(Int32, active_expert_ids.data_ptr(), gmem, assumed_align=4)
-        if active_expert_ids is not None
-        else dummy_i32
-    )
-    sm_p = (
-        make_ptr(Int32, gather_src_slots.data_ptr(), gmem, assumed_align=4)
-        if gather_src_slots is not None
-        else dummy_i32
-    )
+        dummy_i32 = u_num_p
+        ac_p = (
+            make_ptr(Int32, active_count.data_ptr(), gmem, assumed_align=4)
+            if active_count is not None
+            else dummy_i32
+        )
+        ae_p = (
+            make_ptr(Int32, active_expert_ids.data_ptr(), gmem, assumed_align=4)
+            if active_expert_ids is not None
+            else dummy_i32
+        )
+        sm_p = (
+            make_ptr(Int32, gather_src_slots.data_ptr(), gmem, assumed_align=4)
+            if gather_src_slots is not None
+            else dummy_i32
+        )
 
-    if w1_expert_stride == 0:
-        w1_expert_stride = 2 * inter * (k // 2)
-    if w1s_expert_stride == 0:
-        w1s_expert_stride = int(w1s_base.nbytes) // num_experts
-    if w2_expert_stride == 0:
-        w2_expert_stride = k * (inter // 2)
-    if w2s_expert_stride == 0:
-        w2s_expert_stride = int(w2s_base.nbytes) // num_experts
+        if w1_expert_stride == 0:
+            w1_expert_stride = 2 * inter * (k // 2)
+        if csf_inline_scales:
+            w1s_expert_stride = 0
+            w2s_expert_stride = 0
+        else:
+            if w1s_expert_stride == 0:
+                w1s_expert_stride = int(w1s_base.nbytes) // num_experts
+            if w2s_expert_stride == 0:
+                w2s_expert_stride = int(w2s_base.nbytes) // num_experts
+        if w2_expert_stride == 0:
+            w2_expert_stride = k * (inter // 2)
 
-    st = current_cuda_stream()
-    run_compiled(
-        k_grp,
-        (
-            make_ptr(c_id, topk_ids.data_ptr(), gmem, assumed_align=id_align),
-            make_ptr(c_wt, topk_weights.data_ptr(), gmem, assumed_align=wt_align),
-            ac_p,
-            ae_p,
-            sm_p,
-            u_expert_p,
-            u_slot_p,
-            u_count_p,
-            u_tok_p,
-            u_wt_p,
-            u_num_p,
-            make_ptr(Uint32, output.data_ptr(), gmem, assumed_align=4),
-            Int32(m),
-            Int32(m * top_k),
-            st,
-        ),
-    )
-    run_compiled(
-        k_qa,
-        (
-            make_ptr(BFloat16, a.data_ptr(), gmem, assumed_align=16),
-            make_ptr(Float32, a1_gscale.data_ptr(), gmem, assumed_align=4),
-            u_expert_p,
-            u_count_p,
-            u_tok_p,
-            u_num_p,
-            a_fp4_u8,
-            a_sf_u8,
-            st,
-        ),
-    )
-    run_compiled(
-        k_fc1,
-        (
-            a_fp4_u32,
-            a_sf_u32,
-            make_ptr(Uint8, w1_base.data_ptr(), gmem, assumed_align=16),
-            make_ptr(Uint8, w1s_base.data_ptr(), gmem, assumed_align=16),
-            make_ptr(Float32, w1_alphas.data_ptr(), gmem, assumed_align=4),
-            make_ptr(Float32, a2_gscale.data_ptr(), gmem, assumed_align=4),
-            u_expert_p,
-            u_slot_p,
-            u_count_p,
-            u_num_p,
-            inter_fp4_u8,
-            inter_sf_u8,
-            Int64(off_w1),
-            Int64(off_w1s),
-            Int64(w1_expert_stride),
-            Int64(w1s_expert_stride),
-            st,
-        ),
-    )
-    run_compiled(
-        k_fc2,
-        (
-            inter_fp4_u32,
-            inter_sf_u32,
-            make_ptr(Uint8, w2_base.data_ptr(), gmem, assumed_align=16),
-            make_ptr(Uint8, w2s_base.data_ptr(), gmem, assumed_align=16),
-            make_ptr(Float32, w2_alphas.data_ptr(), gmem, assumed_align=4),
-            u_expert_p,
-            u_slot_p,
-            u_count_p,
-            u_tok_p,
-            u_wt_p,
-            u_num_p,
-            make_ptr(BFloat16, output.data_ptr(), gmem, assumed_align=4),
-            Int64(off_w2),
-            Int64(off_w2s),
-            Int64(w2_expert_stride),
-            Int64(w2s_expert_stride),
-            st,
-        ),
-    )
+        st = current_cuda_stream()
+        run_compiled(
+            k_grp,
+            (
+                make_ptr(c_id, topk_ids.data_ptr(), gmem, assumed_align=id_align),
+                make_ptr(c_wt, topk_weights.data_ptr(), gmem, assumed_align=wt_align),
+                ac_p,
+                ae_p,
+                sm_p,
+                u_expert_p,
+                u_slot_p,
+                u_count_p,
+                u_tok_p,
+                u_wt_p,
+                u_num_p,
+                make_ptr(Uint32, output.data_ptr(), gmem, assumed_align=4),
+                Int32(m),
+                Int32(m * top_k),
+                st,
+            ),
+        )
+        run_compiled(
+            k_qa,
+            (
+                make_ptr(BFloat16, a.data_ptr(), gmem, assumed_align=16),
+                make_ptr(Float32, a1_gscale.data_ptr(), gmem, assumed_align=4),
+                u_expert_p,
+                u_count_p,
+                u_tok_p,
+                u_num_p,
+                a_fp4_u8,
+                a_sf_u8,
+                st,
+            ),
+        )
+        run_compiled(
+            k_fc1,
+            (
+                a_fp4_u32,
+                a_sf_u32,
+                make_ptr(Uint8, w1_base.data_ptr(), gmem, assumed_align=16),
+                make_ptr(Uint8, w1s_base.data_ptr(), gmem, assumed_align=16),
+                make_ptr(Float32, w1_alphas.data_ptr(), gmem, assumed_align=4),
+                make_ptr(Float32, a2_gscale.data_ptr(), gmem, assumed_align=4),
+                u_expert_p,
+                u_slot_p,
+                u_count_p,
+                u_num_p,
+                inter_fp4_u8,
+                inter_sf_u8,
+                Int64(off_w1),
+                Int64(off_w1s),
+                Int64(w1_expert_stride),
+                Int64(w1s_expert_stride),
+                st,
+            ),
+        )
+        run_compiled(
+            k_fc2,
+            (
+                inter_fp4_u32,
+                inter_sf_u32,
+                make_ptr(Uint8, w2_base.data_ptr(), gmem, assumed_align=16),
+                make_ptr(Uint8, w2s_base.data_ptr(), gmem, assumed_align=16),
+                make_ptr(Float32, w2_alphas.data_ptr(), gmem, assumed_align=4),
+                u_expert_p,
+                u_slot_p,
+                u_count_p,
+                u_tok_p,
+                u_wt_p,
+                u_num_p,
+                make_ptr(BFloat16, output.data_ptr(), gmem, assumed_align=4),
+                Int64(off_w2),
+                Int64(off_w2s),
+                Int64(w2_expert_stride),
+                Int64(w2s_expert_stride),
+                st,
+            ),
+        )
     return output
 
 
