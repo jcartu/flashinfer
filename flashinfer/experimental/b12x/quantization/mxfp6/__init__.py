@@ -22,6 +22,7 @@ from b12x._lib.utils.device import (
     get_num_sm,
 )
 from b12x._lib.utils.pointers import make_ptr
+from b12x._lib.program_cache import register_program_cache
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x.quantization.mxfp6.bf16_to_fp6_tma import TestKernel as FP6TestKernel
 
@@ -29,6 +30,7 @@ _TILE_M = 128
 _TILE_K = 128
 _SF_VEC_SIZE_FP6 = MXFP6_SF_VEC_SIZE
 _KERNEL_CACHE_FP6: Dict[Tuple, object] = {}
+register_program_cache(_KERNEL_CACHE_FP6)
 
 
 @dataclass

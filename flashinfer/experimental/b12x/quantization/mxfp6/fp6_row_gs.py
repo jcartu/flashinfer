@@ -34,6 +34,7 @@ from cutlass.cutlass_dsl import Int32, Int64, Uint32
 
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
 from b12x._lib.compile_plan import attach_programs
+from b12x._lib.program_cache import register_program_cache
 from b12x._lib.intrinsics.reduction import block_reduce, warp_reduce
 from b12x._lib.intrinsics.math import cvt_f32_to_bf16_bits, div_rn_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
@@ -55,6 +56,7 @@ _THREADS = 128
 _GS_NUMERATOR = {f: mx_gs_numerator(f) for f in ("e3m2", "e2m3", "e4m3")}
 
 _KERNEL_CACHE: Dict[Tuple, object] = {}
+register_program_cache(_KERNEL_CACHE)
 
 
 class RowGsKernel:

@@ -42,9 +42,7 @@ def compile_vision(query_payload, ordinal):
     from .vision import _compile
 
     query = VisionQuery(**dict(query_payload))
-    return _compile(query.operation, query.channels, query.heads, query.ratio, ordinal)[
-        0
-    ]
+    return _compile(query.operation, query.channels, query.heads, query.ratio, ordinal)
 
 
 @dataclass(frozen=True)
@@ -68,12 +66,12 @@ def plan(
 
     def materialize(selection, detected):
         del selection, detected
-        from .vision import _compile
+        from .vision import _POINTER_TYPES, _compile
 
-        compiled, types = _compile(
+        compiled = _compile(
             query.operation, query.channels, query.heads, query.ratio, target.index
         )
-        return VisionState(query, compiled, types)
+        return VisionState(query, compiled, _POINTER_TYPES)
 
     return Plan(
         contract=TUNING,

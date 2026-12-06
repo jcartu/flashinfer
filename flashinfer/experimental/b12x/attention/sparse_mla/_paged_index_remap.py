@@ -14,10 +14,12 @@ from cutlass.cute.runtime import from_dlpack
 
 from b12x._lib.compiler import KernelCompileSpec, compile as compile_cute
 from b12x._lib.compiler import key_field, run_compiled
+from b12x._lib.program_cache import register_program_cache
 from b12x._lib.utils.device import current_cuda_stream
 
 _LOCK = RLock()
 _CACHE: dict[tuple[int, int, bool], object] = {}
+register_program_cache(_CACHE, lock=_LOCK)
 BLOCK_SIZE = 64
 TOPK = 2048
 THREADS = 32

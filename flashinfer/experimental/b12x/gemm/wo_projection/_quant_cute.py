@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import functools
 from collections.abc import Callable
 
 import cuda.bindings.driver as cuda
@@ -9,10 +8,12 @@ import cutlass.cute as cute
 import torch
 from cutlass.cutlass_dsl import Int32, Uint8, Uint32
 
+from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import (
     KernelCompileSpec,
     compile as b12x_compile,
 )
+from b12x._lib.program_cache import program_cache
 from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
 from b12x._lib.intrinsics.conversion import (
@@ -340,7 +341,7 @@ def _cutlass_cos_sin_type(dtype: torch.dtype) -> type[cutlass.Numeric]:
     raise TypeError(f"WO CuTe quantizer cos/sin must be bf16/fp32, got {dtype}")
 
 
-@functools.cache
+@program_cache
 def _get_compiled_wo_quant(
     mode: str,
     total_k: int,
@@ -464,7 +465,7 @@ def _get_compiled_wo_quant(
             current_cuda_stream(),
         )
 
-    return launch_tensors
+    return attach_programs(launch_tensors, raw)
 
 
 def quantize_wo_grouped_rows_cute(

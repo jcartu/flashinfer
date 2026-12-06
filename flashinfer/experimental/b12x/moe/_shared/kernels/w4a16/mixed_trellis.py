@@ -24,7 +24,9 @@ import torch
 from cutlass.base_dsl.compiler import OptLevel
 from cutlass.cutlass_dsl import Int32, Int64
 
+from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile
+from b12x._lib.program_cache import register_program_cache
 from b12x._lib.intrinsics.memory import get_ptr_as_int64, shared_ptr_to_u32
 from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import (
@@ -1650,6 +1652,8 @@ class W4A16MixedTrellis3Kernel(W4A16MixedTrellisKernel):
 
 _CACHE: dict[tuple[object, ...], MixedTrellisCompileResult] = {}
 _CACHE3: dict[tuple[object, ...], MixedTrellis3CompileResult] = {}
+register_program_cache(_CACHE)
+register_program_cache(_CACHE3)
 _ROUTE_PACK_WARMED: set[tuple[object, ...]] = set()
 
 
@@ -1845,15 +1849,19 @@ def compile_mixed_trellis(
         # Compilation is independent of an artifact's tier partition. Replace
         # plan metadata and the top-k launch on every cache lookup so one
         # artifact cannot leak its partition into another artifact.
-        return replace(
-            cached,
-            topk_sum=topk_sum,
-            tier0_num_experts=int(tier0_num_experts),
-            tier1_num_experts=int(tier1_num_experts),
-            sms=int(sms),
-            broadcast_suh=bool(broadcast_suh),
-            broadcast_svh=bool(broadcast_svh),
-            reserve_sms=int(reserve_sms),
+        return attach_programs(
+            replace(
+                cached,
+                topk_sum=topk_sum,
+                tier0_num_experts=int(tier0_num_experts),
+                tier1_num_experts=int(tier1_num_experts),
+                sms=int(sms),
+                broadcast_suh=bool(broadcast_suh),
+                broadcast_svh=bool(broadcast_svh),
+                reserve_sms=int(reserve_sms),
+            ),
+            cached.compiled,
+            topk_sum,
         )
 
     compile_m = _fake_m_for_specialization(size_m)
@@ -1966,6 +1974,7 @@ def compile_mixed_trellis(
         broadcast_svh=bool(broadcast_svh),
         reserve_sms=int(reserve_sms),
     )
+    result = attach_programs(result, compiled, topk_sum)
     _CACHE[cache_key] = result
     return result
 
@@ -2106,16 +2115,20 @@ def compile_mixed_trellis3(
     )
     cached = _CACHE3.get(cache_key)
     if cached is not None:
-        return replace(
-            cached,
-            topk_sum=topk_sum,
-            tier0_num_experts=counts[0],
-            tier1_num_experts=counts[1],
-            tier2_num_experts=counts[2],
-            sms=int(sms),
-            broadcast_suh=bool(broadcast_suh),
-            broadcast_svh=bool(broadcast_svh),
-            reserve_sms=int(reserve_sms),
+        return attach_programs(
+            replace(
+                cached,
+                topk_sum=topk_sum,
+                tier0_num_experts=counts[0],
+                tier1_num_experts=counts[1],
+                tier2_num_experts=counts[2],
+                sms=int(sms),
+                broadcast_suh=bool(broadcast_suh),
+                broadcast_svh=bool(broadcast_svh),
+                reserve_sms=int(reserve_sms),
+            ),
+            cached.compiled,
+            topk_sum,
         )
 
     compile_m = _fake_m_for_specialization(size_m)
@@ -2231,6 +2244,7 @@ def compile_mixed_trellis3(
         broadcast_svh=bool(broadcast_svh),
         reserve_sms=int(reserve_sms),
     )
+    result = attach_programs(result, compiled, topk_sum)
     _CACHE3[cache_key] = result
     return result
 

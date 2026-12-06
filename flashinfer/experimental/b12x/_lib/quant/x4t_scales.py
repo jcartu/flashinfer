@@ -15,7 +15,6 @@ scan, or variable-length tile parsing occurs during graph replay.
 
 from __future__ import annotations
 
-import functools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -899,7 +898,7 @@ class _X4TTP12W4A16DecodeLaunch:
                     )
 
 
-@functools.cache
+@program_cache
 def _compiled_x4t_base(
     rows: int,
     columns: int,
@@ -938,7 +937,7 @@ def _compiled_x4t_base(
     )
 
 
-@functools.cache
+@program_cache
 def _compiled_x4t_scatter(
     rows: int,
     columns: int,

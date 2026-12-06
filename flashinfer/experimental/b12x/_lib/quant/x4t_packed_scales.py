@@ -9,7 +9,6 @@ exception task offsets during loading.
 
 from __future__ import annotations
 
-import functools
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -388,7 +387,7 @@ def _compiled_packed_scale_pair(first, second):
     )
 
 
-@functools.cache
+@program_cache
 def _compiled_packed_scale(
     rows,
     columns,

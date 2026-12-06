@@ -11,7 +11,6 @@ ordering are part of the collective ABI, not compiler hints.
 
 from __future__ import annotations
 
-import functools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -26,6 +25,7 @@ from b12x._lib.compiler import (
     KernelCompileSpec,
     compile as b12x_compile,
 )
+from b12x._lib.program_cache import program_cache
 from b12x._lib.intrinsics.conversion import (
     cvt_e4m3x4_to_f32x4,
     cvt_f32x4_to_e4m3x4,
@@ -1279,7 +1279,7 @@ def _compile(
     )
 
 
-@functools.cache
+@program_cache
 def _compiled_flag(wait: bool) -> Callable:
     launch = _FlagLaunch(wait)
     return _compile(
@@ -1291,7 +1291,7 @@ def _compiled_flag(wait: bool) -> Callable:
     )
 
 
-@functools.cache
+@program_cache
 def _compiled_add(dtype_name: str, wait=False) -> Callable:
     dtype = _dtype_type(dtype_name)
     launch = _AddLaunch(dtype_name, wait)
@@ -1308,7 +1308,7 @@ def _compiled_add(dtype_name: str, wait=False) -> Callable:
     )
 
 
-@functools.cache
+@program_cache
 def _compiled_quant(codec: str) -> Callable:
     launch = _QuantLaunch(codec)
     return _compile(
@@ -1323,7 +1323,7 @@ def _compiled_quant(codec: str) -> Callable:
     )
 
 
-@functools.cache
+@program_cache
 def _compiled_dequant_store(codec: str) -> Callable:
     launch = _DequantStoreLaunch(codec)
     return _compile(
@@ -1338,7 +1338,7 @@ def _compiled_dequant_store(codec: str) -> Callable:
     )
 
 
-@functools.cache
+@program_cache
 def _compiled_dequant_accum(codec: str, nsrc: int) -> Callable:
     if not 1 <= nsrc <= 9:
         raise ValueError(f"DMA dequant accumulate requires 1..9 sources, got {nsrc}")
@@ -1363,7 +1363,7 @@ def _compiled_dequant_accum(codec: str, nsrc: int) -> Callable:
     )
 
 
-@functools.cache
+@program_cache
 def _compiled_dequant_add_quant(codec: str, store_bf16: bool) -> Callable:
     launch = _DequantAddQuantLaunch(codec, store_bf16)
     return _compile(

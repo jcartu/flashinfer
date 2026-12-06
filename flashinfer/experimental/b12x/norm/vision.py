@@ -5,8 +5,6 @@ rows are launch scalars; all outputs, including attention metadata, are owned by
 the caller. Spatial merge follows channel-major torch.unfold, not pixel shuffle.
 """
 
-from functools import cache
-
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -14,6 +12,7 @@ import torch
 from cutlass import BFloat16, Float32, Int32, Int64
 
 from .._lib.compiler import KernelCompileSpec, compile as compile_cute, run_compiled
+from .._lib.program_cache import program_cache
 from .._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pointers import make_ptr
@@ -121,18 +120,20 @@ class _Vision:
                     )
 
 
-@cache
+_POINTER_TYPES = (BFloat16, BFloat16, BFloat16, BFloat16, Float32, Int32)
+
+
+@program_cache
 def _compile(operation, width, heads, ratio, device):
     key = (operation, width, heads, ratio)
     entry = _Vision(operation, width, heads, ratio)
     raise_if_kernel_resolution_frozen("cute.compile", target=entry, cache_key=key)
-    types = (BFloat16, BFloat16, BFloat16, BFloat16, Float32, Int32)
     pointers = tuple(
         make_ptr(t, 16, cute.AddressSpace.gmem, assumed_align=t.width // 8)
-        for t in types
+        for t in _POINTER_TYPES
     )
     with torch.cuda.device(device):
-        compiled = compile_cute(
+        return compile_cute(
             entry,
             *pointers,
             Int32(1),
@@ -141,7 +142,6 @@ def _compile(operation, width, heads, ratio, device):
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key("norm.vision." + operation, 1, key),
         )
-    return compiled, types
 
 
 def _check(x, out):
