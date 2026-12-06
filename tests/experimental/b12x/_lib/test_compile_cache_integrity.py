@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 from collections import namedtuple
+from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext, suppress
 import hashlib
 import importlib.util
@@ -127,6 +128,8 @@ class CompileCacheTests(unittest.TestCase):
             _compile_target_name=lambda func: "test.kernel",
             _call_cute_compile=self.compile_kernel,
             _MEMORY_CACHE_LOCK=RLock(),
+            _PREFETCH_LOCK=RLock(),
+            _PREFETCHED={},
             _DISK_CACHE_HITS=0,
             _COMPILE_MISSES=0,
             _OFFLINE_CUTE_NO_JIT=False,
@@ -141,6 +144,7 @@ class CompileCacheTests(unittest.TestCase):
                 "_cache_lock_path",
                 "_valid_cute_compile_cache",
                 "_disk_cache_key_lock",
+                "_read_cute_object",
                 "_load_cute_compile_from_disk",
                 "_store_cute_compile_to_disk",
                 "compile",
@@ -296,6 +300,23 @@ class CompileCacheTests(unittest.TestCase):
         self.assertTrue(self.available(self.program))
         self.module.compile(object())
         self.assertEqual(selection.read_text(), '{"identity":{},"records":{}}')
+
+    def test_prefetched_object_is_consumed_without_rereading_disk(self):
+        future = Future()
+        future.set_result(self.compiled)
+        self.namespace["_PREFETCHED"][self.key] = future
+        self.assertIs(self.module._load_cute_compile_from_disk(self.key), self.compiled)
+        self.assertNotIn(self.key, self.namespace["_PREFETCHED"])
+        self.loader.assert_not_called()
+
+    def test_failed_prefetch_falls_back_to_disk_load(self):
+        self.write_object()
+        future = Future()
+        future.set_exception(RuntimeError("prefetch failure"))
+        self.namespace["_PREFETCHED"][self.key] = future
+        self.assertIs(self.module._load_cute_compile_from_disk(self.key), self.compiled)
+        self.assertNotIn(self.key, self.namespace["_PREFETCHED"])
+        self.loader.assert_called_once_with(str(self.obj))
 
 
 if __name__ == "__main__":

@@ -64,7 +64,7 @@ class SelectedGather(_AllGatherHeadsLaunch):
             )
 
 
-@program_cache
+@program_cache(scope="preparation")
 def compile_selected_gather(world, rank, row_words, threads, blocks, chunks, transport):
     if transport in (
         "recursive",

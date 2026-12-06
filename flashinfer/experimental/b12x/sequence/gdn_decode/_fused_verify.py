@@ -43,6 +43,7 @@ from b12x._lib.intrinsics.memory import (
     u32_as_f32,
 )
 from b12x._lib.intrinsics.reduction import warp_reduce
+from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 
 from ._cute_kernels import _add, _fake_pointer, _numeric_type, _pointer
@@ -2281,6 +2282,34 @@ class FusedVerifyBinding:
             self._invoke(args, scale, lower_bound, eps)
 
 
+def _fused_verify_context_key(
+    query_payload,
+    cq_payload,
+    block_v,
+    conv_strides,
+    weight_dtype_name,
+    norm_dtype_name,
+    device_ordinal,
+    decay_mode="kda",
+    round_normalized=False,
+    record_width=0,
+):
+    del (
+        query_payload,
+        cq_payload,
+        block_v,
+        conv_strides,
+        weight_dtype_name,
+        norm_dtype_name,
+        round_normalized,
+        record_width,
+    )
+    if decay_mode != "scalar_gdn":
+        return ()
+    return (int(get_active_sm_count(int(device_ordinal))),)
+
+
+@program_cache(scope="preparation", context_key=_fused_verify_context_key)
 def _compile_fused_verify(
     query_payload: dict[str, object],
     cq_payload: dict[str, object],
@@ -2737,9 +2766,9 @@ def plan_kda_fused_verify(
             weight_dtype_name,
             norm_dtype_name,
             detected_device.ordinal,
-            decay_mode,
-            bool(round_normalized),
-            eff_record_width,
+            decay_mode=decay_mode,
+            round_normalized=bool(round_normalized),
+            record_width=eff_record_width,
         )
         load_programs(launch)
         state = _PreparedKdaFusedVerifyState(

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+from collections.abc import Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
 import torch
 
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.program_cache import program_cache
 from b12x._lib.dense_gemm.buffers import _cached_alpha_one
 from b12x._lib.dense_gemm.compile import _get_compiled_dense_gemm
 from b12x._lib.dense_gemm.config import _dense_gemm_policy_for
@@ -585,11 +588,12 @@ class SwiGLUDownState:
             )
 
 
+@program_cache(scope="preparation")
 def compile_swiglu_down(
     query_payload: dict[str, object],
     device_ordinal: int,
     sm_count: int,
-) -> dict[str, object]:
+) -> Mapping[str, object]:
     """Compile SwiGLU+MXFP8 quantizer and DenseGemm programs for one fused down plan."""
     import cutlass
 
@@ -663,7 +667,7 @@ def compile_swiglu_down(
     }
     if dense_residual is not None:
         programs["dense_residual"] = dense_residual
-    return programs
+    return MappingProxyType(programs)
 
 
 def plan_swiglu_down(

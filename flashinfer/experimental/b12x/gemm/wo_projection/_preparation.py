@@ -7,7 +7,11 @@ from dataclasses import dataclass
 
 import torch
 
+from b12x._lib.compile_plan import load_programs
 from b12x._lib.compile_pool import CompileJob
+from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.dsmem import _is_no_compile_phase, sm120_dsmem_context_key
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 
 from .._shared.wo_mxfp8 import (
@@ -15,6 +19,39 @@ from .._shared.wo_mxfp8 import (
     _materialize_wo_projection_scratch,
 )
 from ._tuning import TUNING, WoProjectionQuery
+
+
+def _wo_a16_context_key(ordinal, *, pdl_env_var):
+    dsmem_key = sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT")
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var=pdl_env_var),
+        dsmem_key,
+        _is_no_compile_phase() if dsmem_key[0] else False,
+    )
+
+
+def _wo_a16_woa_context_key(ordinal, *args):
+    del args
+    return _wo_a16_context_key(ordinal, pdl_env_var="B12X_WO_TC_GEMV_PDL")
+
+
+@program_cache(scope="preparation", context_key=_wo_a16_woa_context_key)
+def compile_a16_wo_a(ordinal, *args):
+    from ._tc_gemv import compile_grouped_woa_tc_gemv
+
+    return compile_grouped_woa_tc_gemv(ordinal, *args)
+
+
+def _wo_a16_wob_context_key(ordinal, *args):
+    del args
+    return _wo_a16_context_key(ordinal, pdl_env_var="B12X_MXFP8_TC_GEMV_PDL")
+
+
+@program_cache(scope="preparation", context_key=_wo_a16_wob_context_key)
+def compile_a16_wo_b(ordinal, *args):
+    from b12x.gemm.blockscaled._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
+
+    return compile_mxfp8_tc_gemv(ordinal, *args)
 
 
 def _fused_tile_override():
@@ -405,12 +442,12 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
         if config.backend == "a16_tc_gemv":
             return (
                 CompileJob.create(
-                    "b12x.gemm.wo_projection._tc_gemv:compile_grouped_woa_tc_gemv",
+                    "b12x.gemm.wo_projection._preparation:compile_a16_wo_a",
                     CompileJob.DEVICE_ORDINAL,
                     *_a16_woa_args(config),
                 ),
                 CompileJob.create(
-                    "b12x.gemm.blockscaled._mxfp8_tc_gemv:compile_mxfp8_tc_gemv",
+                    "b12x.gemm.wo_projection._preparation:compile_a16_wo_b",
                     CompileJob.DEVICE_ORDINAL,
                     *_a16_wob_args(config, device),
                 ),
@@ -447,11 +484,10 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
     def materialize(selection, device):
         config = selection.config
         if config.backend == "a16_tc_gemv":
-            from b12x.gemm.blockscaled._mxfp8_tc_gemv import compile_mxfp8_tc_gemv
-            from ._tc_gemv import compile_grouped_woa_tc_gemv
-
-            a_fn = compile_grouped_woa_tc_gemv(device.ordinal, *_a16_woa_args(config))
-            b_fn = compile_mxfp8_tc_gemv(device.ordinal, *_a16_wob_args(config, device))
+            a_fn = compile_a16_wo_a(device.ordinal, *_a16_woa_args(config))
+            b_fn = compile_a16_wo_b(device.ordinal, *_a16_wob_args(config, device))
+            load_programs(a_fn)
+            load_programs(b_fn)
             woa_uses_dsmem = bool(
                 config.wo_a_split_k > 1 and getattr(a_fn, "use_dsmem", False)
             )
