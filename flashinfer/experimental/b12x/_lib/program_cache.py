@@ -241,6 +241,7 @@ def reclaim_device_memory(keep, *, stack_limit):
         return
     from cuda.bindings import runtime
 
+    keep = frozenset(keep) | retained_program_keys()
     limit = stack_limit
     for program in keep:
         executable = _RESIDENT_PROGRAMS.get(program)
@@ -248,3 +249,7 @@ def reclaim_device_memory(keep, *, stack_limit):
             limit = max(limit, _local_memory_bytes(executable))
     for value in (0, limit):
         _check(runtime.cudaDeviceSetLimit(runtime.cudaLimit.cudaLimitStackSize, value))
+    import torch
+
+    if torch.cuda.is_available() and torch.cuda.is_initialized():
+        torch.cuda.empty_cache()

@@ -149,12 +149,342 @@ def test_off_effort_prepares_heuristic_without_racing_or_cache(
 def test_compiler_default_limits_spark_memory_across_stages(
     monkeypatch, identity, workers
 ):
+    from b12x.preparation import session as session_mod
+
     monkeypatch.delenv("B12X_COMPILE_WORKERS", raising=False)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.setattr(session_mod, "_effective_cpu_count", lambda: 16)
+    monkeypatch.setattr(session_mod, "_available_host_memory_bytes", lambda: 64 << 30)
     with PreparationSession(device=DetectedDevice(None, identity)) as engine:
         assert engine.compile_workers == workers
         engine.configure_compile_workers(2)
         engine.configure_compile_workers()
         assert engine.compile_workers == workers
+
+
+@pytest.mark.parametrize(
+    "cpus, ram_gib, expected",
+    [
+        (128, 500, 16),
+        (64, 256, 16),
+        (48, 128, 12),
+        (32, 128, 8),
+        (16, 64, 8),
+        (4, 64, 4),
+        (128, 16, 4),
+        (128, 6, 1),
+        (128, None, 16),
+    ],
+)
+def test_discrete_compiler_default_scales_with_host_cpu_and_memory(
+    monkeypatch, cpus, ram_gib, expected
+):
+    from b12x.preparation import session as session_mod
+
+    monkeypatch.delenv("B12X_COMPILE_WORKERS", raising=False)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising=False)
+    monkeypatch.setattr(session_mod, "_effective_cpu_count", lambda: cpus)
+    monkeypatch.setattr(
+        session_mod,
+        "_available_host_memory_bytes",
+        lambda: None if ram_gib is None else ram_gib << 30,
+    )
+    discrete = DetectedDevice(
+        None, DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell")
+    )
+    with PreparationSession(device=discrete) as engine:
+        assert engine.compile_workers == expected
+
+
+def test_spark_and_integrated_defaults_stay_conservative_on_large_hosts(monkeypatch):
+    from b12x.preparation import session as session_mod
+
+    monkeypatch.delenv("B12X_COMPILE_WORKERS", raising=False)
+    monkeypatch.setattr(session_mod, "_effective_cpu_count", lambda: 128)
+    monkeypatch.setattr(session_mod, "_available_host_memory_bytes", lambda: 500 << 30)
+    spark = DetectedDevice(None, DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA GB10"))
+    with PreparationSession(device=spark) as engine:
+        assert engine.compile_workers == 4
+
+    monkeypatch.setattr(session_mod, "_is_integrated_device", lambda device: True)
+    integrated = DetectedDevice(
+        0, DeviceIdentity("nvidia", (12, 1), 48, "NVIDIA Integrated Test")
+    )
+    assert session_mod._default_compile_workers(integrated) == 4
+    # Synthetic devices (identity=None) keep the 8-worker baseline even on integrated hosts.
+    synthetic = DetectedDevice(0, None)
+    assert session_mod._default_compile_workers(synthetic) == 8
+
+
+@pytest.mark.parametrize(
+    "local_world_size, cpus, ram_gib, expected",
+    [
+        ("8", 64, 256, 8),
+        ("8", 128, 500, 8),
+        ("4", 128, 64, 7),
+        ("2", 128, 500, 16),
+        ("invalid", 128, 500, 16),
+    ],
+)
+def test_discrete_compiler_default_divides_budget_across_local_world_size(
+    monkeypatch, local_world_size, cpus, ram_gib, expected
+):
+    from b12x.preparation import session as session_mod
+
+    monkeypatch.delenv("B12X_COMPILE_WORKERS", raising=False)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", local_world_size)
+    monkeypatch.setattr(session_mod, "_effective_cpu_count", lambda: cpus)
+    monkeypatch.setattr(os, "cpu_count", lambda: cpus)
+    monkeypatch.setattr(session_mod, "_cgroup_v2_cpu_quota", lambda: None)
+    monkeypatch.setattr(session_mod, "_cgroup_v2_cpuset_count", lambda: cpus)
+    if hasattr(os, "sched_getaffinity"):
+        monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(cpus)))
+    monkeypatch.setattr(
+        session_mod, "_available_host_memory_bytes", lambda: ram_gib << 30
+    )
+    discrete = DetectedDevice(
+        None, DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell")
+    )
+    assert session_mod._default_compile_workers(discrete) == expected
+
+
+def test_discrete_compiler_default_does_not_double_divide_pinned_affinity(monkeypatch):
+    from b12x.preparation import session as session_mod
+
+    if not hasattr(os, "sched_getaffinity"):
+        pytest.skip("sched_getaffinity unavailable on this platform")
+    monkeypatch.delenv("B12X_COMPILE_WORKERS", raising=False)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    # 128-core host where launcher pinned each of 8 ranks to 16 disjoint cores.
+    monkeypatch.setattr(os, "cpu_count", lambda: 128)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(16)))
+    monkeypatch.setattr(session_mod, "_cgroup_v2_cpu_quota", lambda: None)
+    monkeypatch.setattr(session_mod, "_cgroup_v2_cpuset_count", lambda: 128)
+    monkeypatch.setattr(session_mod, "_available_host_memory_bytes", lambda: 500 << 30)
+    discrete = DetectedDevice(
+        None, DeviceIdentity("nvidia", (12, 0), 188, "NVIDIA RTX PRO 6000 Blackwell")
+    )
+    # Keeps per-rank 16-core slice -> 8 workers instead of double-dividing to 2.
+    assert session_mod._default_compile_workers(discrete) == 8
+
+    # Shared 16-CPU container cpuset (cpuset.cpus.effective = 0-15) with 8 ranks
+    # still divides the shared cpuset (16 // 8 = 2 workers/rank).
+    monkeypatch.setattr(session_mod, "_cgroup_v2_cpuset_count", lambda: 16)
+    assert session_mod._default_compile_workers(discrete) == 2
+
+    # Disjoint 16-core affinity under a shared 16-CPU cgroup cpu.max quota still
+    # divides the shared quota across 8 ranks (16 // 8 = 2 workers/rank).
+    monkeypatch.setattr(session_mod, "_cgroup_v2_cpuset_count", lambda: 128)
+    monkeypatch.setattr(session_mod, "_cgroup_v2_cpu_quota", lambda: 16)
+    assert session_mod._default_compile_workers(discrete) == 2
+
+
+def test_available_host_memory_clamps_to_cgroup_v2_ancestor_limit(
+    tmp_path, monkeypatch
+):
+    from b12x.preparation import session as session_mod
+
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:       524288000 kB\nMemAvailable:   400000000 kB\n")
+    cg_root = tmp_path / "cgroup"
+    leaf = cg_root / "kubepods" / "pod1"
+    leaf.mkdir(parents=True)
+    (cg_root / "kubepods" / "memory.max").write_text(str(20 << 30))
+    (cg_root / "kubepods" / "memory.current").write_text(str(4 << 30))
+    (leaf / "memory.max").write_text("max")
+    (leaf / "memory.current").write_text(str(2 << 30))
+    cgroups = tmp_path / "cgroups"
+    cgroups.write_text("0::/kubepods/pod1\n")
+    mounts = tmp_path / "mountinfo"
+    mounts.write_text(f"29 24 0:26 / {cg_root} rw,nosuid - cgroup2 cgroup2 rw\n")
+    real_cgroup = session_mod._cgroup_v2_available_bytes
+    assert real_cgroup(cgroups, mounts) == 16 << 30
+    monkeypatch.setattr(
+        session_mod,
+        "_cgroup_v2_available_bytes",
+        lambda: real_cgroup(cgroups, mounts),
+    )
+    assert session_mod._available_host_memory_bytes(meminfo) == 16 << 30
+
+
+def test_cgroup_v2_maps_subtree_mount_root_and_tolerates_non_utf8_mounts(tmp_path):
+    from b12x.preparation import session as session_mod
+
+    # Mount with an escaped space (\040) and reclaimable inactive_file page cache.
+    full_root = tmp_path / "full cg"
+    tenant_dir = full_root / "tenant"
+    (tenant_dir / "job").mkdir(parents=True)
+    (tenant_dir / "memory.max").write_text(str(24 << 30))
+    (tenant_dir / "memory.current").write_text(str(14 << 30))
+    (tenant_dir / "memory.stat").write_text(
+        f"anon {4 << 30}\ninactive_file {10 << 30}\n"
+    )
+    (tenant_dir / "job" / "memory.max").write_text("max")
+
+    sub_root = tmp_path / "sub cg"
+    job_dir = sub_root / "job"
+    job_dir.mkdir(parents=True)
+    (sub_root / "memory.max").write_text("max")
+    (job_dir / "memory.max").write_text(str(16 << 30))
+    (job_dir / "memory.current").write_text(str(10 << 30))
+    (job_dir / "memory.stat").write_text(f"inactive_file {4 << 30}\n")
+
+    cgroups = tmp_path / "cgroups"
+    cgroups.write_text("0::/tenant/job\n")
+    full_esc = str(full_root).replace(" ", r"\040")
+    sub_esc = str(sub_root).replace(" ", r"\040")
+    mounts = tmp_path / "mountinfo"
+    mounts.write_bytes(
+        b"20 1 0:19 / /mnt/bad\xffname rw - tmpfs tmpfs rw\n"
+        + f"28 24 0:26 / {full_esc} rw,nosuid - cgroup2 cgroup2 rw\n".encode()
+        + f"29 24 0:26 /tenant {sub_esc} rw,nosuid - cgroup2 cgroup2 rw\n".encode()
+    )
+    # Full mount ancestor has 24 - (14 - 10) = 20 GiB; subtree leaf has 16 - (10 - 4) = 10 GiB.
+    assert session_mod._cgroup_v2_available_bytes(cgroups, mounts) == 10 << 30
+    # If leaf becomes unlimited, full mount ancestor's 20 GiB limit is still observed.
+    (job_dir / "memory.max").write_text("max")
+    assert session_mod._cgroup_v2_available_bytes(cgroups, mounts) == 20 << 30
+
+
+def test_effective_cpu_count_clamps_to_cgroup_v2_cpu_max_quota(tmp_path, monkeypatch):
+    from b12x.preparation import session as session_mod
+
+    cg_root = tmp_path / "cgroup"
+    leaf = cg_root / "kubepods" / "pod1"
+    leaf.mkdir(parents=True)
+    (cg_root / "kubepods" / "cpu.max").write_text("400000 100000\n")
+    (leaf / "cpu.max").write_text("200000 100000\n")
+    cgroups = tmp_path / "cgroups"
+    cgroups.write_text("0::/kubepods/pod1\n")
+    mounts = tmp_path / "mountinfo"
+    mounts.write_text(f"29 24 0:26 / {cg_root} rw,nosuid - cgroup2 cgroup2 rw\n")
+    real_quota = session_mod._cgroup_v2_cpu_quota
+    assert real_quota(cgroups, mounts) == 2
+    monkeypatch.setattr(
+        session_mod,
+        "_cgroup_v2_cpu_quota",
+        lambda: real_quota(cgroups, mounts),
+    )
+    if hasattr(os, "sched_getaffinity"):
+        monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(range(64)))
+    else:
+        monkeypatch.setattr(os, "cpu_count", lambda: 64)
+    assert session_mod._effective_cpu_count() == 2
+    # Fractional quota rounds up to at least 1 CPU.
+    (leaf / "cpu.max").write_text("50000 100000\n")
+    assert session_mod._effective_cpu_count() == 1
+    # Unlimited leaf still respects the 4-CPU ancestor quota.
+    (leaf / "cpu.max").write_text("max 100000\n")
+    assert session_mod._effective_cpu_count() == 4
+
+
+def test_cgroup_v2_private_namespace_root_uses_mount_point_quotas(tmp_path):
+    from b12x.preparation import session as session_mod
+
+    mount_root = tmp_path / "sys_fs_cgroup"
+    mount_root.mkdir()
+    (mount_root / "memory.max").write_text(str(12 << 30))
+    (mount_root / "memory.current").write_text(str(2 << 30))
+    (mount_root / "cpu.max").write_text("300000 100000\n")
+    cgroups = tmp_path / "cgroups"
+    cgroups.write_text("0::/\n")
+    mounts = tmp_path / "mountinfo"
+    # Host-side subtree root (/kubepods/pod1) does not match namespace-relative 0::/.
+    mounts.write_text(
+        f"29 24 0:26 /kubepods/pod1 {mount_root} rw,nosuid - cgroup2 cgroup2 rw\n"
+    )
+    assert (
+        session_mod._cgroup_v2_available_bytes(
+            cgroups, mounts, private_ns_mount=mount_root
+        )
+        == 10 << 30
+    )
+    assert (
+        session_mod._cgroup_v2_cpu_quota(cgroups, mounts, private_ns_mount=mount_root)
+        == 3
+    )
+
+
+def test_cgroup_v2_ignores_nonexistent_path_on_unrelated_bind_mount(tmp_path):
+    from b12x.preparation import session as session_mod
+
+    unrelated = tmp_path / "mnt_kubepods"
+    # Even a coincident relative directory on an unrelated bind mount is ignored.
+    (unrelated / "user.slice" / "session-1").mkdir(parents=True)
+    (unrelated / "memory.max").write_text(str(8 << 30))
+    (unrelated / "memory.current").write_text(str(2 << 30))
+    (unrelated / "cpu.max").write_text("100000 100000\n")
+    cgroups = tmp_path / "cgroups"
+    cgroups.write_text("0::/user.slice/session-1\n")
+    mounts = tmp_path / "mountinfo"
+    mounts.write_text(
+        f"31 24 0:26 /kubepods {unrelated} rw,nosuid - cgroup2 cgroup2 rw\n"
+    )
+    assert session_mod._cgroup_v2_available_bytes(cgroups, mounts) is None
+    assert session_mod._cgroup_v2_cpu_quota(cgroups, mounts) is None
+
+
+def test_cgroup_v2_private_namespace_reads_container_mount_alongside_host_root(
+    tmp_path,
+):
+    from b12x.preparation import session as session_mod
+
+    host_root = tmp_path / "host_cgroup"
+    host_root.mkdir()
+    container_mount = tmp_path / "sys_fs_cgroup"
+    container_mount.mkdir()
+    (container_mount / "memory.max").write_text(str(16 << 30))
+    (container_mount / "memory.current").write_text(str(4 << 30))
+    (container_mount / "cpu.max").write_text("400000 100000\n")
+    cgroups = tmp_path / "cgroups"
+    cgroups.write_text("0::/\n")
+    mounts = tmp_path / "mountinfo"
+    mounts.write_text(
+        f"28 24 0:26 / {host_root} rw,nosuid - cgroup2 cgroup2 rw\n"
+        f"29 24 0:26 /kubepods/pod1 {container_mount} rw,nosuid - cgroup2 cgroup2 rw\n"
+    )
+    assert (
+        session_mod._cgroup_v2_available_bytes(
+            cgroups, mounts, private_ns_mount=container_mount
+        )
+        == 12 << 30
+    )
+    assert (
+        session_mod._cgroup_v2_cpu_quota(
+            cgroups, mounts, private_ns_mount=container_mount
+        )
+        == 4
+    )
+
+    # Private-namespace child cgroup (/worker) still observes the container mount's
+    # limits even when an extra host-root mount has a colliding /worker directory.
+    (host_root / "worker").mkdir()
+    # Give the unrelated host /worker stricter limits to prove it is excluded.
+    (host_root / "worker" / "memory.max").write_text(str(1 << 30))
+    (host_root / "worker" / "memory.current").write_text("0")
+    (host_root / "worker" / "cpu.max").write_text("100000 100000\n")
+    (host_root / "worker" / "cpuset.cpus.effective").write_text("0\n")
+    (container_mount / "worker").mkdir()
+    (container_mount / "worker" / "cpuset.cpus.effective").write_text("0-3,8-11\n")
+    cgroups.write_text("0::/worker\n")
+    assert (
+        session_mod._cgroup_v2_available_bytes(
+            cgroups, mounts, private_ns_mount=container_mount
+        )
+        == 12 << 30
+    )
+    assert (
+        session_mod._cgroup_v2_cpu_quota(
+            cgroups, mounts, private_ns_mount=container_mount
+        )
+        == 4
+    )
+    assert (
+        session_mod._cgroup_v2_cpuset_count(
+            cgroups, mounts, private_ns_mount=container_mount
+        )
+        == 8
+    )
 
 
 def test_spark_compiler_budget_preserves_explicit_overrides(monkeypatch):

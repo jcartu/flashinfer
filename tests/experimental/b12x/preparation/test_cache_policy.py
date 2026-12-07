@@ -81,3 +81,62 @@ def test_captured_race_uses_the_requested_l2_policy(monkeypatch, policy):
         if race is not None:
             race.close()
         call.close()
+
+
+def test_l2_flush_fn_reclaims_cached_vram_and_retries_same_size_on_oom(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda device: SimpleNamespace(L2_cache_size=128 << 20),
+    )
+
+    real_ones = torch.ones
+    emptied = []
+    mem_reads = iter([(128 << 20, 96 << 30), (512 << 20, 96 << 30)])
+    allocated_shapes = []
+
+    def spy_ones(shape, *args, **kwargs):
+        allocated_shapes.append(shape)
+        return real_ones(1, dtype=torch.float32)
+
+    # Tight free VRAM triggers empty_cache() and re-checks mem_get_info before clamping,
+    # recovering the full 2 * L2 (256 MiB) flush buffer once cached blocks are freed.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: next(mem_reads))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(True))
+    monkeypatch.setattr(torch, "ones", spy_ones)
+    flush = _measurement._l2_flush_fn("cpu", enabled=True)
+    assert flush is not None
+    assert allocated_shapes == [(256 << 20) // 4]
+    assert len(emptied) == 1
+
+    # Fragmentation OOM retries once at the SAME flush size after empty_cache()
+    # without shrinking below the sized buffer.
+    attempts = []
+    emptied.clear()
+
+    def oom_once(shape, *args, **kwargs):
+        attempts.append(shape)
+        if len(attempts) == 1:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return real_ones(1, dtype=torch.float32)
+
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda device: (512 << 20, 96 << 30)
+    )
+    monkeypatch.setattr(torch, "ones", oom_once)
+    flush = _measurement._l2_flush_fn("cpu", enabled=True)
+    assert flush is not None
+    assert attempts == [(256 << 20) // 4, (256 << 20) // 4]
+    assert emptied == [True]
+
+    # Persistent OOM fails closed instead of silently returning None.
+    def always_oom(shape, *args, **kwargs):
+        raise torch.OutOfMemoryError("CUDA out of memory")
+
+    monkeypatch.setattr(torch, "ones", always_oom)
+    with pytest.raises(torch.OutOfMemoryError, match="CUDA out of memory"):
+        _measurement._l2_flush_fn("cpu", enabled=True)

@@ -600,6 +600,7 @@ def race(job, obligation, *, bucket=None):
         )
         _same(peers, "indices")
 
+    completed = False
     try:
         if (
             job.session.compile_workers > 0
@@ -674,6 +675,11 @@ def race(job, obligation, *, bucket=None):
                     live.remove(item)
             champion = trials[best]
             champion.latency_us = measurement.latencies_us[best]
+            with job._timing.span("trial_reclamation"):
+                from b12x._lib.program_cache import evict_unretained
+
+                job._program_cache.clear()
+                evict_unretained(())
             job._benchmarked += 1
             job._timing.record(
                 "collective_batch_end",
@@ -710,8 +716,14 @@ def race(job, obligation, *, bucket=None):
                 champion_index=champion.index,
                 rejected_count=0,
             )
-        return job._selection(obligation, champion.config, "tuned", champion.assignment)
+        result = job._selection(
+            obligation, champion.config, "tuned", champion.assignment
+        )
+        completed = True
+        return result
     finally:
         job.session._synchronize()
         for trial in reversed(live):
             trial.close()
+        if completed:
+            job._maybe_reclaim_device_pressure()

@@ -801,10 +801,21 @@ compilation. Changes to relevant source, specialization, compiler options, or
 toolchain require a fresh race. Unrelated kernels retain their saved selections.
 The tuning contract's schema versions and `B12X_TUNING_CACHE_VERSION` remain
 explicit controls for changes to tuning semantics and manual retuning.
+When `compile_workers` is unset, `PreparationSession` honors
+`B12X_COMPILE_WORKERS`, preserves `8` on synthetic host devices (`identity=None`)
+and `4` on GB10 Spark (also capping other integrated GPUs at `4`), and scales
+discrete GPUs up to `16` from effective CPU affinity (clamped by cgroup-v2
+`cpu.max`) and host `MemAvailable` (clamped by cgroup-v2 `memory.max -
+(memory.current - inactive_file)`). Shared CPU, cgroup `cpu.max`, and RAM
+budgets divide across `LOCAL_WORLD_SIZE`, skipping CPU-affinity division only
+when affinity is partitioned within the host/`cpuset.cpus.effective` pool (set
+`B12X_COMPILE_WORKERS` explicitly if multiple ranks share a non-cgroup
+`taskset` mask or if each rank runs in its own per-rank cgroup).
 
 Every completed b12x tuning race appends a self-describing record to the
 `ledger_v1` table of the race-progress database beside the selection cache:
-component, encoded query, effort, coverage, measurement protocol, and for every
+component, encoded query, effort, coverage, measurement protocol (including
+`compile_workers`), and for every
 candidate its assignment, lowered config, program keys, the lowest
 autotune effort that admits it, and per-round timings, plus the batches raced,
 rejected candidates, and wall seconds per phase. Records are append-only, so

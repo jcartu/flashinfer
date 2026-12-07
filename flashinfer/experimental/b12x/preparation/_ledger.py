@@ -249,6 +249,7 @@ class RaceLedger:
                 "samples": session.samples,
                 "race_batch": session.race_batch,
                 "cache_policy": session.cache_policy,
+                "compile_workers": session.compile_workers,
                 "elimination_margin": ELIMINATION_MARGIN,
                 "survivor_rounds": SURVIVOR_ROUNDS,
                 "round_budget_us": ROUND_BUDGET_US,

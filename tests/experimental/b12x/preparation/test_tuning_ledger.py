@@ -76,6 +76,7 @@ def test_complete_race_appends_one_record_and_cached_restart_adds_none(
     assert record["batches"] and record["batches"][-1]["winner"] == 1
     assert record["batches"][-1]["scoring_start_round"] == 0
     assert record["protocol"]["rounds"] == 15 and record["protocol"]["samples"] == 2
+    assert record["protocol"]["compile_workers"] == engine.compile_workers
     assert set(record["phase_seconds"]) >= {"compile", "prepare", "measure"}
     assert record["seconds"] >= 0
     assert row["key"] == record["key"]
