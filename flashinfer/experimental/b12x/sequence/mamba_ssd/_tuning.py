@@ -58,7 +58,12 @@ class MambaQuery:
             raise TypeError(
                 "Mamba requires integer state indices and a boolean dt_softplus"
             )
-        if max(self.max_tokens, self.max_seqs, self.heads) >= 2**31:
+        if self.heads > 65535:
+            raise ValueError("Mamba heads exceed CUDA grid.y limit")
+        if (
+            max(self.max_tokens, self.max_seqs, self.heads) >= 2**31
+            or self.max_tokens // 128 + self.max_seqs >= 2**31
+        ):
             raise ValueError("Mamba launch capacities exceed Int32")
         if (
             max(
@@ -104,7 +109,7 @@ TUNING = TuningContract(
     component_id="sequence.mamba_ssd",
     query_schema_version=1,
     config_schema_version=1,
-    semantic_version=2,
+    semantic_version=3,
     query_fields=frozenset(MambaQuery.__dataclass_fields__),
     config_fields=frozenset(MambaConfig.__dataclass_fields__),
     encode_query=asdict,
@@ -112,9 +117,11 @@ TUNING = TuningContract(
     decode_config=lambda p: MambaConfig(**p),
     validate_query=_validate_query,
     validate_config=_validate_config,
-    default_config=lambda q, d: MambaConfig(16, 8, 64)
-    if q.max_tokens >= 128
-    else MambaConfig(4, 1, 16),
+    default_config=lambda q, d: (
+        MambaConfig(16, 8, 128)
+        if q.max_tokens >= 256
+        else (MambaConfig(16, 8, 64) if q.max_tokens >= 128 else MambaConfig(4, 1, 16))
+    ),
     knobs=tuple(
         Knob(name=name, values=None) for name in MambaConfig.__dataclass_fields__
     ),
