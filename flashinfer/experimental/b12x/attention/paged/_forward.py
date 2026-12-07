@@ -601,6 +601,24 @@ def _build_extend_forward_kernel(
     )
 
 
+def _merge_vector_output_ok(tensor: torch.Tensor) -> bool:
+    """Return True when 8-byte BF16 vector stores into mO are unit-strided and aligned."""
+    elem_bytes = tensor.element_size()
+    return (
+        tensor.ndim == 3
+        and tensor.dtype == torch.bfloat16
+        and int(tensor.stride(2)) == 1
+        and int(tensor.shape[2]) % 4 == 0
+        and (
+            hasattr(tensor, "fake_mode")
+            or tensor.is_meta
+            or int(tensor.data_ptr()) % 8 == 0
+        )
+        and (int(tensor.stride(0)) * elem_bytes) % 8 == 0
+        and (int(tensor.stride(1)) * elem_bytes) % 8 == 0
+    )
+
+
 @lru_cache(maxsize=16)
 def _build_merge_kernel(
     dtype: torch.dtype,
@@ -612,6 +630,7 @@ def _build_merge_kernel(
     analytic_laguna_verify_graph: bool,
     analytic_laguna_decode_graph: bool,
     pair_bf16_partial_loads: bool,
+    vector_output: bool = True,
 ) -> PagedPersistentMergeKernel:
     cutlass_dtype = _torch_to_cutlass_dtype(dtype)
     merge_vec_size = head_dim // 32
@@ -653,6 +672,7 @@ def _build_merge_kernel(
         analytic_laguna_verify_graph=analytic_laguna_verify_graph,
         analytic_laguna_decode_graph=analytic_laguna_decode_graph,
         pair_bf16_partial_loads=pair_bf16_partial_loads,
+        vector_output=vector_output,
     )
 
 
@@ -660,10 +680,12 @@ def _build_merge_kernel(
 def _build_laguna_verify_merge_kernel(
     persistent_ctas: int,
     two_wave_b1: bool,
+    vector_output: bool = True,
 ) -> LagunaVerifierMergeKernel:
     return LagunaVerifierMergeKernel(
         persistent_ctas,
         two_wave_b1=two_wave_b1,
+        vector_output=vector_output,
     )
 
 
@@ -1691,7 +1713,7 @@ def paged_attention_forward(
         forward_args.extend((relative_bias_factors_arg, relative_bias_projection_arg))
     forward_spec = KernelCompileSpec.from_key(
         "attention.paged.forward",
-        30,
+        31,
         tuple(forward_cache_key),
         labels=tuple(cache_key_labels),
     )
@@ -1724,8 +1746,18 @@ def paged_attention_forward(
             merge_cache_seqlens_arg = _to_kernel_tensor(
                 _as_int32_tensor(cache_seqlens), cutlass.Int32, assumed_align=4
             )
+            merge_vector_output = bool(
+                getattr(_launchers.merge_kernel, "vector_output", False)
+            )
+            if merge_vector_output and not _merge_vector_output_ok(output):
+                raise ValueError(
+                    "prepared paged merge launcher requires 8-byte-aligned unit-strided BF16 output"
+                )
+            output_align = 8 if merge_vector_output else output.element_size()
             output_arg = _to_kernel_tensor(
-                output, _torch_to_cutlass_dtype(output.dtype)
+                output,
+                _torch_to_cutlass_dtype(output.dtype),
+                assumed_align=output_align,
             )
             lse_arg = _to_kernel_tensor(workspace.lse, cutlass.Float32)
             if use_laguna_verify_kernel:
@@ -1813,7 +1845,13 @@ def paged_attention_forward(
         merge_cache_seqlens_arg = _to_kernel_tensor(
             _as_int32_tensor(cache_seqlens), cutlass.Int32, assumed_align=4
         )
-        output_arg = _to_kernel_tensor(output, _torch_to_cutlass_dtype(output.dtype))
+        merge_vector_output = _merge_vector_output_ok(output)
+        output_align = 8 if merge_vector_output else output.element_size()
+        output_arg = _to_kernel_tensor(
+            output,
+            _torch_to_cutlass_dtype(output.dtype),
+            assumed_align=output_align,
+        )
         lse_arg = _to_kernel_tensor(workspace.lse, cutlass.Float32)
         if merge_analytic_laguna_verify_graph:
             exact_merge_work = int(plan.total_q * plan.num_q_heads)
@@ -1821,6 +1859,7 @@ def paged_attention_forward(
             merge_kernel = _build_laguna_verify_merge_kernel(
                 laguna_merge_ctas,
                 laguna_verify_two_wave_b1,
+                vector_output=merge_vector_output,
             )
             merge_args = (
                 tmp_output_arg,
@@ -1831,7 +1870,7 @@ def paged_attention_forward(
             )
             merge_spec = KernelCompileSpec.from_key(
                 "attention.paged.laguna_verify_merge",
-                3,
+                4,
                 (
                     _tensor_meta_key(forward_output),
                     _tensor_meta_key(forward_lse),
@@ -1840,6 +1879,7 @@ def paged_attention_forward(
                     _tensor_meta_key(workspace.lse),
                     laguna_merge_ctas,
                     laguna_verify_two_wave_b1,
+                    int(merge_vector_output),
                 ),
                 labels=(
                     "tmp_output",
@@ -1849,6 +1889,7 @@ def paged_attention_forward(
                     "lse",
                     "persistent_ctas",
                     "two_wave_b1",
+                    "vector_output",
                 ),
             )
         else:
@@ -1862,6 +1903,7 @@ def paged_attention_forward(
                 False,
                 merge_analytic_laguna_decode_graph,
                 pair_bf16_merge_partial_loads,
+                vector_output=merge_vector_output,
             )
             total_num_rows_arg = (
                 None
@@ -1904,10 +1946,11 @@ def paged_attention_forward(
                 False,
                 merge_analytic_laguna_decode_graph,
                 pair_bf16_merge_partial_loads,
+                int(merge_vector_output),
             )
             merge_spec = KernelCompileSpec.from_key(
                 "attention.paged.merge",
-                9,
+                10,
                 merge_cache_key,
                 labels=(
                     "tmp_output",
@@ -1924,6 +1967,7 @@ def paged_attention_forward(
                     "analytic_laguna_verify_graph",
                     "analytic_laguna_decode_graph",
                     "pair_bf16_partial_loads",
+                    "vector_output",
                 ),
             )
         if _compile_only:

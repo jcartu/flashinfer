@@ -51,9 +51,9 @@ if triton is not None and tl is not None:
         block_c: tl.constexpr,
         natural_scale: tl.constexpr,
     ):
-        row = tl.program_id(0)
-        head = tl.program_id(1)
-        offs = tl.arange(0, block_c)
+        row = tl.program_id(0).to(tl.int64)
+        head = tl.program_id(1).to(tl.int64)
+        offs = tl.arange(0, block_c).to(tl.int64)
         valid = offs < chunk_count
         vals = tl.load(
             tmp_lse_ptr

@@ -244,7 +244,7 @@ def _forward_launch(binding: Binding) -> _ForwardLaunch:
     )
     spec = KernelCompileSpec.from_fields(
         "attention.dense_mla.forward",
-        7,
+        8,
         key_field("dtype", "fp8" if fp8 else "bf16"),
         key_field("heads", scratch.num_q_heads),
         key_field("page_size", scratch.page_size),
@@ -322,7 +322,7 @@ def _merge_launch(binding: Binding) -> _MergeLaunch | None:
     )
     spec = KernelCompileSpec.from_fields(
         "attention.dense_mla.merge",
-        5,
+        6,
         key_field("num_splits", scratch.num_splits),
         key_field("heads", scratch.num_q_heads),
         key_field("v_head_dim", scratch.v_head_dim),

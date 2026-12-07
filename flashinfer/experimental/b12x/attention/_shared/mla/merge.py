@@ -14,7 +14,11 @@ from cutlass import Float32, Int32, Uint32
 from cutlass.cute.runtime import from_dlpack
 
 from b12x._lib.intrinsics.memory import (
+    elem_offset_2d_i64,
+    elem_offset_3d_i64,
+    elem_offset_4d_i64,
     get_ptr_as_int64,
+    ld_global_f32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
 )
@@ -216,37 +220,6 @@ def _tensor_compile_key(
     )
 
 
-@cute.jit
-def _split_output_lane_view(
-    tmp_output: cute.Tensor,
-    q_idx: Int32,
-    head_idx: Int32,
-    out_base: Int32,
-) -> cute.Tensor:
-    return cute.make_tensor(
-        attention_ops.elem_pointer(tmp_output, (q_idx, head_idx, Int32(0), out_base)),
-        cute.make_layout(
-            (tmp_output.shape[2], 4),
-            stride=(tmp_output.stride[2], 1),
-        ),
-    )
-
-
-@cute.jit
-def _split_lse_head_view(
-    tmp_lse: cute.Tensor,
-    q_idx: Int32,
-    head_idx: Int32,
-) -> cute.Tensor:
-    return cute.make_tensor(
-        attention_ops.elem_pointer(tmp_lse, (q_idx, head_idx, Int32(0))),
-        cute.make_layout(
-            (tmp_lse.shape[2],),
-            stride=(tmp_lse.stride[2],),
-        ),
-    )
-
-
 # Merge CTA geometry: one CTA per (row, head, 128-wide output group) with
 # 128 threads. Thread ``t`` owns output vector ``t & 15`` (eight bf16) and
 # split lane ``t >> 4``. A pass covers 64 split slots (eight per lane), so
@@ -310,7 +283,7 @@ def _merge_accumulate_pass(
                 slot = last_slot
             src = get_ptr_as_int64(
                 tmp_output,
-                cute.crd2idx((q_idx, head_idx, slot, dim0), tmp_output.layout),
+                elem_offset_4d_i64(tmp_output, q_idx, head_idx, slot, dim0),
             )
             loaded.append(ld_global_v4_u32(src))
         for k in cutlass.range_constexpr(slots_per_lane):
@@ -335,10 +308,13 @@ def _merge_accumulate_pass(
                 + (slot_base + slot_lane + Int32(k * _MERGE_SLOT_LANES)) * Int32(4)
             )
             if w != Float32(0.0):
+                part_vec = cute.make_tensor(
+                    tmp_output.iterator
+                    + elem_offset_4d_i64(tmp_output, q_idx, head_idx, slot, dim0),
+                    cute.make_layout((8,), stride=(tmp_output.stride[3],)),
+                )
                 for i in cutlass.range_constexpr(8):
-                    acc[i] = acc[i] + w * Float32(
-                        tmp_output[q_idx, head_idx, slot, dim0 + Int32(i)]
-                    )
+                    acc[i] = acc[i] + w * Float32(part_vec[Int32(i)])
 
 
 @cute.jit
@@ -399,7 +375,11 @@ def _merge_split_partials(
             c = lane + Int32(j * _MLA_WARP_THREADS)
             lse_j = Float32(_NEG_INF)
             if c < num_chunks:
-                lse_j = Float32(tmp_lse[q_idx, head_idx, c])
+                lse_j = ld_global_f32(
+                    get_ptr_as_int64(
+                        tmp_lse, elem_offset_3d_i64(tmp_lse, q_idx, head_idx, c)
+                    )
+                )
             lane_w[j] = lse_j
             m = attention_ops.fmax(m, lse_j)
         for off in (16, 8, 4, 2, 1):
@@ -481,16 +461,18 @@ def _merge_split_partials(
         out_dim0 = group_idx * Int32(_MLA_GROUP_SIZE) + tid * Int32(8)
         if cutlass.const_expr(vector_output):
             dst = get_ptr_as_int64(
-                output, cute.crd2idx((q_idx, head_idx, out_dim0), output.layout)
+                output, elem_offset_3d_i64(output, q_idx, head_idx, out_dim0)
             )
             store_v4_bf16x2(
                 dst, out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]
             )
         else:
+            out_vec = cute.make_tensor(
+                output.iterator + elem_offset_3d_i64(output, q_idx, head_idx, out_dim0),
+                cute.make_layout((8,), stride=(output.stride[2],)),
+            )
             for i in cutlass.range_constexpr(8):
-                output[q_idx, head_idx, out_dim0 + Int32(i)] = out[i].to(
-                    output.element_type
-                )
+                out_vec[Int32(i)] = out[i].to(output.element_type)
 
 
 class SparseMLASplitDecodeMergeKernel:
@@ -731,7 +713,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
         )
         merge_spec = KernelCompileSpec.from_key(
             "attention.mla.merge",
-            8,
+            9,
             merge_cache_key,
             labels=(
                 "tmp_output",
@@ -796,7 +778,7 @@ def _sparse_mla_split_decode_merge_flat_launch(
     )
     merge_spec = KernelCompileSpec.from_key(
         "attention.mla.sink_merge",
-        8,
+        9,
         merge_cache_key,
         labels=(
             "tmp_output",

@@ -14,9 +14,12 @@ from cutlass import Float32, Int32, Int64
 
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.memory import (
+    elem_offset_2d_i64,
     get_ptr_as_int64,
+    ld_global_f32,
     ld_global_v2_u32,
     ld_global_v4_f32,
+    st_global_f32,
     st_global_v2_u32,
 )
 
@@ -109,10 +112,18 @@ class DenseMlaMergeKernel:
         # lane (128 copies per head).  Here each lane of warp 0 owns a strided
         # subset, then the warp reductions form the common maximum and sum.
         if warp == Int32(0):
+            plse_base = Int64(query) * Int64(partial_lse.stride[0]) + Int64(
+                head
+            ) * Int64(partial_lse.stride[1])
             merged_max = Float32(-Float32.inf)
             split = lane
             while split < active_splits:
-                part_lse = Float32(partial_lse[query, head, split])
+                part_lse = ld_global_f32(
+                    get_ptr_as_int64(
+                        partial_lse,
+                        plse_base + Int64(split) * Int64(partial_lse.stride[2]),
+                    )
+                )
                 if part_lse > merged_max:
                     merged_max = part_lse
                 split += Int32(32)
@@ -128,7 +139,12 @@ class DenseMlaMergeKernel:
             merged_sum = Float32(0.0)
             split = lane
             while split < active_splits:
-                part_lse = Float32(partial_lse[query, head, split])
+                part_lse = ld_global_f32(
+                    get_ptr_as_int64(
+                        partial_lse,
+                        plse_base + Int64(split) * Int64(partial_lse.stride[2]),
+                    )
+                )
                 weight = Float32(0.0)
                 if part_lse != Float32(-Float32.inf):
                     weight = exp2_approx(part_lse - merged_max)
@@ -151,7 +167,8 @@ class DenseMlaMergeKernel:
                         0.6931471805599453
                     )
                 inverse_storage[0] = inverse
-                final_lse[query, head] = lse
+                flse_off = elem_offset_2d_i64(final_lse, query, head)
+                st_global_f32(get_ptr_as_int64(final_lse, flse_off), lse)
 
         cute.arch.barrier()
 

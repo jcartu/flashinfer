@@ -10,7 +10,13 @@ from cutlass import BFloat16, Float32, Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
-from b12x._lib.intrinsics.memory import shared_ptr_to_u32
+from b12x._lib.intrinsics.memory import (
+    elem_offset_2d_i64,
+    elem_offset_3d_i64,
+    get_ptr_as_int64,
+    shared_ptr_to_u32,
+    st_global_f32,
+)
 
 from ._io import issue_dense_page_gather
 from ._layout import (
@@ -505,9 +511,13 @@ class DenseMlaForwardKernel:
                     if query_row < total_q and head_base + local_head < Int32(
                         self.num_heads
                     ):
-                        output[query_row, head_base + local_head, dimension] = BFloat16(
-                            0.0
+                        out_off = elem_offset_3d_i64(
+                            output, query_row, head_base + local_head, dimension
                         )
+                        cute.make_tensor(
+                            output.iterator + out_off,
+                            cute.make_layout((1,), stride=(1,)),
+                        )[Int32(0)] = BFloat16(0.0)
                     value += Int32(self.block_threads)
             entry = tid
             while entry < Int32(self.query_tile * HEADS_PER_TILE):
@@ -517,23 +527,30 @@ class DenseMlaForwardKernel:
                 if query_row < total_q and head_base + local_head < Int32(
                     self.num_heads
                 ):
+                    head_idx = head_base + local_head
                     if cutlass.const_expr(self.num_splits > 1):
                         if active_splits > Int32(1):
-                            partial_lse[
-                                query_row,
-                                head_base + local_head,
-                                split,
-                            ] = Float32(-Float32.inf)
+                            plse_off = elem_offset_3d_i64(
+                                partial_lse, query_row, head_idx, split
+                            )
+                            st_global_f32(
+                                get_ptr_as_int64(partial_lse, plse_off),
+                                Float32(-Float32.inf),
+                            )
                         else:
-                            final_lse[
-                                query_row,
-                                head_base + local_head,
-                            ] = Float32(-Float32.inf)
+                            flse_off = elem_offset_2d_i64(
+                                final_lse, query_row, head_idx
+                            )
+                            st_global_f32(
+                                get_ptr_as_int64(final_lse, flse_off),
+                                Float32(-Float32.inf),
+                            )
                     else:
-                        final_lse[
-                            query_row,
-                            head_base + local_head,
-                        ] = Float32(-Float32.inf)
+                        flse_off = elem_offset_2d_i64(final_lse, query_row, head_idx)
+                        st_global_f32(
+                            get_ptr_as_int64(final_lse, flse_off),
+                            Float32(-Float32.inf),
+                        )
                 entry += Int32(self.block_threads)
             _exit_thread()
 

@@ -73,7 +73,11 @@ from b12x._lib.intrinsics.constants import mma_m16n8k16_f32_bf16
 from b12x._lib.intrinsics.math import fmax_f32, fmin_f32, rcp_approx_ftz
 from b12x._lib.intrinsics.memory import (
     cp_async_bulk_g2s_mbar,
+    elem_offset_2d_i64,
+    elem_offset_3d_i64,
+    elem_offset_4d_i64,
     get_ptr_as_int64,
+    ld_global_f32,
     ld_global_nc_v4_u32,
     ld_global_v4_u32,
     ld_shared_u8_offset,
@@ -81,6 +85,7 @@ from b12x._lib.intrinsics.memory import (
     ld_shared_v4_u32,
     ldmatrix_m8n8x4_b16,
     shared_ptr_to_u32,
+    st_global_f32,
     st_global_v4_u32,
     st_shared_u8,
     st_shared_v4_u32,
@@ -1065,7 +1070,11 @@ class BitmaskSplitMergeKernel:
                 lse_arr = cute.make_rmem_tensor(self.num_splits, Float32)
                 m_tot = neg_inf
                 for s in cutlass.range_constexpr(self.num_splits):
-                    lv = Float32(mid_lse[row, h, Int32(s)])
+                    lv = ld_global_f32(
+                        get_ptr_as_int64(
+                            mid_lse, elem_offset_3d_i64(mid_lse, row, h, Int32(s))
+                        )
+                    )
                     lse_arr[s] = lv
                     m_tot = fmax_f32(m_tot, lv)
 
@@ -1104,7 +1113,12 @@ class BitmaskSplitMergeKernel:
                         if cutlass.const_expr(self.lse_is_natural):
                             if out_v != neg_inf:
                                 out_v = out_v * Float32(_LN2)
-                        out_lse[row, h] = out_v
+                        st_global_f32(
+                            get_ptr_as_int64(
+                                out_lse, elem_offset_2d_i64(out_lse, row, h)
+                            ),
+                            out_v,
+                        )
 
                 # Each lane owns 2 x 8 = 16 dims (d_a = lane*8, d_b = lane*8 + 256).
                 d_a = lane * Int32(8)
@@ -1130,8 +1144,8 @@ class BitmaskSplitMergeKernel:
                     lv = lse_arr[s]
                     if (lv > neg_inf) and (inv_d != Float32(0.0)):
                         ws = _exp2_approx_ftz_f32(lv - m_tot) * inv_d
-                        off_a = cute.crd2idx((row, h, Int32(s), d_a), mid_out.layout)
-                        off_b = cute.crd2idx((row, h, Int32(s), d_b), mid_out.layout)
+                        off_a = elem_offset_4d_i64(mid_out, row, h, Int32(s), d_a)
+                        off_b = elem_offset_4d_i64(mid_out, row, h, Int32(s), d_b)
                         u0, u1, u2, u3 = ld_global_v4_u32(
                             get_ptr_as_int64(mid_out, off_a)
                         )
@@ -1163,8 +1177,8 @@ class BitmaskSplitMergeKernel:
                         b6 = b6 + ws * g6
                         b7 = b7 + ws * g7
 
-                out_a = cute.crd2idx((row, h, d_a), output.layout)
-                out_b = cute.crd2idx((row, h, d_b), output.layout)
+                out_a = elem_offset_3d_i64(output, row, h, d_a)
+                out_b = elem_offset_3d_i64(output, row, h, d_b)
                 store_v4_bf16x2(
                     get_ptr_as_int64(output, out_a), a0, a1, a2, a3, a4, a5, a6, a7
                 )
@@ -1988,7 +2002,15 @@ class BitmaskUnionVerifyMLAKernel:
                                 if cutlass.const_expr(self.lse_is_natural):
                                     if lse_v != neg_inf:
                                         lse_v = lse_v * Float32(_LN2)
-                                out_lse[q_row_base_global + tok, h_cur] = lse_v
+                                st_global_f32(
+                                    get_ptr_as_int64(
+                                        out_lse,
+                                        elem_offset_2d_i64(
+                                            out_lse, q_row_base_global + tok, h_cur
+                                        ),
+                                    ),
+                                    lse_v,
+                                )
 
                 cute.arch.sync_threads()
 
@@ -2003,8 +2025,8 @@ class BitmaskUnionVerifyMLAKernel:
                         v0, v1, v2, v3 = ld_shared_v4_u32(
                             raw_base + (r * Int32(512) + vec * Int32(8)) * Int32(2)
                         )
-                        out_off = cute.crd2idx(
-                            (q_row_base_global + tok, h, vec * Int32(8)), output.layout
+                        out_off = elem_offset_3d_i64(
+                            output, q_row_base_global + tok, h, vec * Int32(8)
                         )
                         st_global_v4_u32(
                             get_ptr_as_int64(output, out_off), v0, v1, v2, v3
@@ -2034,7 +2056,18 @@ class BitmaskUnionVerifyMLAKernel:
                                     _log2_approx_ftz_f32(global_sum[ri])
                                     + global_max[ri]
                                 )
-                            mid_lse[q_row_base_global + tok, h_cur, split_idx] = lse_p
+                            st_global_f32(
+                                get_ptr_as_int64(
+                                    mid_lse,
+                                    elem_offset_3d_i64(
+                                        mid_lse,
+                                        q_row_base_global + tok,
+                                        h_cur,
+                                        split_idx,
+                                    ),
+                                ),
+                                lse_p,
+                            )
 
                 if (swa_cnt + idx_cnt) > Int32(0):
                     v_base = warp_id * Int32(64)
@@ -2071,14 +2104,12 @@ class BitmaskUnionVerifyMLAKernel:
                             v0, v1, v2, v3 = ld_shared_v4_u32(
                                 raw_base + (r * Int32(512) + vec * Int32(8)) * Int32(2)
                             )
-                            mo_off = cute.crd2idx(
-                                (
-                                    q_row_base_global + tok,
-                                    h,
-                                    split_idx,
-                                    vec * Int32(8),
-                                ),
-                                mid_out.layout,
+                            mo_off = elem_offset_4d_i64(
+                                mid_out,
+                                q_row_base_global + tok,
+                                h,
+                                split_idx,
+                                vec * Int32(8),
                             )
                             st_global_v4_u32(
                                 get_ptr_as_int64(mid_out, mo_off), v0, v1, v2, v3
@@ -2201,8 +2232,14 @@ class BitmaskUnionVerifyMLAKernel:
                         tok = q_group_start + (row64 >> Int32(4))
                         h = h_base + (row64 & Int32(15))
                         if (tok < live_b) and (h < Int32(self.num_heads)):
-                            out_lse[q_row_base_global + tok, h] = ld_shared_f32(
-                                dsm_lse_out_addr + tid * Int32(4)
+                            st_global_f32(
+                                get_ptr_as_int64(
+                                    out_lse,
+                                    elem_offset_2d_i64(
+                                        out_lse, q_row_base_global + tok, h
+                                    ),
+                                ),
+                                ld_shared_f32(dsm_lse_out_addr + tid * Int32(4)),
                             )
 
                 v_idx = tid
@@ -2240,8 +2277,8 @@ class BitmaskUnionVerifyMLAKernel:
                                 o5 = o5 + w_cr * f5
                                 o6 = o6 + w_cr * f6
                                 o7 = o7 + w_cr * f7
-                        out_off = cute.crd2idx(
-                            (q_row_base_global + tok, h, d8), output.layout
+                        out_off = elem_offset_3d_i64(
+                            output, q_row_base_global + tok, h, d8
                         )
                         store_v4_bf16x2(
                             get_ptr_as_int64(output, out_off),
@@ -2828,7 +2865,7 @@ def bitmask_union_verify_mla(
     )
     spec = KernelCompileSpec.from_key(
         "attention.mla.bitmask_union_verify_m64",
-        6,
+        7,
         cache_key,
         labels=(
             "num_heads",
@@ -2907,7 +2944,7 @@ def bitmask_union_verify_mla(
         )
         m_spec = KernelCompileSpec.from_key(
             "attention.mla.bitmask_split_merge",
-            3,
+            4,
             m_key,
             labels=(
                 "num_heads",

@@ -1731,3 +1731,30 @@ def get_ptr_as_int64(tensor: cute.Tensor, offset, *, loc=None, ip=None) -> Int64
     elem_ptr = tensor.iterator + offset
     ptr_int = llvm.ptrtoint(T.i64(), elem_ptr.llvm_ptr, loc=loc, ip=ip)
     return Int64(ptr_int)
+
+
+@cute.jit
+def elem_offset_2d_i64(tensor: cute.Tensor, i0, i1) -> Int64:
+    """Compute a 64-bit element offset for a 2D CuTe tensor."""
+    return Int64(i0) * Int64(tensor.stride[0]) + Int64(i1) * Int64(tensor.stride[1])
+
+
+@cute.jit
+def elem_offset_3d_i64(tensor: cute.Tensor, i0, i1, i2) -> Int64:
+    """Compute a 64-bit element offset for a 3D CuTe tensor."""
+    return (
+        Int64(i0) * Int64(tensor.stride[0])
+        + Int64(i1) * Int64(tensor.stride[1])
+        + Int64(i2) * Int64(tensor.stride[2])
+    )
+
+
+@cute.jit
+def elem_offset_4d_i64(tensor: cute.Tensor, i0, i1, i2, i3) -> Int64:
+    """Compute a 64-bit element offset for a 4D CuTe tensor."""
+    return (
+        Int64(i0) * Int64(tensor.stride[0])
+        + Int64(i1) * Int64(tensor.stride[1])
+        + Int64(i2) * Int64(tensor.stride[2])
+        + Int64(i3) * Int64(tensor.stride[3])
+    )

@@ -25,7 +25,13 @@ from cutlass.cutlass_dsl import Int64, T, dsl_user_op
 from b12x.attention._shared.cute import copy as cute_copy
 from b12x._lib import pipeline as b12x_pipeline
 from b12x.attention._shared.cute import ops as attention_ops
-from b12x._lib.intrinsics.memory import get_ptr_as_int64, shared_ptr_to_u32
+from b12x._lib.intrinsics.memory import (
+    elem_offset_2d_i64,
+    elem_offset_3d_i64,
+    get_ptr_as_int64,
+    shared_ptr_to_u32,
+    st_global_f32,
+)
 from b12x._lib.smem import (
     make_smem_memrange_alias,
     make_tma_aligned_payload_storage,
@@ -4495,10 +4501,17 @@ class PagedForwardKernel:
                 _exit_thread()
             if kv_tile_idx >= num_chunks_kv:
                 if warp_kv_idx == Int32(0) and lane < Int32(6):
-                    mLSE[
-                        request_partial_start + kv_tile_idx,
-                        kv_head_idx * Int32(6) + lane,
-                    ] = -Float32.inf
+                    st_global_f32(
+                        get_ptr_as_int64(
+                            mLSE,
+                            elem_offset_2d_i64(
+                                mLSE,
+                                request_partial_start + kv_tile_idx,
+                                kv_head_idx * Int32(6) + lane,
+                            ),
+                        ),
+                        -Float32.inf,
+                    )
                 _exit_thread()
             safe_num_chunks_kv = cutlass.select_(
                 num_chunks_kv > Int32(0), num_chunks_kv, Int32(1)
@@ -7528,18 +7541,34 @@ class PagedForwardKernel:
                                     pack_f32x2_to_bfloat2(out_high0, out_high1)
                                 )
                             elif const_expr(self.split_kv):
-                                mO[partial_row_idx, q_head_idx, dim_low + 0] = (
-                                    out_low0.to(self.dtype_o)
-                                )
-                                mO[partial_row_idx, q_head_idx, dim_low + 1] = (
-                                    out_low1.to(self.dtype_o)
-                                )
-                                mO[partial_row_idx, q_head_idx, dim_high + 0] = (
-                                    out_high0.to(self.dtype_o)
-                                )
-                                mO[partial_row_idx, q_head_idx, dim_high + 1] = (
-                                    out_high1.to(self.dtype_o)
-                                )
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_low + 0
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_low0.to(self.dtype_o)
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_low + 1
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_low1.to(self.dtype_o)
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_high + 0
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_high0.to(self.dtype_o)
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_high + 1
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_high1.to(self.dtype_o)
                             else:
                                 mO[q_row_idx, q_head_idx, dim_low + 0] = out_low0.to(
                                     self.dtype_o
@@ -7562,7 +7591,15 @@ class PagedForwardKernel:
                             )
                         )
                         if const_expr(self.split_kv):
-                            mLSE[partial_row_idx, q_head_idx] = row_lse
+                            st_global_f32(
+                                get_ptr_as_int64(
+                                    mLSE,
+                                    elem_offset_2d_i64(
+                                        mLSE, partial_row_idx, q_head_idx
+                                    ),
+                                ),
+                                row_lse,
+                            )
                         else:
                             mLSE[q_head_idx, q_row_idx] = row_lse
                 elif const_expr(decode_row0_merge_fastpath):
@@ -7692,18 +7729,34 @@ class PagedForwardKernel:
                                     pack_f32x2_to_bfloat2(out_high0, out_high1)
                                 )
                             elif const_expr(self.split_kv):
-                                mO[partial_row_idx, q_head_idx, dim_low + 0] = (
-                                    out_low0.to(self.dtype_o)
-                                )
-                                mO[partial_row_idx, q_head_idx, dim_low + 1] = (
-                                    out_low1.to(self.dtype_o)
-                                )
-                                mO[partial_row_idx, q_head_idx, dim_high + 0] = (
-                                    out_high0.to(self.dtype_o)
-                                )
-                                mO[partial_row_idx, q_head_idx, dim_high + 1] = (
-                                    out_high1.to(self.dtype_o)
-                                )
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_low + 0
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_low0.to(self.dtype_o)
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_low + 1
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_low1.to(self.dtype_o)
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_high + 0
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_high0.to(self.dtype_o)
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_high + 1
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_high1.to(self.dtype_o)
                             else:
                                 mO[q_row_idx, q_head_idx, dim_low + 0] = out_low0.to(
                                     self.dtype_o
@@ -7726,7 +7779,15 @@ class PagedForwardKernel:
                             )
                         )
                         if const_expr(self.split_kv):
-                            mLSE[partial_row_idx, q_head_idx] = row_lse
+                            st_global_f32(
+                                get_ptr_as_int64(
+                                    mLSE,
+                                    elem_offset_2d_i64(
+                                        mLSE, partial_row_idx, q_head_idx
+                                    ),
+                                ),
+                                row_lse,
+                            )
                         else:
                             mLSE[q_head_idx, q_row_idx] = row_lse
                 elif const_expr(
@@ -7843,18 +7904,40 @@ class PagedForwardKernel:
                                         + token_local * num_chunks_kv
                                         + kv_tile_idx
                                     )
-                                    mO[partial_row_idx, q_head_idx, dim_low + 0] = (
-                                        out_low0.to(self.dtype_o)
-                                    )
-                                    mO[partial_row_idx, q_head_idx, dim_low + 1] = (
-                                        out_low1.to(self.dtype_o)
-                                    )
-                                    mO[partial_row_idx, q_head_idx, dim_high + 0] = (
-                                        out_high0.to(self.dtype_o)
-                                    )
-                                    mO[partial_row_idx, q_head_idx, dim_high + 1] = (
-                                        out_high1.to(self.dtype_o)
-                                    )
+                                    cute.make_tensor(
+                                        mO.iterator
+                                        + elem_offset_3d_i64(
+                                            mO, partial_row_idx, q_head_idx, dim_low + 0
+                                        ),
+                                        cute.make_layout((1,), stride=(1,)),
+                                    )[Int32(0)] = out_low0.to(self.dtype_o)
+                                    cute.make_tensor(
+                                        mO.iterator
+                                        + elem_offset_3d_i64(
+                                            mO, partial_row_idx, q_head_idx, dim_low + 1
+                                        ),
+                                        cute.make_layout((1,), stride=(1,)),
+                                    )[Int32(0)] = out_low1.to(self.dtype_o)
+                                    cute.make_tensor(
+                                        mO.iterator
+                                        + elem_offset_3d_i64(
+                                            mO,
+                                            partial_row_idx,
+                                            q_head_idx,
+                                            dim_high + 0,
+                                        ),
+                                        cute.make_layout((1,), stride=(1,)),
+                                    )[Int32(0)] = out_high0.to(self.dtype_o)
+                                    cute.make_tensor(
+                                        mO.iterator
+                                        + elem_offset_3d_i64(
+                                            mO,
+                                            partial_row_idx,
+                                            q_head_idx,
+                                            dim_high + 1,
+                                        ),
+                                        cute.make_layout((1,), stride=(1,)),
+                                    )[Int32(0)] = out_high1.to(self.dtype_o)
                                 else:
                                     mO[q_row_idx, q_head_idx, dim_low + 0] = (
                                         out_low0.to(self.dtype_o)
@@ -7884,7 +7967,15 @@ class PagedForwardKernel:
                                     + token_local * num_chunks_kv
                                     + kv_tile_idx
                                 )
-                                mLSE[partial_row_idx, q_head_idx] = row_lse
+                                st_global_f32(
+                                    get_ptr_as_int64(
+                                        mLSE,
+                                        elem_offset_2d_i64(
+                                            mLSE, partial_row_idx, q_head_idx
+                                        ),
+                                    ),
+                                    row_lse,
+                                )
                             else:
                                 mLSE[q_head_idx, q_row_idx] = row_lse
                 else:
@@ -8014,18 +8105,46 @@ class PagedForwardKernel:
                                             + token_local * num_chunks_kv
                                             + kv_tile_idx
                                         )
-                                        mO[partial_row_idx, q_head_idx, dim_low + 0] = (
-                                            out_low0.to(self.dtype_o)
-                                        )
-                                        mO[partial_row_idx, q_head_idx, dim_low + 1] = (
-                                            out_low1.to(self.dtype_o)
-                                        )
-                                        mO[
-                                            partial_row_idx, q_head_idx, dim_high + 0
-                                        ] = out_high0.to(self.dtype_o)
-                                        mO[
-                                            partial_row_idx, q_head_idx, dim_high + 1
-                                        ] = out_high1.to(self.dtype_o)
+                                        cute.make_tensor(
+                                            mO.iterator
+                                            + elem_offset_3d_i64(
+                                                mO,
+                                                partial_row_idx,
+                                                q_head_idx,
+                                                dim_low + 0,
+                                            ),
+                                            cute.make_layout((1,), stride=(1,)),
+                                        )[Int32(0)] = out_low0.to(self.dtype_o)
+                                        cute.make_tensor(
+                                            mO.iterator
+                                            + elem_offset_3d_i64(
+                                                mO,
+                                                partial_row_idx,
+                                                q_head_idx,
+                                                dim_low + 1,
+                                            ),
+                                            cute.make_layout((1,), stride=(1,)),
+                                        )[Int32(0)] = out_low1.to(self.dtype_o)
+                                        cute.make_tensor(
+                                            mO.iterator
+                                            + elem_offset_3d_i64(
+                                                mO,
+                                                partial_row_idx,
+                                                q_head_idx,
+                                                dim_high + 0,
+                                            ),
+                                            cute.make_layout((1,), stride=(1,)),
+                                        )[Int32(0)] = out_high0.to(self.dtype_o)
+                                        cute.make_tensor(
+                                            mO.iterator
+                                            + elem_offset_3d_i64(
+                                                mO,
+                                                partial_row_idx,
+                                                q_head_idx,
+                                                dim_high + 1,
+                                            ),
+                                            cute.make_layout((1,), stride=(1,)),
+                                        )[Int32(0)] = out_high1.to(self.dtype_o)
                                     else:
                                         mO[q_row_idx, q_head_idx, dim_low + 0] = (
                                             out_low0.to(self.dtype_o)
@@ -8056,7 +8175,15 @@ class PagedForwardKernel:
                                         + token_local * num_chunks_kv
                                         + kv_tile_idx
                                     )
-                                    mLSE[partial_row_idx, q_head_idx] = row_lse
+                                    st_global_f32(
+                                        get_ptr_as_int64(
+                                            mLSE,
+                                            elem_offset_2d_i64(
+                                                mLSE, partial_row_idx, q_head_idx
+                                            ),
+                                        ),
+                                        row_lse,
+                                    )
                                 else:
                                     mLSE[q_head_idx, q_row_idx] = row_lse
         else:
@@ -8121,18 +8248,34 @@ class PagedForwardKernel:
                                     + token_local * num_chunks_kv
                                     + kv_tile_idx
                                 )
-                                mO[partial_row_idx, q_head_idx, dim_low + 0] = (
-                                    out_low0.to(self.dtype_o)
-                                )
-                                mO[partial_row_idx, q_head_idx, dim_low + 1] = (
-                                    out_low1.to(self.dtype_o)
-                                )
-                                mO[partial_row_idx, q_head_idx, dim_high + 0] = (
-                                    out_high0.to(self.dtype_o)
-                                )
-                                mO[partial_row_idx, q_head_idx, dim_high + 1] = (
-                                    out_high1.to(self.dtype_o)
-                                )
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_low + 0
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_low0.to(self.dtype_o)
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_low + 1
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_low1.to(self.dtype_o)
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_high + 0
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_high0.to(self.dtype_o)
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_high + 1
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_high1.to(self.dtype_o)
                             else:
                                 mO[q_row_idx, q_head_idx, dim_low + 0] = out_low0.to(
                                     self.dtype_o
@@ -8162,7 +8305,15 @@ class PagedForwardKernel:
                                 + token_local * num_chunks_kv
                                 + kv_tile_idx
                             )
-                            mLSE[partial_row_idx, q_head_idx] = row_lse
+                            st_global_f32(
+                                get_ptr_as_int64(
+                                    mLSE,
+                                    elem_offset_2d_i64(
+                                        mLSE, partial_row_idx, q_head_idx
+                                    ),
+                                ),
+                                row_lse,
+                            )
                         else:
                             mLSE[q_head_idx, q_row_idx] = row_lse
 
@@ -8198,13 +8349,12 @@ class PagedForwardKernel:
                         + kv_tile_idx
                     )
                     gmem_elem_offset = (
-                        (partial_row_idx * mO.shape[1] + q_head_idx)
-                        * self.traits.head_dim_vo
-                    ) + chunk_idx * 8
+                        Int64(partial_row_idx) * Int64(mO.shape[1]) + Int64(q_head_idx)
+                    ) * Int64(self.traits.head_dim_vo) + Int64(chunk_idx) * Int64(8)
                 else:
                     gmem_elem_offset = (
-                        (q_row_idx * mO.shape[1] + q_head_idx) * self.traits.head_dim_vo
-                    ) + chunk_idx * 8
+                        Int64(q_row_idx) * Int64(mO.shape[1]) + Int64(q_head_idx)
+                    ) * Int64(self.traits.head_dim_vo) + Int64(chunk_idx) * Int64(8)
                 st_global_v4_u32(
                     get_ptr_as_int64(mOFlat, gmem_elem_offset),
                     sDecodeStageU32[0, packed_row_local, u32_idx + 0],
@@ -8239,9 +8389,8 @@ class PagedForwardKernel:
                     )
                 u32_idx = chunk_idx * 4
                 gmem_elem_offset = (
-                    (partial_row_idx * mO.shape[1] + q_head_idx)
-                    * self.traits.head_dim_vo
-                ) + chunk_idx * 8
+                    Int64(partial_row_idx) * Int64(mO.shape[1]) + Int64(q_head_idx)
+                ) * Int64(self.traits.head_dim_vo) + Int64(chunk_idx) * Int64(8)
                 st_global_v4_u32(
                     get_ptr_as_int64(mOFlat, gmem_elem_offset),
                     sOStageU32[packed_row_local, u32_idx + 0],
@@ -9866,18 +10015,34 @@ class PagedBf16ExtendRawForwardKernel:
                                 + token_local * num_chunks_kv
                                 + kv_tile_idx
                             )
-                            mO[partial_row_idx, q_head_idx, dim_low + 0] = out_low0.to(
-                                self.o_dtype
-                            )
-                            mO[partial_row_idx, q_head_idx, dim_low + 1] = out_low1.to(
-                                self.o_dtype
-                            )
-                            mO[partial_row_idx, q_head_idx, dim_high + 0] = (
-                                out_high0.to(self.o_dtype)
-                            )
-                            mO[partial_row_idx, q_head_idx, dim_high + 1] = (
-                                out_high1.to(self.o_dtype)
-                            )
+                            cute.make_tensor(
+                                mO.iterator
+                                + elem_offset_3d_i64(
+                                    mO, partial_row_idx, q_head_idx, dim_low + 0
+                                ),
+                                cute.make_layout((1,), stride=(1,)),
+                            )[Int32(0)] = out_low0.to(self.o_dtype)
+                            cute.make_tensor(
+                                mO.iterator
+                                + elem_offset_3d_i64(
+                                    mO, partial_row_idx, q_head_idx, dim_low + 1
+                                ),
+                                cute.make_layout((1,), stride=(1,)),
+                            )[Int32(0)] = out_low1.to(self.o_dtype)
+                            cute.make_tensor(
+                                mO.iterator
+                                + elem_offset_3d_i64(
+                                    mO, partial_row_idx, q_head_idx, dim_high + 0
+                                ),
+                                cute.make_layout((1,), stride=(1,)),
+                            )[Int32(0)] = out_high0.to(self.o_dtype)
+                            cute.make_tensor(
+                                mO.iterator
+                                + elem_offset_3d_i64(
+                                    mO, partial_row_idx, q_head_idx, dim_high + 1
+                                ),
+                                cute.make_layout((1,), stride=(1,)),
+                            )[Int32(0)] = out_high1.to(self.o_dtype)
                         else:
                             packed_row_local = row_local_idx[mma_q, row_slot]
                             sOStageU32[packed_row_local, dim_low // 2] = (
@@ -9898,7 +10063,13 @@ class PagedBf16ExtendRawForwardKernel:
                             + token_local * num_chunks_kv
                             + kv_tile_idx
                         )
-                        mLSE[partial_row_idx, q_head_idx] = row_lse
+                        st_global_f32(
+                            get_ptr_as_int64(
+                                mLSE,
+                                elem_offset_2d_i64(mLSE, partial_row_idx, q_head_idx),
+                            ),
+                            row_lse,
+                        )
                     else:
                         mLSE[q_head_idx, q_row_idx] = row_lse
         if const_expr(
@@ -9925,7 +10096,7 @@ class PagedBf16ExtendRawForwardKernel:
                     gmem_elem_offset = Int64(
                         (Int64(q_row_idx) * Int64(mO.shape[1]) + Int64(q_head_idx))
                         * Int64(self.head_dim_vo)
-                        + Int64(chunk_idx * 8)
+                        + Int64(chunk_idx) * Int64(8)
                     )
                     u32_idx = chunk_idx * 4
                     st_global_v4_u32(
@@ -9943,9 +10114,8 @@ class PagedBf16ExtendRawForwardKernel:
                     )
                     u32_idx = chunk_idx * 4
                     gmem_u32_offset = (
-                        (partial_row_idx * mO.shape[1] + q_head_idx)
-                        * (self.head_dim_vo // 2)
-                    ) + u32_idx
+                        Int64(partial_row_idx) * Int64(mO.shape[1]) + Int64(q_head_idx)
+                    ) * Int64(self.head_dim_vo // 2) + Int64(u32_idx)
                     st_global_v4_u32(
                         get_ptr_as_int64(mOFlatU32, gmem_u32_offset),
                         sOStageU32[packed_row_local, u32_idx + 0],
@@ -10307,7 +10477,15 @@ class PagedFp8ExtendRawForwardKernel:
                         + kv_tile_idx
                     )
                     neutral_q_head = kv_head_idx * Int32(6) + neutral_group_lane
-                    mLSE[neutral_partial_row, neutral_q_head] = -Float32.inf
+                    st_global_f32(
+                        get_ptr_as_int64(
+                            mLSE,
+                            elem_offset_2d_i64(
+                                mLSE, neutral_partial_row, neutral_q_head
+                            ),
+                        ),
+                        -Float32.inf,
+                    )
                 cute.arch.sync_threads()
                 cute.arch.griddepcontrol_launch_dependents()
                 _exit_thread()
@@ -11303,18 +11481,34 @@ class PagedFp8ExtendRawForwardKernel:
                                     + token_local * num_chunks_kv
                                     + kv_tile_idx
                                 )
-                                mO[partial_row_idx, q_head_idx, dim_low + 0] = (
-                                    out_low0.to(self.o_dtype)
-                                )
-                                mO[partial_row_idx, q_head_idx, dim_low + 1] = (
-                                    out_low1.to(self.o_dtype)
-                                )
-                                mO[partial_row_idx, q_head_idx, dim_high + 0] = (
-                                    out_high0.to(self.o_dtype)
-                                )
-                                mO[partial_row_idx, q_head_idx, dim_high + 1] = (
-                                    out_high1.to(self.o_dtype)
-                                )
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_low + 0
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_low0.to(self.o_dtype)
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_low + 1
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_low1.to(self.o_dtype)
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_high + 0
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_high0.to(self.o_dtype)
+                                cute.make_tensor(
+                                    mO.iterator
+                                    + elem_offset_3d_i64(
+                                        mO, partial_row_idx, q_head_idx, dim_high + 1
+                                    ),
+                                    cute.make_layout((1,), stride=(1,)),
+                                )[Int32(0)] = out_high1.to(self.o_dtype)
                             else:
                                 mO[q_row_idx, q_head_idx, dim_low + 0] = out_low0.to(
                                     self.o_dtype
@@ -11340,7 +11534,13 @@ class PagedFp8ExtendRawForwardKernel:
                             + token_local * num_chunks_kv
                             + kv_tile_idx
                         )
-                        mLSE[partial_row_idx, q_head_idx] = row_lse
+                        st_global_f32(
+                            get_ptr_as_int64(
+                                mLSE,
+                                elem_offset_2d_i64(mLSE, partial_row_idx, q_head_idx),
+                            ),
+                            row_lse,
+                        )
                     else:
                         mLSE[q_head_idx, q_row_idx] = row_lse
         if const_expr(self.use_vectorized_store):
@@ -11370,13 +11570,13 @@ class PagedFp8ExtendRawForwardKernel:
                             + Int64(q_head_idx)
                         )
                         * Int64(self.head_dim_vo)
-                        + Int64(chunk_idx * 8)
+                        + Int64(chunk_idx) * Int64(8)
                     )
                 else:
                     gmem_elem_offset = Int64(
                         (Int64(q_row_idx) * Int64(mO.shape[1]) + Int64(q_head_idx))
                         * Int64(self.head_dim_vo)
-                        + Int64(chunk_idx * 8)
+                        + Int64(chunk_idx) * Int64(8)
                     )
                 u32_idx = chunk_idx * 4
                 st_global_v4_u32(

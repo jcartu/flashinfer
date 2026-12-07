@@ -37,6 +37,7 @@ from b12x._lib.compile_plan import compile_only_launches_enabled
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     shared_ptr_to_u32,
+    st_global_f32,
     st_global_v4_u32,
 )
 from b12x._lib.intrinsics.atomics import st_shared_u32
@@ -1376,9 +1377,16 @@ class UnifiedDecodeKernel:
                         while z_idx < Int32(self.valid_hpb * t.d_v):
                             zh = z_idx // Int32(t.d_v)
                             zd = z_idx - zh * Int32(t.d_v)
-                            mid_out[token_idx, head_base + zh, Int32(0), zd] = Float32(
-                                0.0
-                            ).to(mid_out.element_type)
+                            elem_off = (
+                                token_idx.to(Int64) * Int64(self.mid_out_stride_row)
+                                + (head_base + zh).to(Int64)
+                                * Int64(self.mid_out_stride_head)
+                                + zd.to(Int64) * Int64(self.mid_out_stride_dim)
+                            )
+                            cute.make_tensor(
+                                mid_out.iterator + elem_off,
+                                cute.make_layout((1,), stride=(1,)),
+                            )[Int32(0)] = Float32(0.0).to(mid_out.element_type)
                             z_idx += Int32(self.math_threads)
                 if tid < Int32(self.valid_hpb):
                     empty_lse = Float32(-Float32.inf)
@@ -1386,11 +1394,19 @@ class UnifiedDecodeKernel:
                         empty_lse = Float32(attn_sink[head_base + tid]) * Float32(
                             LOG2_E
                         )
-                    mid_lse[token_idx, head_base + tid, Int32(0)] = empty_lse
+                    lse_off = token_idx.to(Int64) * Int64(self.mid_lse_stride_row) + (
+                        head_base + tid
+                    ).to(Int64) * Int64(self.mid_lse_stride_head)
+                    st_global_f32(get_ptr_as_int64(mid_lse, lse_off), empty_lse)
             else:
                 if tid < Int32(self.valid_hpb):
-                    mid_lse[token_idx, head_base + tid, split_idx] = Float32(
-                        -Float32.inf
+                    lse_off = (
+                        token_idx.to(Int64) * Int64(self.mid_lse_stride_row)
+                        + (head_base + tid).to(Int64) * Int64(self.mid_lse_stride_head)
+                        + split_idx.to(Int64) * Int64(self.mid_lse_stride_split)
+                    )
+                    st_global_f32(
+                        get_ptr_as_int64(mid_lse, lse_off), Float32(-Float32.inf)
                     )
             if cutlass.const_expr(self.speculative_first_chunk):
                 # A CTA must not retire with speculative copies in flight:
@@ -2992,7 +3008,8 @@ def _sparse_mla_decode_grid_flat_launch(
         # v59: L2::evict_first cache hint on cp.async.bulk KV payload gathers.
         # v60: fence async.shared proxy before empty-mbarrier consumer release.
         # v61: emit mbarrier_init_fence before CTA barrier after mbarrier_init.
-        61,
+        # v62: use explicit Int64 element offsets in empty-split mid_out/mid_lse stores.
+        62,
         key_field(
             "latent_scale_identity",
             int(float(latent_scale) == 1.0 or bool(latent_scale_per_token)),

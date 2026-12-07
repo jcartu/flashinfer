@@ -28,9 +28,13 @@ from cutlass.cutlass_dsl import Int64, T, dsl_user_op
 
 from b12x.attention._shared.cute import ops as attention_ops
 from b12x._lib.intrinsics.memory import (
+    elem_offset_2d_i64,
+    elem_offset_3d_i64,
     get_ptr_as_int64,
+    ld_global_f32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
+    st_global_f32,
     st_shared_v4_u32,
 )
 from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
@@ -371,11 +375,15 @@ def _merge_async_slot(
     if cur_iter < num_stage_iters:
         if cur_iter % bdx == 0:
             lse_linear_idx = cur_iter * bdy + ty * bdx + tx
-            s_stage_lse[ty * bdx + tx] = (
-                mLSE_partial[start_idx + lse_linear_idx, head_idx]
-                if lse_linear_idx < num_index_sets
-                else Float32(0.0)
-            )
+            if lse_linear_idx < num_index_sets:
+                lse_off = elem_offset_2d_i64(
+                    mLSE_partial, start_idx + lse_linear_idx, head_idx
+                )
+                s_stage_lse[ty * bdx + tx] = ld_global_f32(
+                    get_ptr_as_int64(mLSE_partial, lse_off)
+                )
+            else:
+                s_stage_lse[ty * bdx + tx] = Float32(0.0)
             cute.arch.sync_threads()
 
         cute.arch.cp_async_wait_group(num_smem_stages - 1)
@@ -484,8 +492,10 @@ class PagedPersistentMergeKernel:
         analytic_laguna_verify_graph: bool = False,
         analytic_laguna_decode_graph: bool = False,
         pair_bf16_partial_loads: bool = False,
+        vector_output: bool = True,
     ):
         self.dtype = dtype
+        self.vector_output = bool(vector_output)
         self.dtype_partial = dtype_partial
         self.head_dim = head_dim
         self.vec_size = vec_size
@@ -789,29 +799,54 @@ class PagedPersistentMergeKernel:
                 num_index_sets = end_idx - start_idx
 
             if num_index_sets == 0:
-                if const_expr(self.dtype is cutlass.BFloat16 and self.vec_size == 4):
+                if const_expr(
+                    self.vector_output
+                    and self.dtype is cutlass.BFloat16
+                    and self.vec_size == 4
+                    and isinstance(mO.stride[2], int)
+                    and mO.stride[2] == 1
+                ):
                     _st_global_v2_u32(
                         get_ptr_as_int64(
                             mO,
-                            (Int64(row_idx) * Int64(num_heads) + Int64(head_idx))
-                            * Int64(head_dim)
-                            + Int64(base_k),
+                            elem_offset_3d_i64(mO, row_idx, head_idx, base_k),
                         ),
                         Uint32(0),
                         Uint32(0),
                     )
                 else:
+                    out_vec = cute.make_tensor(
+                        mO.iterator + elem_offset_3d_i64(mO, row_idx, head_idx, base_k),
+                        cute.make_layout((self.vec_size,), stride=(mO.stride[2],)),
+                    )
                     for vec_idx in cutlass.range_constexpr(self.vec_size):
-                        mO[row_idx, head_idx, base_k + vec_idx] = self.dtype(0.0)
+                        out_vec[Int32(vec_idx)] = self.dtype(0.0)
                 if tx == 0 and ty == 0:
-                    mLSE[head_idx, row_idx] = -Float32.inf
+                    lse_off = elem_offset_2d_i64(mLSE, head_idx, row_idx)
+                    st_global_f32(
+                        get_ptr_as_int64(mLSE, lse_off), Float32(-Float32.inf)
+                    )
             elif num_index_sets == 1:
+                out_vec = cute.make_tensor(
+                    mO.iterator + elem_offset_3d_i64(mO, row_idx, head_idx, base_k),
+                    cute.make_layout((self.vec_size,), stride=(mO.stride[2],)),
+                )
+                part_vec = cute.make_tensor(
+                    mV_partial.iterator
+                    + elem_offset_3d_i64(mV_partial, start_idx, head_idx, base_k),
+                    cute.make_layout((self.vec_size,), stride=(mV_partial.stride[2],)),
+                )
                 for vec_idx in cutlass.range_constexpr(self.vec_size):
-                    mO[row_idx, head_idx, base_k + vec_idx] = mV_partial[
-                        start_idx, head_idx, base_k + vec_idx
-                    ].to(self.dtype)
+                    out_vec[Int32(vec_idx)] = part_vec[Int32(vec_idx)].to(self.dtype)
                 if tx == 0 and ty == 0:
-                    mLSE[head_idx, row_idx] = mLSE_partial[start_idx, head_idx]
+                    plse_off = Int64(start_idx) * Int64(mLSE_partial.stride[0]) + Int64(
+                        head_idx
+                    ) * Int64(mLSE_partial.stride[1])
+                    lse_off = elem_offset_2d_i64(mLSE, head_idx, row_idx)
+                    st_global_f32(
+                        get_ptr_as_int64(mLSE, lse_off),
+                        ld_global_f32(get_ptr_as_int64(mLSE_partial, plse_off)),
+                    )
             else:
                 state_o = cute.make_rmem_tensor(
                     cute.make_layout((self.vec_size,), stride=(1,)),
@@ -981,16 +1016,26 @@ class PagedPersistentMergeKernel:
                             cute.make_layout((self.vec_size,), stride=(1,)),
                             Float32,
                         )
+                        part_vec = cute.make_tensor(
+                            mV_partial.iterator
+                            + elem_offset_3d_i64(
+                                mV_partial, partial_idx, head_idx, base_k
+                            ),
+                            cute.make_layout(
+                                (self.vec_size,), stride=(mV_partial.stride[2],)
+                            ),
+                        )
                         for vec_idx in cutlass.range_constexpr(self.vec_size):
-                            other_o[vec_idx] = mV_partial[
-                                partial_idx, head_idx, base_k + vec_idx
-                            ].to(Float32)
+                            other_o[vec_idx] = part_vec[Int32(vec_idx)].to(Float32)
+                        plse_off = elem_offset_2d_i64(
+                            mLSE_partial, partial_idx, head_idx
+                        )
                         state_m, state_d = _state_merge_normalized_lse_base2(
                             state_o,
                             state_m,
                             state_d,
                             other_o,
-                            mLSE_partial[partial_idx, head_idx],
+                            ld_global_f32(get_ptr_as_int64(mLSE_partial, plse_off)),
                         )
                         partial_idx += self.bdy
 
@@ -1006,24 +1051,34 @@ class PagedPersistentMergeKernel:
                     finite_states=self.finite_bf16_decode_graph,
                 )
                 _state_normalize(state_o, state_d)
-                if const_expr(self.dtype is cutlass.BFloat16 and self.vec_size == 4):
+                if const_expr(
+                    self.vector_output
+                    and self.dtype is cutlass.BFloat16
+                    and self.vec_size == 4
+                    and isinstance(mO.stride[2], int)
+                    and mO.stride[2] == 1
+                ):
                     _st_global_v2_u32(
                         get_ptr_as_int64(
                             mO,
-                            (Int64(row_idx) * Int64(num_heads) + Int64(head_idx))
-                            * Int64(head_dim)
-                            + Int64(base_k),
+                            elem_offset_3d_i64(mO, row_idx, head_idx, base_k),
                         ),
                         pack_f32x2_to_bfloat2(state_o[0], state_o[1]),
                         pack_f32x2_to_bfloat2(state_o[2], state_o[3]),
                     )
                 else:
+                    out_vec = cute.make_tensor(
+                        mO.iterator + elem_offset_3d_i64(mO, row_idx, head_idx, base_k),
+                        cute.make_layout((self.vec_size,), stride=(mO.stride[2],)),
+                    )
                     for vec_idx in cutlass.range_constexpr(self.vec_size):
-                        mO[row_idx, head_idx, base_k + vec_idx] = state_o[vec_idx].to(
-                            self.dtype
-                        )
+                        out_vec[Int32(vec_idx)] = state_o[vec_idx].to(self.dtype)
                 if tx == 0 and ty == 0:
-                    mLSE[head_idx, row_idx] = _state_get_lse_base2(state_m, state_d)
+                    lse_off = elem_offset_2d_i64(mLSE, head_idx, row_idx)
+                    st_global_f32(
+                        get_ptr_as_int64(mLSE, lse_off),
+                        _state_get_lse_base2(state_m, state_d),
+                    )
             if const_expr(self.direct_grid):
                 work_linear_idx = total_work
             else:
@@ -1053,9 +1108,11 @@ class LagunaVerifierMergeKernel:
         persistent_ctas: int,
         *,
         two_wave_b1: bool = False,
+        vector_output: bool = True,
     ):
         self.persistent_ctas = int(persistent_ctas)
         self.two_wave_b1 = bool(two_wave_b1)
+        self.vector_output = bool(vector_output)
 
     @staticmethod
     def _get_shared_storage_cls():
@@ -1179,17 +1236,34 @@ class LagunaVerifierMergeKernel:
         )
         cute.arch.griddepcontrol_wait()
         if num_index_sets == Int32(0):
+            out_vec = cute.make_tensor(
+                mO.iterator + elem_offset_3d_i64(mO, row_idx, head_idx, base_k),
+                cute.make_layout((self.vec_size,), stride=(mO.stride[2],)),
+            )
             for vec_idx in cutlass.range_constexpr(self.vec_size):
-                mO[row_idx, head_idx, base_k + vec_idx] = cutlass.BFloat16(0.0)
+                out_vec[Int32(vec_idx)] = cutlass.BFloat16(0.0)
             if tx == Int32(0) and ty == Int32(0):
-                mLSE[head_idx, row_idx] = -Float32.inf
+                lse_off = elem_offset_2d_i64(mLSE, head_idx, row_idx)
+                st_global_f32(get_ptr_as_int64(mLSE, lse_off), Float32(-Float32.inf))
         elif num_index_sets == Int32(1):
+            out_vec = cute.make_tensor(
+                mO.iterator + elem_offset_3d_i64(mO, row_idx, head_idx, base_k),
+                cute.make_layout((self.vec_size,), stride=(mO.stride[2],)),
+            )
+            part_vec = cute.make_tensor(
+                mV_partial.iterator
+                + elem_offset_3d_i64(mV_partial, start_idx, head_idx, base_k),
+                cute.make_layout((self.vec_size,), stride=(mV_partial.stride[2],)),
+            )
             for vec_idx in cutlass.range_constexpr(self.vec_size):
-                mO[row_idx, head_idx, base_k + vec_idx] = mV_partial[
-                    start_idx, head_idx, base_k + vec_idx
-                ]
+                out_vec[Int32(vec_idx)] = part_vec[Int32(vec_idx)]
             if tx == Int32(0) and ty == Int32(0):
-                mLSE[head_idx, row_idx] = mLSE_partial[start_idx, head_idx]
+                plse_off = elem_offset_2d_i64(mLSE_partial, start_idx, head_idx)
+                lse_off = elem_offset_2d_i64(mLSE, head_idx, row_idx)
+                st_global_f32(
+                    get_ptr_as_int64(mLSE, lse_off),
+                    ld_global_f32(get_ptr_as_int64(mLSE_partial, plse_off)),
+                )
         else:
             state_o = cute.make_rmem_tensor(
                 cute.make_layout((self.vec_size,), stride=(1,)), Float32
@@ -1328,20 +1402,34 @@ class LagunaVerifierMergeKernel:
                 finite_states=False,
             )
             _state_normalize(state_o, state_d)
-            output_offset = (Int64(row_idx) * Int64(24) + Int64(head_idx)) * Int64(
-                self.head_dim
-            ) + Int64(base_k)
-            _st_global_v2_u32(
-                get_ptr_as_int64(mO, output_offset),
-                pack_f32x2_to_bfloat2(state_o[0], state_o[1]),
-                pack_f32x2_to_bfloat2(state_o[2], state_o[3]),
-            )
-            _st_global_v2_u32(
-                get_ptr_as_int64(mO, output_offset + Int64(4)),
-                pack_f32x2_to_bfloat2(state_o[4], state_o[5]),
-                pack_f32x2_to_bfloat2(state_o[6], state_o[7]),
-            )
+            output_offset = elem_offset_3d_i64(mO, row_idx, head_idx, base_k)
+            if const_expr(
+                self.vector_output
+                and isinstance(mO.stride[2], int)
+                and mO.stride[2] == 1
+            ):
+                _st_global_v2_u32(
+                    get_ptr_as_int64(mO, output_offset),
+                    pack_f32x2_to_bfloat2(state_o[0], state_o[1]),
+                    pack_f32x2_to_bfloat2(state_o[2], state_o[3]),
+                )
+                _st_global_v2_u32(
+                    get_ptr_as_int64(mO, output_offset + Int64(4)),
+                    pack_f32x2_to_bfloat2(state_o[4], state_o[5]),
+                    pack_f32x2_to_bfloat2(state_o[6], state_o[7]),
+                )
+            else:
+                out_vec = cute.make_tensor(
+                    mO.iterator + output_offset,
+                    cute.make_layout((self.vec_size,), stride=(mO.stride[2],)),
+                )
+                for vec_idx in cutlass.range_constexpr(self.vec_size):
+                    out_vec[Int32(vec_idx)] = state_o[vec_idx].to(cutlass.BFloat16)
             if tx == Int32(0) and ty == Int32(0):
-                mLSE[head_idx, row_idx] = _state_get_lse_base2(state_m, state_d)
+                lse_off = elem_offset_2d_i64(mLSE, head_idx, row_idx)
+                st_global_f32(
+                    get_ptr_as_int64(mLSE, lse_off),
+                    _state_get_lse_base2(state_m, state_d),
+                )
 
         cute.arch.griddepcontrol_launch_dependents()
