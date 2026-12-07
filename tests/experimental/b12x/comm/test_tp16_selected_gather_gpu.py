@@ -55,6 +55,7 @@ def _worker(rank, world, directory):
     )
     if world == 8:
         profiles += (
+            ("selected_phased_push", 128, 8),
             ("selected_topo224_push", 128, 8),
             ("selected_topo224_push", 256, 8),
         )
@@ -141,7 +142,9 @@ def _worker(rank, world, directory):
                         requests.append(
                             plan.request(
                                 name=name,
-                                prepare_call=lambda state, source=source, output=output: (
+                                prepare_call=lambda state,
+                                source=source,
+                                output=output: (
                                     PreparedCall(
                                         run=lambda: state.run(
                                             local_input=source, out=output

@@ -260,8 +260,9 @@ class RingGather(SelectedGather):
 class VarlenRingGather(RingGather):
     """In-place byte rows streamed through bounded, CTA-owned neighbor banks.
 
-    All ranks use the maximum count for the chunk loop, including one empty
-    chunk. Each CTA sends, receives into output, and awaits acknowledgement
+    All ranks use the maximum count for the chunk loop, skipping staging and
+    synchronization when the maximum is zero. Each active CTA sends, receives
+    into output, and awaits acknowledgement
     before reusing its segment. Relays read output, never acknowledged staging.
     """
 
@@ -297,45 +298,66 @@ class VarlenRingGather(RingGather):
             ):
                 _invalid_count()
             maximum = cutlass.max(maximum, count)
-        chunks = cutlass.max(
-            Int64(1),
-            (maximum + Int64(self.bank_packs * 16 - 1)) // Int64(self.bank_packs * 16),
-        )
-        generation = ld_relaxed_gpu_u32(
-            (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
-        )
-        generation = sync_threads_after_u32(generation)
-        bank = Int64(generation % Uint32(2)) * stride
-        local = self._staging_words(stages[self._rank] + bank)
-        remote = self._staging_words(stages[self.next] + bank)
-        for chunk in cutlass.range(chunks):
-            base = chunk * Int64(self.bank_packs)
-            for phase in cutlass.range_constexpr(self._world_size - 1):
-                sending = (self._rank - phase) % self._world_size
-                receiving = (self._rank - phase - 1) % self._world_size
-                send_packs = cute.arch.load(counts + sending, Int64) // Int64(16)
-                recv_packs = cute.arch.load(counts + receiving, Int64) // Int64(16)
-                pack = Int64(block) * Int64(128) + Int64(tid)
-                while pack < Int64(self.bank_packs) and base + pack < send_packs:
-                    source = Int64(sending * self.row_words) + (base + pack) * Int64(4)
-                    _copy_16b(output + source, remote + pack * Int64(4))
-                    pack += Int64(1024)
-                incoming, outgoing = self._ready(signals, block, tid)
-                pack = Int64(block) * Int64(128) + Int64(tid)
-                while pack < Int64(self.bank_packs) and base + pack < recv_packs:
-                    destination = Int64(receiving * self.row_words) + (
-                        base + pack
-                    ) * Int64(4)
-                    _copy_16b(local + pack * Int64(4), output + destination)
-                    pack += Int64(1024)
-                self._acknowledge(signals, block, tid, incoming, outgoing)
-        cute.arch.sync_threads()
-        if Int32(tid) == Int32(0):
-            graph_epoch_arrive_serialized(
-                (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint(),
-                (signals[self._rank] + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
-                Uint32(8),
+        # Replicated counts yield identical maximum on every rank. When all ranks
+        # hold zero bytes (e.g. inactive slab windows past active context length),
+        # skip staging, PCIe barriers, and epoch advancement completely.
+        if maximum > Int64(0):
+            active_blocks = cutlass.min(
+                Int64(8), (maximum + Int64(4095)) // Int64(4096)
             )
+            if Int64(block) < active_blocks:
+                stride_packs = active_blocks * Int64(128)
+                chunks = (maximum + Int64(self.bank_packs * 16 - 1)) // Int64(
+                    self.bank_packs * 16
+                )
+                generation = ld_relaxed_gpu_u32(
+                    (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint()
+                )
+                generation = sync_threads_after_u32(generation)
+                bank = Int64(generation % Uint32(2)) * stride
+                local = self._staging_words(stages[self._rank] + bank)
+                remote = self._staging_words(stages[self.next] + bank)
+                for chunk in cutlass.range(chunks):
+                    base = chunk * Int64(self.bank_packs)
+                    for phase in cutlass.range_constexpr(self._world_size - 1):
+                        sending = (self._rank - phase) % self._world_size
+                        receiving = (self._rank - phase - 1) % self._world_size
+                        send_packs = cute.arch.load(counts + sending, Int64) // Int64(
+                            16
+                        )
+                        recv_packs = cute.arch.load(counts + receiving, Int64) // Int64(
+                            16
+                        )
+                        pack = Int64(block) * Int64(128) + Int64(tid)
+                        while (
+                            pack < Int64(self.bank_packs) and base + pack < send_packs
+                        ):
+                            source = Int64(sending * self.row_words) + (
+                                base + pack
+                            ) * Int64(4)
+                            _copy_16b(output + source, remote + pack * Int64(4))
+                            pack += stride_packs
+                        incoming, outgoing = self._ready(signals, block, tid)
+                        pack = Int64(block) * Int64(128) + Int64(tid)
+                        while (
+                            pack < Int64(self.bank_packs) and base + pack < recv_packs
+                        ):
+                            destination = Int64(receiving * self.row_words) + (
+                                base + pack
+                            ) * Int64(4)
+                            words = ld_global_cg_v4_u32(
+                                (local + pack * Int64(4)).toint()
+                            )
+                            st_global_v4_u32((output + destination).toint(), *words)
+                            pack += stride_packs
+                        self._acknowledge(signals, block, tid, incoming, outgoing)
+                cute.arch.sync_threads()
+                if Int32(tid) == Int32(0):
+                    graph_epoch_arrive_serialized(
+                        (signals[self._rank] + Int64(_GRAPH_EPOCH_INDEX)).toint(),
+                        (signals[self._rank] + Int64(_GRAPH_ARRIVED_INDEX)).toint(),
+                        Uint32(active_blocks),
+                    )
 
 
 @program_cache(scope="preparation")
@@ -356,7 +378,7 @@ def compile_varlen_ring(world, rank, capacity, bank_bytes):
         Int64(256),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "comm.pcie.varlen_ring", 2, (world, rank, capacity, bank_bytes)
+            "comm.pcie.varlen_ring", 3, (world, rank, capacity, bank_bytes)
         ),
     )
 

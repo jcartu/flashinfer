@@ -261,7 +261,7 @@ def test_a2a_epoch_change_bumps_both_compile_specs() -> None:
         (
             kernels._get_compiled_all_gather_heads,
             "comm.pcie.dcp_a2a.all_gather_heads",
-            16,
+            17,
         ),
     )
     for launcher, identity, version in identities:
@@ -471,16 +471,23 @@ def test_all_gather_pushes_segments_and_reads_only_local_memory() -> None:
 
     from b12x.comm.pcie import _dcp_a2a_cute as kernels
 
-    kernel_source = inspect.getsource(kernels._AllGatherHeadsLaunch.kernel)
-    write_phase, read_phase = kernel_source.split("block_pair_barrier(", maxsplit=1)
-    assert "for peer in cutlass.range_constexpr(self._world_size):" in write_phase
-    assert "self._staging_words(staging[peer]) + staged_pack" in write_phase
+    gather_source = inspect.getsource(kernels._AllGatherHeadsLaunch.gather)
+    multi_peer_source = gather_source.split(
+        "local_tiles = batch * tiles_per_rank", maxsplit=1
+    )[1]
+    write_phase, read_phase = multi_peer_source.split("block_pair_barrier(", maxsplit=1)
+    compact_write = " ".join(write_phase.split())
+    assert (
+        "for peer_offset in cutlass.range_constexpr(1, self._world_size):"
+        in compact_write
+    )
+    assert "self._staging_words(staging[peer]) + staged_pack" in compact_write
     assert "staging[" not in read_phase
-    assert "for source in cutlass.range_constexpr(self._world_size):" in read_phase
-    assert "if source_rank == Int32(source):" in read_phase
-    assert "if cutlass.const_expr(source != self._rank):" in read_phase
+    assert (
+        "for peer_offset in cutlass.range_constexpr(1, self._world_size):" in read_phase
+    )
     assert "own_stage + staged_pack" in read_phase
-    assert "_copy_16b_addr(" in read_phase
+    assert "ld_global_cg_v4_u32(" in read_phase
     assert "source_words = cute.make_ptr(" not in read_phase
 
 

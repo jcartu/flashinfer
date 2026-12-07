@@ -10,11 +10,15 @@ from ._cute_intrinsics import (
     ld_relaxed_gpu_u32,
     sync_threads_after_u32,
 )
+from b12x._lib.intrinsics.memory import (
+    ld_global_cg_v4_u32,
+    ld_global_v4_u32,
+    st_global_v4_u32,
+)
 from ._dcp_a2a_cute import (
     _GRAPH_ARRIVED_INDEX,
     _GRAPH_EPOCH_INDEX,
     _copy_16b,
-    _copy_16b_addr,
 )
 from ._dcp_cute_common import _membar_sys, _threadfence_sys, block_pair_barrier
 from ._runtime_gather_cute import SelectedGather
@@ -89,10 +93,24 @@ class PhasedGather(SelectedGather):
                         staged_pack = (
                             Int64(row) * Int64(self._world_size - 1) + Int64(incoming)
                         ) * Int64(local_packs) + Int64(pack)
-                        _copy_16b(
-                            source + source_pack * Int64(4),
-                            remote + staged_pack * Int64(4),
-                        )
+                        if cutlass.const_expr(phase == 1):
+                            values = ld_global_v4_u32(
+                                (source + source_pack * Int64(4)).toint()
+                            )
+                            own_output_pack = (
+                                Int64(row) * Int64(self._world_size) + Int64(self._rank)
+                            ) * Int64(local_packs) + Int64(pack)
+                            st_global_v4_u32(
+                                (output + own_output_pack * Int64(4)).toint(), *values
+                            )
+                            st_global_v4_u32(
+                                (remote + staged_pack * Int64(4)).toint(), *values
+                            )
+                        else:
+                            _copy_16b(
+                                source + source_pack * Int64(4),
+                                remote + staged_pack * Int64(4),
+                            )
                     tile += step
                 # Every writer fences before the local cluster completes the
                 # phase, including empty tails. A peer CTA can publish completion
@@ -122,34 +140,26 @@ class PhasedGather(SelectedGather):
             if Int32(tid) == Int32(0):
                 _membar_sys()
             cute.arch.sync_threads()
-            tiles_per_row = tiles_per_rank * Int32(self._world_size)
             tile = first
-            while tile < rows * tiles_per_row:
-                row = tile // tiles_per_row
-                row_tile = tile - row * tiles_per_row
-                source_rank = row_tile // tiles_per_rank
-                rank_tile = row_tile - source_rank * tiles_per_rank
-                pack = rank_tile * Int32(32) + lane
+            while tile < local_tiles:
+                row = tile // tiles_per_rank
+                pack = (tile - row * tiles_per_rank) * Int32(32) + lane
                 if pack < local_packs:
-                    source_pack = Int64(row) * Int64(local_packs) + Int64(pack)
-                    output_pack = (
-                        Int64(row) * Int64(self._world_size) + Int64(source_rank)
-                    ) * Int64(local_packs) + Int64(pack)
-                    address = Int64((source + source_pack * Int64(4)).toint())
-                    for peer in cutlass.range_constexpr(self._world_size):
-                        if source_rank == Int32(peer):
-                            if cutlass.const_expr(peer != self._rank):
-                                incoming = peer if peer < self._rank else peer - 1
-                                staged_pack = (
-                                    Int64(row) * Int64(self._world_size - 1)
-                                    + Int64(incoming)
-                                ) * Int64(local_packs) + Int64(pack)
-                                address = Int64(
-                                    (own_stage + staged_pack * Int64(4)).toint()
-                                )
-                    _copy_16b_addr(
-                        address, Int64((output + output_pack * Int64(4)).toint())
-                    )
+                    for phase in cutlass.range_constexpr(1, self._world_size):
+                        peer = (self._rank + phase) % self._world_size
+                        incoming = peer if peer < self._rank else peer - 1
+                        staged_pack = (
+                            Int64(row) * Int64(self._world_size - 1) + Int64(incoming)
+                        ) * Int64(local_packs) + Int64(pack)
+                        output_pack = (
+                            Int64(row) * Int64(self._world_size) + Int64(peer)
+                        ) * Int64(local_packs) + Int64(pack)
+                        values = ld_global_cg_v4_u32(
+                            (own_stage + staged_pack * Int64(4)).toint()
+                        )
+                        st_global_v4_u32(
+                            (output + output_pack * Int64(4)).toint(), *values
+                        )
                 tile += step
             cute.arch.sync_threads()
             if Int32(tid) == Int32(0):

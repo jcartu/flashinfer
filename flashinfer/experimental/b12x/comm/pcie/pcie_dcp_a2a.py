@@ -1171,6 +1171,12 @@ class PCIeDCPA2A:
             )
         if not out.is_contiguous():
             raise ValueError("output must be contiguous")
+        input_nbytes = local_input.numel() * local_input.element_size()
+        if (
+            local_input.data_ptr() < out.data_ptr() + out.nbytes
+            and out.data_ptr() < local_input.data_ptr() + input_nbytes
+        ):
+            raise ValueError("all_gather_heads requires disjoint input and output")
         if batch * self.total_heads * self.query_head_dim > self._output_capacity_elems:
             raise ValueError("PCIe DCP all-gather staging capacity exceeded")
         threads, block_limit = self._resolve_launch_config(
@@ -1222,14 +1228,8 @@ class PCIeDCPA2A:
                 raise ValueError(
                     "word exchange dtype differs from its prepared word geometry"
                 )
-            nbytes = local_input.numel() * local_input.element_size()
-            if nbytes % 4 or nbytes // 4 > self._exchange_chunks * 64:
+            if input_nbytes % 4 or input_nbytes // 4 > self._exchange_chunks * 64:
                 raise ValueError("word exchange exceeds its declared receive capacity")
-            if (
-                local_input.data_ptr() < out.data_ptr() + out.nbytes
-                and out.data_ptr() < local_input.data_ptr() + nbytes
-            ):
-                raise ValueError("word exchange requires disjoint input and output")
             for field in (
                 "exchange_chunks",
                 "exchange_offset",
