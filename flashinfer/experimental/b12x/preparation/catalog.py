@@ -128,6 +128,10 @@ TUNING_COMPONENTS = (
         variant="default",
     ),
     KernelTuningRegistration(
+        op_qualname="gemm.lora_sgmv",
+        contract_ref="b12x.gemm.lora_sgmv._preparation:TUNING",
+    ),
+    KernelTuningRegistration(
         op_qualname="norm.torch_rmsnorm",
         contract_ref="b12x.norm._torch_rmsnorm_preparation:TUNING",
     ),

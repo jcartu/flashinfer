@@ -20,6 +20,7 @@ from typing import Any
 _OP_MODULES = (
     "hyperconnection_gate",
     "bf16_vocab_projection",
+    "lora_sgmv",
     "blockscaled",
     "block_fp8_linear",
     "mxfp8_linear",
