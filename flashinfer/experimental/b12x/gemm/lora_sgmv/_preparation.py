@@ -8,6 +8,7 @@ from typing import Callable
 
 import torch
 
+from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.scratch import ScratchBufferSpec
@@ -271,7 +272,8 @@ def plan(
     def materialize(selection, detected):
         del selection
         programs = compile_programs(TUNING.encode_query(query), detected.ordinal)
-        return LoraSgmvState(
+        load_programs(programs)
+        state = LoraSgmvState(
             query=query,
             device_ordinal=int(detected.ordinal),
             shrink_decode=programs["shrink_decode"],
@@ -280,6 +282,7 @@ def plan(
             expand_sgmv=programs["expand_sgmv"],
             use_pdl=pdl_enabled(detected.ordinal),
         )
+        return attach_programs(state, programs)
 
     return Plan(
         contract=TUNING,

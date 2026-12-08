@@ -86,6 +86,54 @@ def test_catalog_and_query_validation():
         lora_sgmv.LoraSgmvQuery(in_features=64, out_features=64, rank=16, b_layout="xy")
 
 
+def test_unprimed_materialization_retains_cached_lora_programs(monkeypatch):
+    from b12x._lib import compile_plan, compiler
+    from b12x._lib.program_cache import program_cache
+    from b12x._lib.runtime_control import kernel_resolution_guard
+    from b12x.gemm.lora_sgmv import _kernels, _preparation as prep
+    from b12x.preparation import DetectedDevice
+
+    routes = ("shrink_decode", "expand_decode", "shrink_sgmv", "expand_sgmv")
+    keys = {route: compile_plan.ProgramKey("cute", route) for route in routes}
+
+    @program_cache
+    def launcher(route):
+        deferred = compile_plan.DeferredCuTeKernel(keys[route], route)
+        return compile_plan.attach_programs(lambda: deferred(), deferred)
+
+    launches = []
+    for route in routes:
+        monkeypatch.setattr(
+            _kernels, f"compile_{route}", lambda route=route, **_: launcher(route)
+        )
+    monkeypatch.setattr(prep, "pdl_enabled", lambda ordinal: False)
+    monkeypatch.setenv("B12X_COMPILE_MEMORY_CACHE", "0")
+    monkeypatch.setattr(
+        compiler,
+        "_load_cute_compile_from_disk",
+        lambda route: lambda: launches.append(route),
+    )
+    query = prep.LoraSgmvQuery(in_features=64, out_features=64, rank=64, max_tokens=256)
+    plan = prep.plan(query, device="cuda:0")
+    payload = prep.TUNING.encode_query(query)
+    with PreparationProgramCache().activate():
+        # Discovery populated the memo outside this plan's ownership scope.
+        cached = prep.compile_programs(payload, 0)
+        with compile_plan.retain_compiled_programs() as owner:
+            state = plan._materialize(None, DetectedDevice(0, None))
+        assert state.shrink_decode is cached["shrink_decode"]
+    assert not launches
+    with kernel_resolution_guard("unprimed serving"):
+        for route in routes:
+            getattr(state, route)()
+    assert launches == list(routes)
+    assert set(compile_plan.program_keys(state)) == set(keys.values())
+    assert launcher.evict_unretained(compile_plan.retained_program_keys()) == 0
+    del owner
+    removed = launcher.evict_unretained(compile_plan.retained_program_keys())
+    assert removed == len(routes)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("rank", [8, 16, 32, 64, 128])
 @pytest.mark.parametrize("num_tokens", [1, 4, 8, 16, 64, 256])
@@ -188,18 +236,19 @@ def test_device_pool_slab_and_cuda_graph_replay(num_tokens, b_layout):
         scratch_spec.shape, dtype=scratch_spec.dtype, device=device
     )
 
-    with PreparationSession(device=device, autotune=False, compile_workers=1) as sess:
+    # Prime decode at T=1, then capture at the full runtime batch.
+    with PreparationSession(device=device, compile_workers=1) as sess:
         sess.prepare(
             (
                 planned.request(
                     name=f"slab_{num_tokens}_{b_layout}",
                     prepare_call=lambda st: PreparedCall(
                         run=lambda: st.run_slab(
-                            x,
+                            x[:1],
                             pool,
-                            y,
-                            slot_ids,
-                            scales,
+                            y[:1],
+                            slot_ids[:1],
+                            scales[:1],
                             num_slots=num_slots,
                             slot_stride_bytes=slot_stride,
                             a_offset_bytes=off_a,
