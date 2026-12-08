@@ -53,6 +53,7 @@ _OPS: tuple[str, ...] = (
     "comm.peer_record_gather",
     "comm.roce",
     "gemm.bf16_gemv",
+    "gemm.lora_sgmv",
     "gemm.hyperconnection_gate",
     "gemm.bf16_vocab_projection",
     "gemm.blockscaled",
