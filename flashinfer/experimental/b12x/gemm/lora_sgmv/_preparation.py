@@ -205,36 +205,6 @@ class LoraSgmvState:
             intermediate=intermediate,
         )
 
-    def run_slab(
-        self,
-        x: torch.Tensor,
-        pool: torch.Tensor,
-        y: torch.Tensor,
-        slot_ids: torch.Tensor,
-        scales: torch.Tensor,
-        *,
-        num_slots: int,
-        slot_stride_bytes: int,
-        a_offset_bytes: int,
-        b_offset_bytes: int,
-        intermediate: torch.Tensor,
-    ) -> torch.Tensor:
-        from .api import _run_slab_state
-
-        return _run_slab_state(
-            self,
-            x,
-            pool,
-            y,
-            slot_ids,
-            scales,
-            num_slots=num_slots,
-            slot_stride_bytes=slot_stride_bytes,
-            a_offset_bytes=a_offset_bytes,
-            b_offset_bytes=b_offset_bytes,
-            intermediate=intermediate,
-        )
-
 
 def plan(
     query: LoraSgmvQuery,

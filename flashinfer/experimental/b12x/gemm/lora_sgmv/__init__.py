@@ -7,9 +7,9 @@ Two-stage heterogeneous multi-adapter LoRA projection:
 
 Tokens with ``slot_ids[t] < 0`` (base model) or ``scales[t] == 0.0`` are
 skipped with zero weight loads and bit-exact preservation of ``y[t]``.
-Supports both stacked adapter pools (``[S, R, K]`` / ``[S, N, R]`` or
-``[S, R, N]``) and flat byte-addressed ``DEVICE_POOL`` slabs, and is fully
-CUDA-graph capture and replay safe.
+Adapter weights are BF16 stacks (``[S, R, K]`` and ``[S, N, R]`` or
+``[S, R, N]``). Each matrix is contiguous; the slot stride may include padding.
+A and B may share storage. Neither output nor scratch may overlap their matrices.
 """
 
 from __future__ import annotations
@@ -29,13 +29,10 @@ META = OpMeta(
         "TUNING",
         "plan",
         "query_from_call",
-        "query_from_slab_call",
         "run",
-        "run_slab",
         "lora_shrink_sm120",
         "lora_expand_add_sm120",
         "lora_sgmv_add",
-        "lora_sgmv_add_slab",
         "is_supported",
         "clear_caches",
     ),
@@ -63,13 +60,10 @@ if TYPE_CHECKING:
         is_supported,
         lora_expand_add_sm120,
         lora_sgmv_add,
-        lora_sgmv_add_slab,
         lora_shrink_sm120,
         plan,
         query_from_call,
-        query_from_slab_call,
         run,
-        run_slab,
     )
 
 install_lazy_api(globals(), META)

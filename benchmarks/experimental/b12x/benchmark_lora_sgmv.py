@@ -34,6 +34,7 @@ def _triton_lora_shrink_kernel(
     K: tl.constexpr,
     R: tl.constexpr,
     NUM_SLOTS,
+    SLOT_STRIDE: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     t = tl.program_id(0)
@@ -44,7 +45,7 @@ def _triton_lora_shrink_kernel(
         return
     acc = tl.zeros((), dtype=tl.float32)
     x_row = x_ptr + t.to(tl.int64) * K
-    a_row = a_ptr + (slot.to(tl.int64) * R + r) * K
+    a_row = a_ptr + slot.to(tl.int64) * SLOT_STRIDE + r * K
     for k0 in range(0, K, BLOCK_K):
         offs = k0 + tl.arange(0, BLOCK_K)
         mask = offs < K
@@ -64,6 +65,7 @@ def _triton_lora_expand_nr_kernel(
     N: tl.constexpr,
     R: tl.constexpr,
     NUM_SLOTS,
+    SLOT_STRIDE: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
     t = tl.program_id(0)
@@ -78,7 +80,7 @@ def _triton_lora_expand_nr_kernel(
     hv = tl.load(h_ptr + t.to(tl.int64) * R + r_offs)
     b_tile = tl.load(
         b_ptr
-        + slot.to(tl.int64) * (N * R)
+        + slot.to(tl.int64) * SLOT_STRIDE
         + n_offs[:, None].to(tl.int64) * R
         + r_offs[None, :],
         mask=n_mask[:, None],
@@ -95,10 +97,28 @@ def _triton_run(x, a_w, b_w, y, slot_ids, scales, inter):
     num_slots, r, _ = a_w.shape
     n = y.shape[1]
     _triton_lora_shrink_kernel[(t, r)](
-        x, a_w, inter, slot_ids, scales, K=k, R=r, NUM_SLOTS=num_slots, BLOCK_K=256
+        x,
+        a_w,
+        inter,
+        slot_ids,
+        scales,
+        K=k,
+        R=r,
+        NUM_SLOTS=num_slots,
+        SLOT_STRIDE=a_w.stride(0),
+        BLOCK_K=256,
     )
     _triton_lora_expand_nr_kernel[(t, triton.cdiv(n, 64))](
-        inter, b_w, y, slot_ids, scales, N=n, R=r, NUM_SLOTS=num_slots, BLOCK_N=64
+        inter,
+        b_w,
+        y,
+        slot_ids,
+        scales,
+        N=n,
+        R=r,
+        NUM_SLOTS=num_slots,
+        SLOT_STRIDE=b_w.stride(0),
+        BLOCK_N=64,
     )
 
 
@@ -141,13 +161,19 @@ def main():
     parser.add_argument("--n", type=int, default=4096)
     parser.add_argument("--num-slots", type=int, default=4)
     parser.add_argument(
+        "--shared-weight-storage",
+        action="store_true",
+        help="Interleave A and B matrices in each slot",
+    )
+    parser.add_argument(
         "--pattern", choices=("grouped", "interleaved"), default="grouped"
     )
     args = parser.parse_args()
 
     device = torch.device("cuda")
     print(
-        f"Device: {torch.cuda.get_device_name(device)} | K={args.k} N={args.n} S={args.num_slots} pattern={args.pattern}"
+        f"Device: {torch.cuda.get_device_name(device)} | K={args.k} N={args.n} S={args.num_slots} "
+        f"pattern={args.pattern} shared_weight_storage={args.shared_weight_storage}"
     )
     print(
         f"{'T':>5} {'R':>3} | {'PyTorch(us)':>11} {'Triton(us)':>11} {'CuTe PDL=0':>11} {'CuTe PDL=1':>11} | {'vs Torch':>9} {'vs Triton':>10}"
@@ -155,12 +181,22 @@ def main():
     print("-" * 82)
 
     for rank in (16, 32, 64):
-        a_w = (torch.randn((args.num_slots, rank, args.k), device=device) * 0.05).to(
-            torch.bfloat16
-        )
-        b_w = (torch.randn((args.num_slots, args.n, rank), device=device) * 0.05).to(
-            torch.bfloat16
-        )
+        if args.shared_weight_storage:
+            rows = torch.empty(
+                (args.num_slots, rank * (args.k + args.n)),
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            a_w = rows[:, : rank * args.k].view(args.num_slots, rank, args.k)
+            b_w = rows[:, rank * args.k :].view(args.num_slots, args.n, rank)
+            rows.normal_(std=0.05)
+        else:
+            a_w = (
+                torch.randn((args.num_slots, rank, args.k), device=device) * 0.05
+            ).to(torch.bfloat16)
+            b_w = (
+                torch.randn((args.num_slots, args.n, rank), device=device) * 0.05
+            ).to(torch.bfloat16)
         for t in (1, 4, 16, 64, 256, 1024, 4096):
             x = (torch.randn((t, args.k), device=device) * 0.25).to(torch.bfloat16)
             y = torch.zeros((t, args.n), dtype=torch.bfloat16, device=device)
