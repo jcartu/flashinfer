@@ -349,10 +349,25 @@ def _lora_sgmv_add_op(
     scales: torch.Tensor,
     intermediate: torch.Tensor,
     handle: int,
+    blend: bool = False,
 ) -> None:
     from b12x.preparation.types import plan_from_handle, require_prepared
 
     state = require_prepared(plan_from_handle(handle), "gemm.lora_sgmv", x.device)
+    if blend:
+        lanes = _validate_blend_routing(slot_ids, scales, x.shape[0])
+        _check_blend_aliases(y, intermediate, slot_ids, scales)
+        for lane in range(lanes):
+            state.run(
+                x,
+                a_weights,
+                b_weights,
+                y,
+                slot_ids[lane],
+                scales[lane],
+                intermediate=intermediate,
+            )
+        return
     _run_stacked_state(
         state, x, a_weights, b_weights, y, slot_ids, scales, intermediate=intermediate
     )
@@ -368,8 +383,9 @@ def _fake_lora_sgmv_add_op(
     scales: torch.Tensor,
     intermediate: torch.Tensor,
     handle: int,
+    blend: bool = False,
 ) -> None:
-    del x, a_weights, b_weights, y, slot_ids, scales, intermediate, handle
+    del x, a_weights, b_weights, y, slot_ids, scales, intermediate, handle, blend
 
 
 def run(
@@ -594,6 +610,19 @@ def lora_expand_add_sm120(
     return y
 
 
+def _check_plan(plan, b_layout, intermediate):
+    if not isinstance(plan, Plan):
+        raise TypeError(f"gemm.lora_sgmv requires a Plan, got {type(plan).__name__}")
+    if plan.component_id != "gemm.lora_sgmv":
+        raise ValueError(f"plan belongs to {plan.component_id}, not gemm.lora_sgmv")
+    if intermediate is None:
+        raise ValueError("prepared lora_sgmv_add requires caller-provided intermediate")
+    if type(b_layout) is not str or plan.query.b_layout != b_layout:
+        raise ValueError(
+            f"b_layout={b_layout!r} does not match prepared plan b_layout={plan.query.b_layout!r}"
+        )
+
+
 def lora_sgmv_add(
     x: torch.Tensor,
     a_weights: torch.Tensor,
@@ -612,20 +641,7 @@ def lora_sgmv_add(
     (requiring caller-provided ``intermediate`` with zero dynamic allocation).
     """
     if plan is not None:
-        if not isinstance(plan, Plan):
-            raise TypeError(
-                f"gemm.lora_sgmv requires a Plan, got {type(plan).__name__}"
-            )
-        if plan.component_id != "gemm.lora_sgmv":
-            raise ValueError(f"plan belongs to {plan.component_id}, not gemm.lora_sgmv")
-        if intermediate is None:
-            raise ValueError(
-                "prepared lora_sgmv_add requires caller-provided intermediate"
-            )
-        if type(b_layout) is not str or plan.query.b_layout != b_layout:
-            raise ValueError(
-                f"b_layout={b_layout!r} does not match prepared plan b_layout={plan.query.b_layout!r}"
-            )
+        _check_plan(plan, b_layout, intermediate)
         return run(
             x,
             a_weights,
@@ -684,7 +700,111 @@ def lora_sgmv_add(
     return y
 
 
+MAX_BLEND_SLOTS = 8
+
+
+def _validate_blend_routing(
+    slot_ids: torch.Tensor,
+    scales: torch.Tensor,
+    num_tokens: int,
+) -> int:
+    if slot_ids.ndim != 2 or scales.ndim != 2:
+        raise ValueError(
+            f"multi-LoRA blend slot_ids and scales must be 2D [K, T], "
+            f"got slot_ids={tuple(slot_ids.shape)} scales={tuple(scales.shape)}"
+        )
+    if slot_ids.shape != scales.shape:
+        raise ValueError(
+            f"slot_ids shape {tuple(slot_ids.shape)} != scales shape {tuple(scales.shape)}"
+        )
+    k_blend, t_dim = int(slot_ids.shape[0]), int(slot_ids.shape[1])
+    if t_dim != num_tokens:
+        raise ValueError(f"slot_ids token dimension {t_dim} != x.shape[0] {num_tokens}")
+    if k_blend < 1 or k_blend > MAX_BLEND_SLOTS:
+        raise ValueError(
+            f"multi-LoRA blend slots K must be in 1..{MAX_BLEND_SLOTS}, got {k_blend}"
+        )
+    if slot_ids.dtype != torch.int32:
+        raise ValueError(f"slot_ids must have dtype torch.int32, got {slot_ids.dtype}")
+    if scales.dtype != torch.float32:
+        raise ValueError(f"scales must have dtype torch.float32, got {scales.dtype}")
+    if slot_ids.stride(1) != 1 or scales.stride(1) != 1:
+        raise ValueError(
+            "multi-LoRA blend slot_ids and scales must have unit inner stride (contiguous lanes [K, T])"
+        )
+    return k_blend
+
+
+def _check_blend_aliases(y, intermediate, slot_ids, scales):
+    # An earlier lane must not overwrite a later lane's routing before it is read.
+    for writable in (y, intermediate):
+        if _overlaps(writable, slot_ids) or _overlaps(writable, scales):
+            raise ValueError("output and scratch must not overlap blend routing")
+
+
+def lora_sgmv_add_multi(
+    x: torch.Tensor,
+    a_weights: torch.Tensor,
+    b_weights: torch.Tensor,
+    y: torch.Tensor,
+    slot_ids: torch.Tensor,
+    scales: torch.Tensor,
+    *,
+    intermediate: torch.Tensor | None = None,
+    b_layout: str = "nr",
+    plan: Plan | None = None,
+) -> torch.Tensor:
+    """Accumulate a per-token weighted blend of K simultaneous LoRAs on stacked weight pools.
+
+    Expects unit inner stride on ``[K, T]`` routing tensors so every lane slice
+    is a zero-copy contiguous ``[T]`` view with zero allocation during CUDA
+    graph capture when ``plan`` and ``intermediate`` are provided.
+    """
+    if x.ndim != 2 or y.ndim != 2:
+        raise ValueError("x and y must be 2D tensors")
+    k_blend = _validate_blend_routing(slot_ids, scales, int(x.shape[0]))
+    if plan is not None:
+        _check_plan(plan, b_layout, intermediate)
+        torch.ops.b12x.lora_sgmv_add(
+            x,
+            a_weights,
+            b_weights,
+            y,
+            slot_ids,
+            scales,
+            intermediate,
+            plan.handle,
+            True,
+        )
+        return y
+    if intermediate is None:
+        rank = int(a_weights.shape[1])
+        if x.device.type == "cuda":
+            with torch.cuda.device(x.device):
+                if torch.cuda.is_current_stream_capturing():
+                    raise RuntimeError(
+                        "intermediate must be pre-allocated during CUDA graph capture"
+                    )
+        intermediate = torch.empty(
+            (int(x.shape[0]), rank), dtype=torch.float32, device=x.device
+        )
+    _check_blend_aliases(y, intermediate, slot_ids, scales)
+    for k in range(k_blend):
+        lora_sgmv_add(
+            x,
+            a_weights,
+            b_weights,
+            y,
+            slot_ids[k],
+            scales[k],
+            intermediate=intermediate,
+            b_layout=b_layout,
+        )
+    return y
+
+
 __all__ = [
+    "MAX_BLEND_SLOTS",
     "Plan",
     "LoraSgmvQuery",
     "LoraSgmvState",
@@ -695,6 +815,7 @@ __all__ = [
     "lora_shrink_sm120",
     "lora_expand_add_sm120",
     "lora_sgmv_add",
+    "lora_sgmv_add_multi",
     "is_supported",
     "clear_caches",
 ]

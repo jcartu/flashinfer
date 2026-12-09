@@ -741,3 +741,186 @@ def test_zero_tokens_fast_return():
         is y
     )
     assert lora_sgmv.lora_sgmv_add(x, a_w, b_w, y, slot_ids, scales, b_layout="nr") is y
+
+
+def test_lora_sgmv_multi_validation_errors():
+    from b12x.gemm.lora_sgmv import (
+        MAX_BLEND_SLOTS,
+        lora_sgmv_add_multi,
+    )
+
+    x = torch.zeros((4, 64), dtype=torch.bfloat16)
+    y = torch.zeros((4, 64), dtype=torch.bfloat16)
+    a = torch.zeros((2, 16, 64), dtype=torch.bfloat16)
+    b = torch.zeros((2, 64, 16), dtype=torch.bfloat16)
+
+    with pytest.raises(ValueError, match="2D"):
+        lora_sgmv_add_multi(
+            x,
+            a,
+            b,
+            y,
+            torch.zeros((4,), dtype=torch.int32),
+            torch.ones((4,), dtype=torch.float32),
+        )
+    with pytest.raises(ValueError, match="blend slots K"):
+        lora_sgmv_add_multi(
+            x,
+            a,
+            b,
+            y,
+            torch.zeros((0, 4), dtype=torch.int32),
+            torch.ones((0, 4), dtype=torch.float32),
+        )
+    with pytest.raises(ValueError, match="blend slots K"):
+        lora_sgmv_add_multi(
+            x,
+            a,
+            b,
+            y,
+            torch.zeros((MAX_BLEND_SLOTS + 1, 4), dtype=torch.int32),
+            torch.ones((MAX_BLEND_SLOTS + 1, 4), dtype=torch.float32),
+        )
+    with pytest.raises(ValueError, match="token dimension"):
+        lora_sgmv_add_multi(
+            x,
+            a,
+            b,
+            y,
+            torch.zeros((2, 3), dtype=torch.int32),
+            torch.ones((2, 3), dtype=torch.float32),
+        )
+    with pytest.raises(ValueError, match="dtype torch.int32"):
+        lora_sgmv_add_multi(
+            x,
+            a,
+            b,
+            y,
+            torch.zeros((2, 4), dtype=torch.int64),
+            torch.ones((2, 4), dtype=torch.float32),
+        )
+    with pytest.raises(ValueError, match="dtype torch.float32"):
+        lora_sgmv_add_multi(
+            x,
+            a,
+            b,
+            y,
+            torch.zeros((2, 4), dtype=torch.int32),
+            torch.ones((2, 4), dtype=torch.bfloat16),
+        )
+    with pytest.raises(ValueError, match="unit inner stride"):
+        lora_sgmv_add_multi(
+            x,
+            a,
+            b,
+            y,
+            torch.zeros((4, 2), dtype=torch.int32).transpose(0, 1),
+            torch.ones((4, 2), dtype=torch.float32).transpose(0, 1),
+        )
+    # The second lane overlaps writable scratch, although the first lane does not.
+    scratch = torch.zeros((4, 16))
+    routing = torch.zeros((2, scratch.numel()))
+    with pytest.raises(ValueError, match="must not overlap blend routing"):
+        lora_sgmv_add_multi(
+            x,
+            a,
+            b,
+            y,
+            torch.zeros((2, 4), dtype=torch.int32),
+            routing[:, :4],
+            intermediate=routing[1].view_as(scratch),
+        )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("k_blend", [1, 2, 3, 4])
+def test_lora_sgmv_strided_multi_matches_reference(k_blend: int):
+    from b12x.gemm.lora_sgmv import (
+        is_supported,
+        lora_sgmv_add_multi,
+    )
+
+    if not is_supported():
+        pytest.skip("SM120 required")
+    torch.manual_seed(1234 + k_blend)
+    device = torch.device("cuda")
+    t, k_dim, n_dim, rank, num_slots = 17, 256, 384, 16, 4
+    x = torch.randn((t, k_dim), dtype=torch.bfloat16, device=device) * 0.5
+    y0 = torch.randn((t, n_dim), dtype=torch.bfloat16, device=device) * 0.5
+    a = (
+        torch.randn((num_slots, rank, k_dim), dtype=torch.bfloat16, device=device)
+        * 0.25
+    )
+    b = (
+        torch.randn((num_slots, rank, n_dim), dtype=torch.bfloat16, device=device)
+        * 0.25
+    )
+    _, av, bv = _interleaved_weights(a, b)
+    slots_kt = torch.randint(
+        -1, num_slots, (k_blend, t + 2), dtype=torch.int32, device=device
+    )[:, 1:-1]
+    scales_kt = torch.empty((k_blend, t + 2), device=device).uniform_(-1.5, 1.5)[
+        :, 1:-1
+    ]
+    y_ref = y0
+    for ids, scales in zip(slots_kt, scales_kt, strict=True):
+        y_ref = _reference_lora_add(x, a, b, y_ref, ids, scales, b_layout="rn")
+
+    y_out = y0.clone()
+    intermediate = torch.empty((t, rank), dtype=torch.float32, device=device)
+    lora_sgmv_add_multi(
+        x,
+        av,
+        bv,
+        y_out,
+        slots_kt,
+        scales_kt,
+        b_layout="rn",
+        intermediate=intermediate,
+    )
+    torch.testing.assert_close(y_out.float(), y_ref.float(), atol=5e-2, rtol=5e-2)
+
+    query = lora_sgmv.query_from_call(x, av, bv, y_out, b_layout="rn")
+    planned = lora_sgmv.plan(query, device=device)
+    with PreparationSession(device=device, compile_workers=1) as session:
+        session.prepare(
+            (
+                planned.request(
+                    name="blend",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(
+                            x[:1],
+                            av,
+                            bv,
+                            y_out[:1],
+                            slots_kt[0, :1],
+                            scales_kt[0, :1],
+                            intermediate=intermediate,
+                        ),
+                        output=y_out,
+                    ),
+                ),
+            )
+        )
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            lora_sgmv_add_multi(
+                x,
+                av,
+                bv,
+                y_out,
+                slots_kt,
+                scales_kt,
+                intermediate=intermediate,
+                b_layout="rn",
+                plan=planned,
+            )
+        session.freeze()
+        for _ in range(2):
+            y_out.copy_(y0)
+            graph.replay()
+            torch.testing.assert_close(
+                y_out.float(), y_ref.float(), atol=5e-2, rtol=5e-2
+            )
+            slots_kt.fill_(-1)
+            y_ref = y0
