@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import operator
-
 import torch
 
 from b12x._lib.gating import has_cutlass_dsl
@@ -52,20 +50,38 @@ def clear_caches() -> None:
     clear_kernel_caches()
 
 
-def _overlaps(left: torch.Tensor, right: torch.Tensor) -> bool:
-    if left.device != right.device or left.numel() == 0 or right.numel() == 0:
+def _overlaps(buffer: torch.Tensor, tensor: torch.Tensor) -> bool:
+    """Intersect a contiguous buffer with contiguous rows separated by a stride."""
+    if buffer.device != tensor.device or not buffer.numel() or not tensor.numel():
         return False
-    l_start = left.data_ptr()
-    r_start = right.data_ptr()
-    l_end = l_start + left.nbytes
-    r_end = r_start + right.nbytes
-    return l_start < r_end and r_start < l_end
+    start = buffer.data_ptr() - tensor.data_ptr()
+    end = start + buffer.nbytes
+    if tensor.is_contiguous():
+        return start < tensor.nbytes and end > 0
+    rows = tensor.shape[0]
+    width = tensor.nbytes // rows
+    step = tensor.stride(0) * tensor.element_size()
+    if step == 0:
+        return start < width and end > 0
+    # First row whose exclusive end is beyond the buffer start.
+    first = max(0, (start - width) // step + 1)
+    return first < rows and first * step < end
 
 
-def _strict_int(name: str, value) -> int:
-    if isinstance(value, bool):
-        raise TypeError(f"{name} must be an integer, not bool")
-    return operator.index(value)
+def _validate_weight_layout(weights: torch.Tensor, device: torch.device) -> None:
+    rows, cols = weights.shape[1:]
+    stride = weights.stride(0)
+    if weights.device != device:
+        raise ValueError(f"weights must reside on {device}")
+    if weights.stride()[1:] != (cols, 1) or stride < rows * cols:
+        raise ValueError(
+            "weights must contain non-overlapping contiguous slot matrices"
+        )
+    step = stride * weights.element_size()
+    if step > _MAX_SLOT_STRIDE_BYTES or step % 4 or weights.data_ptr() % 4:
+        raise ValueError(
+            "weight base and slot stride must be 4-byte aligned and within bounds"
+        )
 
 
 def _validate_common(
@@ -160,12 +176,8 @@ def _validate_stacked(
         raise ValueError("a_weights and b_weights must be 3D tensors")
     if a_weights.dtype != torch.bfloat16 or b_weights.dtype != torch.bfloat16:
         raise TypeError("a_weights and b_weights must be bfloat16")
-    if a_weights.device != device or b_weights.device != device:
-        raise ValueError(
-            "a_weights and b_weights must reside on the same CUDA device as x"
-        )
-    if not a_weights.is_contiguous() or not b_weights.is_contiguous():
-        raise ValueError("a_weights and b_weights must be contiguous")
+    _validate_weight_layout(a_weights, device)
+    _validate_weight_layout(b_weights, device)
     validate_geometry(
         in_features=k_dim, out_features=n_dim, rank=rank, b_layout=b_layout
     )
@@ -185,8 +197,6 @@ def _validate_stacked(
             f"b_weights for b_layout={b_layout!r} must have shape (S, {expected_b[0]}, {expected_b[1]}), "
             f"got {tuple(b_weights.shape)}"
         )
-    if a_weights.data_ptr() % 4 != 0 or b_weights.data_ptr() % 4 != 0:
-        raise ValueError("a_weights and b_weights must be at least 4-byte aligned")
     for mut_name, mut in (("y", y), ("intermediate", intermediate)):
         for w_name, w in (("a_weights", a_weights), ("b_weights", b_weights)):
             if _overlaps(mut, w):
@@ -200,69 +210,6 @@ def _validate_stacked(
         int(b_weights.data_ptr()),
         int(b_weights.stride(0) * 2),
     )
-
-
-def _validate_slab(
-    pool: torch.Tensor,
-    *,
-    device: torch.device,
-    num_slots: int,
-    slot_stride_bytes: int,
-    a_offset_bytes: int,
-    b_offset_bytes: int,
-    k_dim: int,
-    n_dim: int,
-    rank: int,
-    b_layout: str,
-    y: torch.Tensor,
-    intermediate: torch.Tensor,
-) -> tuple[int, int, int, int]:
-    validate_geometry(
-        in_features=k_dim, out_features=n_dim, rank=rank, b_layout=b_layout
-    )
-    if pool.dtype != torch.uint8 or pool.device != device or not pool.is_contiguous():
-        raise ValueError(
-            "pool must be a contiguous uint8 CUDA tensor on the same device as x"
-        )
-    num_slots = _strict_int("num_slots", num_slots)
-    slot_stride_bytes = _strict_int("slot_stride_bytes", slot_stride_bytes)
-    a_offset_bytes = _strict_int("a_offset_bytes", a_offset_bytes)
-    b_offset_bytes = _strict_int("b_offset_bytes", b_offset_bytes)
-    if not (0 < num_slots <= _MAX_SLOTS):
-        raise ValueError(f"num_slots must be in [1, {_MAX_SLOTS}], got {num_slots}")
-    bytes_a = rank * k_dim * 2
-    bytes_b = rank * n_dim * 2
-    if (
-        a_offset_bytes < 0
-        or b_offset_bytes < 0
-        or slot_stride_bytes <= 0
-        or slot_stride_bytes > _MAX_SLOT_STRIDE_BYTES
-    ):
-        raise ValueError(
-            f"slab offsets must be nonnegative and slot_stride_bytes in [1, {_MAX_SLOT_STRIDE_BYTES}]"
-        )
-    if a_offset_bytes % 4 != 0 or b_offset_bytes % 4 != 0 or slot_stride_bytes % 4 != 0:
-        raise ValueError("slab offsets and slot_stride_bytes must be 4-byte aligned")
-    if pool.data_ptr() % 4 != 0:
-        raise ValueError("pool base pointer must be at least 4-byte aligned")
-    if a_offset_bytes + bytes_a > slot_stride_bytes:
-        raise ValueError("A matrix region exceeds slot_stride_bytes")
-    if b_offset_bytes + bytes_b > slot_stride_bytes:
-        raise ValueError("B matrix region exceeds slot_stride_bytes")
-    required_bytes = (num_slots - 1) * slot_stride_bytes + max(
-        a_offset_bytes + bytes_a, b_offset_bytes + bytes_b
-    )
-    if pool.nbytes < required_bytes:
-        raise ValueError(
-            f"pool nbytes ({pool.nbytes}) is smaller than required ({required_bytes})"
-        )
-    for mut_name, mut in (("y", y), ("intermediate", intermediate)):
-        if _overlaps(mut, pool):
-            raise ValueError(
-                f"mutable buffer {mut_name} must not overlap read-only pool"
-            )
-    base = int(pool.data_ptr())
-    return base + a_offset_bytes, base + b_offset_bytes, num_slots, slot_stride_bytes
 
 
 def query_from_call(
@@ -281,26 +228,6 @@ def query_from_call(
         in_features=int(x.shape[1]),
         out_features=int(y.shape[1]),
         rank=int(a_weights.shape[1]),
-        max_tokens=int(x.shape[0] if max_tokens is None else max_tokens),
-        b_layout=b_layout,
-    )
-
-
-def query_from_slab_call(
-    x: torch.Tensor,
-    y: torch.Tensor,
-    *,
-    rank: int,
-    max_tokens: int | None = None,
-    b_layout: str = "rn",
-) -> LoraSgmvQuery:
-    """Build a :class:`LoraSgmvQuery` for flat byte-addressed ``DEVICE_POOL`` slabs."""
-    if x.ndim != 2 or y.ndim != 2:
-        raise ValueError("query_from_slab_call expects 2D x and y tensors")
-    return LoraSgmvQuery(
-        in_features=int(x.shape[1]),
-        out_features=int(y.shape[1]),
-        rank=int(rank),
         max_tokens=int(x.shape[0] if max_tokens is None else max_tokens),
         b_layout=b_layout,
     )
@@ -412,69 +339,6 @@ def _run_stacked_state(
     )
 
 
-def _run_slab_state(
-    state: LoraSgmvState,
-    x: torch.Tensor,
-    pool: torch.Tensor,
-    y: torch.Tensor,
-    slot_ids: torch.Tensor,
-    scales: torch.Tensor,
-    *,
-    num_slots: int,
-    slot_stride_bytes: int,
-    a_offset_bytes: int,
-    b_offset_bytes: int,
-    intermediate: torch.Tensor,
-) -> torch.Tensor:
-    q = state.query
-    if x.device.type != "cuda" or x.device.index != state.device_ordinal:
-        raise ValueError(
-            f"prepared lora_sgmv state targets cuda:{state.device_ordinal}, got {x.device}"
-        )
-    t = _validate_common(
-        x,
-        y,
-        slot_ids,
-        scales,
-        intermediate,
-        k_dim=q.in_features,
-        n_dim=q.out_features,
-        rank=q.rank,
-    )
-    if t > q.max_tokens:
-        raise ValueError(
-            f"runtime num_tokens ({t}) exceeds prepared max_tokens ({q.max_tokens})"
-        )
-    a_ptr, b_ptr, v_slots, v_stride = _validate_slab(
-        pool,
-        device=x.device,
-        num_slots=num_slots,
-        slot_stride_bytes=slot_stride_bytes,
-        a_offset_bytes=a_offset_bytes,
-        b_offset_bytes=b_offset_bytes,
-        k_dim=q.in_features,
-        n_dim=q.out_features,
-        rank=q.rank,
-        b_layout=q.b_layout,
-        y=y,
-        intermediate=intermediate,
-    )
-    return _dispatch_pair(
-        state,
-        x=x,
-        y=y,
-        slot_ids=slot_ids,
-        scales=scales,
-        intermediate=intermediate,
-        a_base_ptr=a_ptr,
-        a_slot_stride_bytes=v_stride,
-        b_base_ptr=b_ptr,
-        b_slot_stride_bytes=v_stride,
-        num_tokens=t,
-        num_slots=v_slots,
-    )
-
-
 @torch.library.custom_op("b12x::lora_sgmv_add", mutates_args=("y", "intermediate"))
 def _lora_sgmv_add_op(
     x: torch.Tensor,
@@ -508,67 +372,6 @@ def _fake_lora_sgmv_add_op(
     del x, a_weights, b_weights, y, slot_ids, scales, intermediate, handle
 
 
-@torch.library.custom_op("b12x::lora_sgmv_add_slab", mutates_args=("y", "intermediate"))
-def _lora_sgmv_add_slab_op(
-    x: torch.Tensor,
-    pool: torch.Tensor,
-    y: torch.Tensor,
-    slot_ids: torch.Tensor,
-    scales: torch.Tensor,
-    intermediate: torch.Tensor,
-    num_slots: int,
-    slot_stride_bytes: int,
-    a_offset_bytes: int,
-    b_offset_bytes: int,
-    handle: int,
-) -> None:
-    from b12x.preparation.types import plan_from_handle, require_prepared
-
-    state = require_prepared(plan_from_handle(handle), "gemm.lora_sgmv", x.device)
-    _run_slab_state(
-        state,
-        x,
-        pool,
-        y,
-        slot_ids,
-        scales,
-        num_slots=num_slots,
-        slot_stride_bytes=slot_stride_bytes,
-        a_offset_bytes=a_offset_bytes,
-        b_offset_bytes=b_offset_bytes,
-        intermediate=intermediate,
-    )
-
-
-@_lora_sgmv_add_slab_op.register_fake
-def _fake_lora_sgmv_add_slab_op(
-    x: torch.Tensor,
-    pool: torch.Tensor,
-    y: torch.Tensor,
-    slot_ids: torch.Tensor,
-    scales: torch.Tensor,
-    intermediate: torch.Tensor,
-    num_slots: int,
-    slot_stride_bytes: int,
-    a_offset_bytes: int,
-    b_offset_bytes: int,
-    handle: int,
-) -> None:
-    del (
-        x,
-        pool,
-        y,
-        slot_ids,
-        scales,
-        intermediate,
-        num_slots,
-        slot_stride_bytes,
-        a_offset_bytes,
-        b_offset_bytes,
-        handle,
-    )
-
-
 def run(
     x: torch.Tensor,
     a_weights: torch.Tensor,
@@ -583,37 +386,6 @@ def run(
     """Execute prepared two-stage PDL-chained multi-LoRA SGMV on stacked pools."""
     torch.ops.b12x.lora_sgmv_add(
         x, a_weights, b_weights, y, slot_ids, scales, intermediate, plan.handle
-    )
-    return y
-
-
-def run_slab(
-    x: torch.Tensor,
-    pool: torch.Tensor,
-    y: torch.Tensor,
-    slot_ids: torch.Tensor,
-    scales: torch.Tensor,
-    *,
-    num_slots: int,
-    slot_stride_bytes: int,
-    a_offset_bytes: int,
-    b_offset_bytes: int,
-    intermediate: torch.Tensor,
-    plan: Plan,
-) -> torch.Tensor:
-    """Execute prepared two-stage PDL-chained multi-LoRA SGMV on a flat DEVICE_POOL slab."""
-    torch.ops.b12x.lora_sgmv_add_slab(
-        x,
-        pool,
-        y,
-        slot_ids,
-        scales,
-        intermediate,
-        _strict_int("num_slots", num_slots),
-        _strict_int("slot_stride_bytes", slot_stride_bytes),
-        _strict_int("a_offset_bytes", a_offset_bytes),
-        _strict_int("b_offset_bytes", b_offset_bytes),
-        plan.handle,
     )
     return y
 
@@ -673,7 +445,8 @@ def lora_shrink_sm120(
     dev = x.device
     if dev.type != "cuda":
         raise ValueError("lora_shrink_sm120 tensors must reside on CUDA")
-    for tensor in (x, a_weights, slot_ids, scales, out):
+    _validate_weight_layout(a_weights, dev)
+    for tensor in (x, slot_ids, scales, out):
         if (
             tensor.device != dev
             or not tensor.is_contiguous()
@@ -768,7 +541,8 @@ def lora_expand_add_sm120(
     dev = y.device
     if dev.type != "cuda":
         raise ValueError("lora_expand_add_sm120 tensors must reside on CUDA")
-    for tensor in (intermediate, b_weights, y, slot_ids, scales):
+    _validate_weight_layout(b_weights, dev)
+    for tensor in (intermediate, y, slot_ids, scales):
         if (
             tensor.device != dev
             or not tensor.is_contiguous()
@@ -910,149 +684,6 @@ def lora_sgmv_add(
     return y
 
 
-def lora_sgmv_add_slab(
-    x: torch.Tensor,
-    pool: torch.Tensor,
-    y: torch.Tensor,
-    slot_ids: torch.Tensor,
-    scales: torch.Tensor,
-    *,
-    num_slots: int,
-    slot_stride_bytes: int,
-    a_offset_bytes: int,
-    b_offset_bytes: int,
-    rank: int,
-    b_layout: str = "rn",
-    intermediate: torch.Tensor | None = None,
-    plan: Plan | None = None,
-) -> torch.Tensor:
-    """Convenience entry point for two-stage PDL-chained multi-LoRA SGMV on DEVICE_POOL slabs."""
-    rank = _strict_int("rank", rank)
-    if plan is not None:
-        if not isinstance(plan, Plan):
-            raise TypeError(
-                f"gemm.lora_sgmv requires a Plan, got {type(plan).__name__}"
-            )
-        if plan.component_id != "gemm.lora_sgmv":
-            raise ValueError(f"plan belongs to {plan.component_id}, not gemm.lora_sgmv")
-        if intermediate is None:
-            raise ValueError(
-                "prepared lora_sgmv_add_slab requires caller-provided intermediate"
-            )
-        if type(b_layout) is not str or plan.query.b_layout != b_layout:
-            raise ValueError(
-                f"b_layout={b_layout!r} does not match prepared plan b_layout={plan.query.b_layout!r}"
-            )
-        if plan.query.rank != rank:
-            raise ValueError(
-                f"rank={rank} does not match prepared plan rank={plan.query.rank}"
-            )
-        return run_slab(
-            x,
-            pool,
-            y,
-            slot_ids,
-            scales,
-            num_slots=num_slots,
-            slot_stride_bytes=slot_stride_bytes,
-            a_offset_bytes=a_offset_bytes,
-            b_offset_bytes=b_offset_bytes,
-            intermediate=intermediate,
-            plan=plan,
-        )
-    if x.ndim != 2 or y.ndim != 2:
-        raise ValueError("x and y must be 2D tensors")
-    if x.device.type != "cuda":
-        raise ValueError("lora_sgmv tensors must reside on CUDA")
-    t, k_dim, n_dim = int(x.shape[0]), int(x.shape[1]), int(y.shape[1])
-    if t > _MAX_TOKENS:
-        raise ValueError(f"num_tokens ({t}) exceeds maximum supported {_MAX_TOKENS}")
-    validate_geometry(
-        in_features=k_dim, out_features=n_dim, rank=rank, b_layout=b_layout
-    )
-    if intermediate is None:
-        with torch.cuda.device(x.device):
-            if torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "intermediate must be pre-allocated during CUDA graph capture"
-                )
-        intermediate = torch.empty((t, rank), dtype=torch.float32, device=x.device)
-    _validate_common(
-        x, y, slot_ids, scales, intermediate, k_dim=k_dim, n_dim=n_dim, rank=rank
-    )
-    a_ptr, b_ptr, v_slots, v_stride = _validate_slab(
-        pool,
-        device=x.device,
-        num_slots=num_slots,
-        slot_stride_bytes=slot_stride_bytes,
-        a_offset_bytes=a_offset_bytes,
-        b_offset_bytes=b_offset_bytes,
-        k_dim=k_dim,
-        n_dim=n_dim,
-        rank=rank,
-        b_layout=b_layout,
-        y=y,
-        intermediate=intermediate,
-    )
-    if t == 0:
-        return y
-    from ._kernels import (
-        compile_expand_decode,
-        compile_expand_sgmv,
-        compile_shrink_decode,
-        compile_shrink_sgmv,
-    )
-
-    use_pdl = pdl_enabled(x.device.index)
-    dev = x.device
-    with torch.cuda.device(dev):
-        if use_decode_shrink(t, rank):
-            s_fn = compile_shrink_decode(
-                k_dim=k_dim, rank=rank, device_index=dev.index, use_pdl=use_pdl
-            )
-        else:
-            s_fn = compile_shrink_sgmv(
-                k_dim=k_dim, rank=rank, device_index=dev.index, use_pdl=use_pdl
-            )
-        if use_decode_expand(t):
-            e_fn = compile_expand_decode(
-                n_dim=n_dim,
-                rank=rank,
-                b_layout=b_layout,
-                device_index=dev.index,
-                use_pdl=use_pdl,
-            )
-        else:
-            e_fn = compile_expand_sgmv(
-                n_dim=n_dim,
-                rank=rank,
-                b_layout=b_layout,
-                device_index=dev.index,
-                use_pdl=use_pdl,
-            )
-        s_fn(
-            x.data_ptr(),
-            a_ptr,
-            v_stride,
-            intermediate.data_ptr(),
-            slot_ids.data_ptr(),
-            scales.data_ptr(),
-            t,
-            v_slots,
-        )
-        e_fn(
-            intermediate.data_ptr(),
-            b_ptr,
-            v_stride,
-            y.data_ptr(),
-            slot_ids.data_ptr(),
-            scales.data_ptr(),
-            t,
-            v_slots,
-        )
-    return y
-
-
 __all__ = [
     "Plan",
     "LoraSgmvQuery",
@@ -1060,13 +691,10 @@ __all__ = [
     "TUNING",
     "plan",
     "query_from_call",
-    "query_from_slab_call",
     "run",
-    "run_slab",
     "lora_shrink_sm120",
     "lora_expand_add_sm120",
     "lora_sgmv_add",
-    "lora_sgmv_add_slab",
     "is_supported",
     "clear_caches",
 ]

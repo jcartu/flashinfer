@@ -1,4 +1,4 @@
-"""Unit, numerical parity, CUDA-graph, PDL, and DEVICE_POOL slab tests for b12x.gemm.lora_sgmv."""
+"""Numerical parity, strided weight storage, CUDA-graph and PDL tests for LoRA SGMV."""
 
 from __future__ import annotations
 
@@ -39,29 +39,15 @@ def _reference_lora_add(
     return out
 
 
-def _pack_device_pool(
-    a_weights: torch.Tensor,
-    b_weights: torch.Tensor,
-    *,
-    align: int = 256,
-) -> tuple[torch.Tensor, int, int, int]:
-    """Pack [S, R, K] and [S, ..., ...] into a flat uint8 DEVICE_POOL slab."""
-    s = a_weights.shape[0]
-    bytes_a = a_weights[0].numel() * 2
-    bytes_b = b_weights[0].numel() * 2
-    off_a = align
-    off_b = ((off_a + bytes_a + align - 1) // align) * align
-    slot_stride = ((off_b + bytes_b + 4095) // 4096) * 4096
-    pool = torch.zeros((s * slot_stride,), dtype=torch.uint8, device=a_weights.device)
-    for idx in range(s):
-        base = idx * slot_stride
-        pool[base + off_a : base + off_a + bytes_a].copy_(
-            a_weights[idx].contiguous().view(torch.uint8).reshape(-1)
-        )
-        pool[base + off_b : base + off_b + bytes_b].copy_(
-            b_weights[idx].contiguous().view(torch.uint8).reshape(-1)
-        )
-    return pool, slot_stride, off_a, off_b
+def _interleaved_weights(a, b):
+    slots = a.size(0)
+    na, nb = a[0].numel(), b[0].numel()
+    owner = a.new_empty((slots, na + nb + 6))
+    av = owner[:, 2 : 2 + na].view_as(a)
+    bv = owner[:, 4 + na : 4 + na + nb].view_as(b)
+    av.copy_(a)
+    bv.copy_(b)
+    return owner, av, bv
 
 
 def test_catalog_and_query_validation():
@@ -199,7 +185,7 @@ def test_heterogeneous_stacked_parity_and_base_skip(rank, num_tokens, b_layout):
 @pytest.mark.parametrize("num_tokens", [1, 7, 17, 128, 1024])
 @pytest.mark.parametrize("b_layout", ["rn", "nr"])
 @torch.no_grad()
-def test_device_pool_slab_and_cuda_graph_replay(num_tokens, b_layout):
+def test_strided_weights_cuda_graph_replay(num_tokens, b_layout):
     device = torch.device("cuda")
     rng = torch.Generator(device=device).manual_seed(4242 + num_tokens)
     k_dim, n_dim, rank, num_slots = 1024, 1536, 32, 4
@@ -212,7 +198,7 @@ def test_device_pool_slab_and_cuda_graph_replay(num_tokens, b_layout):
     ).to(torch.bfloat16)
     b_shape = (num_slots, n_dim, rank) if b_layout == "nr" else (num_slots, rank, n_dim)
     b_w = (torch.randn(b_shape, device=device, generator=rng) * 0.08).to(torch.bfloat16)
-    pool, slot_stride, off_a, off_b = _pack_device_pool(a_w, b_w)
+    owner, av, bv = _interleaved_weights(a_w, b_w)
 
     y_base = (torch.randn((num_tokens, n_dim), device=device, generator=rng) * 0.5).to(
         torch.bfloat16
@@ -227,8 +213,8 @@ def test_device_pool_slab_and_cuda_graph_replay(num_tokens, b_layout):
         torch.full((num_tokens,), 0.75, dtype=torch.float32, device=device),
     )
 
-    query = lora_sgmv.query_from_slab_call(
-        x, y, rank=rank, max_tokens=num_tokens, b_layout=b_layout
+    query = lora_sgmv.query_from_call(
+        x, av, bv, y, max_tokens=num_tokens, b_layout=b_layout
     )
     planned = lora_sgmv.plan(query, device=device)
     (scratch_spec,) = planned.memory_requirements().scratch
@@ -241,18 +227,15 @@ def test_device_pool_slab_and_cuda_graph_replay(num_tokens, b_layout):
         sess.prepare(
             (
                 planned.request(
-                    name=f"slab_{num_tokens}_{b_layout}",
+                    name=f"strided_{num_tokens}_{b_layout}",
                     prepare_call=lambda st: PreparedCall(
-                        run=lambda: st.run_slab(
+                        run=lambda: st.run(
                             x[:1],
-                            pool,
+                            av,
+                            bv,
                             y[:1],
                             slot_ids[:1],
                             scales[:1],
-                            num_slots=num_slots,
-                            slot_stride_bytes=slot_stride,
-                            a_offset_bytes=off_a,
-                            b_offset_bytes=off_b,
                             intermediate=intermediate,
                         ),
                         output=y,
@@ -264,16 +247,13 @@ def test_device_pool_slab_and_cuda_graph_replay(num_tokens, b_layout):
         y.copy_(y_base)
         graph = torch.cuda.CUDAGraph()
         with sess.capture(), torch.cuda.graph(graph):
-            lora_sgmv.run_slab(
+            lora_sgmv.run(
                 x,
-                pool,
+                av,
+                bv,
                 y,
                 slot_ids,
                 scales,
-                num_slots=num_slots,
-                slot_stride_bytes=slot_stride,
-                a_offset_bytes=off_a,
-                b_offset_bytes=off_b,
                 intermediate=intermediate,
                 plan=planned,
             )
@@ -296,6 +276,11 @@ def test_device_pool_slab_and_cuda_graph_replay(num_tokens, b_layout):
         assert torch.equal(y, y_base)
 
         # Replay 3: mutate slot_ids in-place to a single homogeneous adapter (slot 2)
+        # Updating the backing storage must reach the original graph without repacking.
+        owner[2, 2 : 2 + a_w[2].numel()].neg_()
+        owner[2, 4 + a_w[2].numel() : 4 + a_w[2].numel() + b_w[2].numel()].mul_(2)
+        a_w[2].neg_()
+        b_w[2].mul_(2)
         slot_ids.fill_(2)
         scales.fill_(1.25)
         y.copy_(y_base)
@@ -402,24 +387,6 @@ def test_validation_rejects_aliasing_and_capture_alloc():
             lora_sgmv.lora_sgmv_add(
                 x, a_w, b_w, y, slot_ids, scales, intermediate=None, b_layout="nr"
             )
-    pool = torch.zeros((s * 8192,), device=device, dtype=torch.uint8)
-    g2 = torch.cuda.CUDAGraph()
-    with pytest.raises(RuntimeError, match="pre-allocated during CUDA graph capture"):
-        with torch.cuda.graph(g2):
-            lora_sgmv.lora_sgmv_add_slab(
-                x,
-                pool,
-                y,
-                slot_ids,
-                scales,
-                num_slots=s,
-                slot_stride_bytes=8192,
-                a_offset_bytes=0,
-                b_offset_bytes=2048,
-                rank=rank,
-                b_layout="rn",
-                intermediate=None,
-            )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -427,23 +394,18 @@ def test_validation_rejects_aliasing_and_capture_alloc():
 def test_council_r1_contract_guards_and_dispatch_boundary_consistency():
     device = torch.device("cuda")
 
-    # 1. Unprepared slab API rejects odd N and invalid b_layout
-    pool = torch.zeros((4096,), dtype=torch.uint8, device=device)
+    # Unprepared calls reject odd N and invalid b_layout.
     slot_ids = torch.zeros((1,), dtype=torch.int32, device=device)
     scales = torch.ones((1,), dtype=torch.float32, device=device)
     inter = torch.zeros((1, 8), dtype=torch.float32, device=device)
     with pytest.raises(ValueError, match="out_features"):
-        lora_sgmv.lora_sgmv_add_slab(
+        lora_sgmv.lora_sgmv_add(
             torch.zeros((1, 8), dtype=torch.bfloat16, device=device),
-            pool,
+            torch.zeros((1, 8, 8), dtype=torch.bfloat16, device=device),
+            torch.zeros((1, 8, 1), dtype=torch.bfloat16, device=device),
             torch.zeros((1, 1), dtype=torch.bfloat16, device=device),
             slot_ids,
             scales,
-            num_slots=1,
-            slot_stride_bytes=4096,
-            a_offset_bytes=0,
-            b_offset_bytes=256,
-            rank=8,
             b_layout="rn",
             intermediate=inter,
         )
@@ -594,137 +556,64 @@ def test_is_supported_does_not_import_cutlass_when_unavailable():
     assert res.returncode == 0, res.stdout + res.stderr
 
 
-def test_slab_validation_normalizes_index_scalars_against_wraparound():
-    class _FixedInt64:
-        def __init__(self, v: int):
-            self._v = int(v)
+@pytest.mark.parametrize("writable", ["y", "intermediate"])
+def test_strided_weight_aliases(writable):
+    from b12x.gemm.lora_sgmv.api import _validate_stacked
 
-        def __index__(self) -> int:
-            return self._v
+    # Each row contains A, B and a gap large enough for either mutable buffer.
+    owner = torch.empty((3, 256), dtype=torch.bfloat16)
+    a = owner[:, 8:72].view(3, 8, 8)
+    b = owner[:, 72:136].view(3, 8, 8)
+    buffers = {
+        "y": owner[1, 136:144],
+        "intermediate": owner[1, 144:160].view(torch.float32),
+    }
 
-        def __rmul__(self, other):
-            return -1
-
-        def __mul__(self, other):
-            return -1
-
-    from b12x.gemm.lora_sgmv.api import _validate_slab
-
-    pool = torch.zeros((4096,), dtype=torch.uint8)
-    y = torch.zeros((1, 8), dtype=torch.bfloat16)
-    inter = torch.zeros((1, 8), dtype=torch.float32)
-    with pytest.raises(ValueError, match="smaller than required"):
-        _validate_slab(
-            pool,
-            device=pool.device,
-            num_slots=2,
-            slot_stride_bytes=_FixedInt64(1 << 61),
-            a_offset_bytes=0,
-            b_offset_bytes=256,
+    def validate(a, b):
+        return _validate_stacked(
+            a,
+            b,
+            device=owner.device,
             k_dim=8,
             n_dim=8,
             rank=8,
             b_layout="rn",
-            y=y,
-            intermediate=inter,
+            **buffers,
         )
 
-    class _DivergentInt:
-        def __index__(self) -> int:
-            return 4096
+    assert validate(a, b) == (3, a.data_ptr(), 512, b.data_ptr(), 512)
+    assert validate(a, a)[1] == a.data_ptr()  # read-only alias is intentional
+    for offset in (8, 72, 134):
+        overlap = owner[-1, offset : offset + 8]
+        buffers[writable] = overlap if writable == "y" else overlap.view(torch.float32)
+        with pytest.raises(ValueError, match=f"{writable} must not overlap"):
+            validate(a, b)
 
-        def __int__(self) -> int:
-            return 1 << 40
 
-    a_ptr, b_ptr, v_slots, v_stride = _validate_slab(
-        pool,
-        device=pool.device,
-        num_slots=1,
-        slot_stride_bytes=_DivergentInt(),
-        a_offset_bytes=0,
-        b_offset_bytes=256,
-        k_dim=8,
-        n_dim=8,
-        rank=8,
-        b_layout="rn",
-        y=y,
-        intermediate=inter,
-    )
-    assert (a_ptr - pool.data_ptr(), b_ptr - pool.data_ptr(), v_slots, v_stride) == (
-        0,
-        256,
-        1,
-        4096,
-    )
-    with pytest.raises(TypeError, match="not bool"):
-        lora_sgmv.run_slab(
-            y,
-            pool,
-            y,
-            torch.zeros((1,), dtype=torch.int32),
-            torch.ones((1,), dtype=torch.float32),
-            num_slots=True,
-            slot_stride_bytes=4096,
-            a_offset_bytes=0,
-            b_offset_bytes=256,
-            intermediate=inter,
-            plan=None,
-        )
-    with pytest.raises(TypeError):
-        lora_sgmv.run_slab(
-            y,
-            pool,
-            y,
-            torch.zeros((1,), dtype=torch.int32),
-            torch.ones((1,), dtype=torch.float32),
-            num_slots=1,
-            slot_stride_bytes=256.5,
-            a_offset_bytes=0,
-            b_offset_bytes=256,
-            intermediate=inter,
-            plan=None,
-        )
+@pytest.mark.parametrize(
+    "strides,offset",
+    [
+        ((128, 1, 8), 0),
+        ((62, 8, 1), 0),
+        ((65, 8, 1), 0),
+        ((128, 8, 1), 1),
+        ((1 << 62, 8, 1), 0),
+    ],
+)
+def test_invalid_weight_layout(strides, offset):
+    from b12x.gemm.lora_sgmv.api import _validate_weight_layout
 
-    class _CountingRank:
-        def __init__(self) -> None:
-            self.calls = 0
+    backing = torch.empty(256, dtype=torch.bfloat16)
+    w = backing.as_strided((1, 8, 8), strides, offset)
+    with pytest.raises(ValueError):
+        _validate_weight_layout(w, backing.device)
 
-        def __index__(self) -> int:
-            self.calls += 1
-            return 8 if self.calls == 1 else 16
 
-    counting_rank = _CountingRank()
-    with pytest.raises(ValueError, match="CUDA"):
-        lora_sgmv.lora_sgmv_add_slab(
-            y,
-            pool,
-            y,
-            torch.zeros((1,), dtype=torch.int32),
-            torch.ones((1,), dtype=torch.float32),
-            num_slots=1,
-            slot_stride_bytes=4096,
-            a_offset_bytes=0,
-            b_offset_bytes=256,
-            rank=counting_rank,
-            intermediate=inter,
-        )
-    assert counting_rank.calls == 1
-    with pytest.raises(TypeError, match="not bool"):
-        lora_sgmv.lora_sgmv_add_slab(
-            y,
-            pool,
-            y,
-            torch.zeros((1,), dtype=torch.int32),
-            torch.ones((1,), dtype=torch.float32),
-            num_slots=1,
-            slot_stride_bytes=4096,
-            a_offset_bytes=0,
-            b_offset_bytes=256,
-            rank=True,
-            intermediate=inter,
-        )
-
+def test_layout_requires_plain_string():
     from enum import Enum
+
+    inter = torch.zeros((1, 8), dtype=torch.float32)
+    y = torch.zeros((1, 8), dtype=torch.bfloat16)
 
     class _StrEnumLayout(str, Enum):
         NR = "nr"
@@ -766,43 +655,14 @@ def test_unprepared_entrypoints_validate_before_alloc_and_foreign_plan():
     y2d = torch.zeros((2, 16), dtype=torch.bfloat16)
     a3d = torch.zeros((1, 8, 16), dtype=torch.bfloat16)
     b3d = torch.zeros((1, 16, 8), dtype=torch.bfloat16)
-    pool = torch.zeros((4096,), dtype=torch.uint8)
     slot_ids = torch.zeros((2,), dtype=torch.int32)
     scales = torch.ones((2,), dtype=torch.float32)
     inter = torch.zeros((2, 8), dtype=torch.float32)
 
     with pytest.raises(ValueError, match="2D"):
         lora_sgmv.lora_sgmv_add(x1d, a3d, b3d, y2d, slot_ids, scales, intermediate=None)
-    with pytest.raises(ValueError, match="2D"):
-        lora_sgmv.lora_sgmv_add_slab(
-            x1d,
-            pool,
-            y2d,
-            slot_ids,
-            scales,
-            num_slots=1,
-            slot_stride_bytes=4096,
-            a_offset_bytes=0,
-            b_offset_bytes=256,
-            rank=8,
-            intermediate=None,
-        )
     with pytest.raises(ValueError, match="CUDA"):
         lora_sgmv.lora_sgmv_add(y2d, a3d, b3d, y2d, slot_ids, scales, intermediate=None)
-    with pytest.raises(ValueError, match="CUDA"):
-        lora_sgmv.lora_sgmv_add_slab(
-            y2d,
-            pool,
-            y2d,
-            slot_ids,
-            scales,
-            num_slots=1,
-            slot_stride_bytes=4096,
-            a_offset_bytes=0,
-            b_offset_bytes=256,
-            rank=-8,
-            intermediate=None,
-        )
 
     from b12x.preparation import FrozenMapping, Plan, make_fixed_contract
 
@@ -824,21 +684,6 @@ def test_unprepared_entrypoints_validate_before_alloc_and_foreign_plan():
     with pytest.raises(ValueError, match="belongs to gemm.foreign_dummy"):
         lora_sgmv.lora_sgmv_add(
             y2d, a3d, b3d, y2d, slot_ids, scales, intermediate=inter, plan=foreign_plan
-        )
-    with pytest.raises(ValueError, match="belongs to gemm.foreign_dummy"):
-        lora_sgmv.lora_sgmv_add_slab(
-            y2d,
-            pool,
-            y2d,
-            slot_ids,
-            scales,
-            num_slots=1,
-            slot_stride_bytes=4096,
-            a_offset_bytes=0,
-            b_offset_bytes=256,
-            rank=8,
-            intermediate=inter,
-            plan=foreign_plan,
         )
 
 
@@ -889,7 +734,6 @@ def test_zero_tokens_fast_return():
     slot_ids = torch.empty((0,), device=dev, dtype=torch.int32)
     scales = torch.empty((0,), device=dev, dtype=torch.float32)
     inter = torch.empty((0, 16), device=dev, dtype=torch.float32)
-    pool = torch.zeros((2 * 8192,), device=dev, dtype=torch.uint8)
 
     assert lora_sgmv.lora_shrink_sm120(x, a_w, slot_ids, scales, out=inter) is inter
     assert (
@@ -897,19 +741,3 @@ def test_zero_tokens_fast_return():
         is y
     )
     assert lora_sgmv.lora_sgmv_add(x, a_w, b_w, y, slot_ids, scales, b_layout="nr") is y
-    assert (
-        lora_sgmv.lora_sgmv_add_slab(
-            x,
-            pool,
-            y,
-            slot_ids,
-            scales,
-            num_slots=2,
-            slot_stride_bytes=8192,
-            a_offset_bytes=0,
-            b_offset_bytes=2048,
-            rank=16,
-            b_layout="rn",
-        )
-        is y
-    )
