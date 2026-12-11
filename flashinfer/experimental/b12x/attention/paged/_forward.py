@@ -20,6 +20,7 @@ from b12x._lib.compiler import (
     launch as b12x_launch,
     run_compiled,
 )
+from b12x._lib.device_constants import allocate_constant, copy_to_device_constant
 from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.compile_plan import attach_programs, compile_only_launches_enabled
 from ._controls import paged_control, paged_controls, snapshot_paged_controls
@@ -197,6 +198,7 @@ def _encode_plane_tma_descriptors(
     *,
     plane_cols: int,
     tile_rows: int | None = None,
+    persistent: bool = False,
 ) -> torch.Tensor:
     if cache.ndim != 4:
         raise ValueError(
@@ -267,7 +269,7 @@ def _encode_plane_tma_descriptors(
     base_ptr = int(cache.view(torch.uint8).data_ptr())
     head_stride_bytes = head_dim * elem_bytes
 
-    host_desc = torch.empty((kv_heads, 16), dtype=torch.uint64)
+    host_desc = torch.empty((kv_heads, 16), dtype=torch.uint64, device="cpu")
     for kv_head_idx in range(kv_heads):
         result, tensor_map = cuda.cuTensorMapEncodeTiled(
             data_type,
@@ -287,8 +289,18 @@ def _encode_plane_tma_descriptors(
         host_desc[kv_head_idx] = torch.tensor(
             [int(word) for word in tensor_map.opaque],
             dtype=torch.uint64,
+            device="cpu",
         )
-    return host_desc.to(device=cache.device, non_blocking=False)
+    if persistent:
+        device_desc = copy_to_device_constant(host_desc, cache.device)
+    else:
+        device_desc = host_desc.to(device=cache.device, non_blocking=False)
+    if int(device_desc.data_ptr()) % 64 != 0:
+        raise ValueError(
+            "plane TMA descriptor storage must be 64-byte aligned, "
+            f"got address {int(device_desc.data_ptr()):#x}"
+        )
+    return device_desc
 
 
 def _paged_kv_tiles_per_table_entry(
@@ -332,11 +344,23 @@ def _paged_kv_tiles_per_table_entry(
     return page_stride_rows // tile_rows
 
 
-def _descriptor_row_ptrs(desc: torch.Tensor) -> torch.Tensor:
+def _descriptor_row_ptrs(
+    desc: torch.Tensor,
+    *,
+    persistent: bool = False,
+) -> torch.Tensor:
     row_bytes = int(desc.stride(0)) * desc.element_size()
     base_ptr = int(desc.data_ptr())
+    if base_ptr % 64 != 0 or row_bytes % 64 != 0:
+        raise ValueError(
+            "plane TMA descriptor rows must be 64-byte aligned, "
+            f"got base={base_ptr:#x}, row_bytes={row_bytes}"
+        )
     ptrs = [base_ptr + idx * row_bytes for idx in range(int(desc.shape[0]))]
-    return torch.tensor(ptrs, dtype=torch.int64, device=desc.device)
+    host_ptrs = torch.tensor(ptrs, dtype=torch.int64, device="cpu")
+    if persistent:
+        return copy_to_device_constant(host_ptrs, desc.device)
+    return host_ptrs.to(device=desc.device, non_blocking=False)
 
 
 def _get_cached_plane_tma_descs(
@@ -2028,22 +2052,24 @@ def materialize_paged_resources(
             k_cache,
             plane_cols=kernel.kv_tma_plane_head_dim,
             tile_rows=kernel.stage_tile_rows,
+            persistent=True,
         )
         v_desc = _encode_plane_tma_descriptors(
             v_cache,
             plane_cols=kernel.kv_tma_plane_head_dim,
             tile_rows=kernel.stage_tile_rows,
+            persistent=True,
         )
         plane_tma_descs = (
             k_desc,
             v_desc,
-            _descriptor_row_ptrs(k_desc),
-            _descriptor_row_ptrs(v_desc),
+            _descriptor_row_ptrs(k_desc, persistent=True),
+            _descriptor_row_ptrs(v_desc, persistent=True),
         )
     else:
-        ptrs = torch.zeros(
-            int(plan.num_kv_heads), dtype=torch.int64, device=k_cache.device
-        )
+        ptrs = allocate_constant(
+            (int(plan.num_kv_heads),), dtype=torch.int64, device=k_cache.device
+        ).zero_()
         plane_tma_descs = (None, None, ptrs, ptrs)
     optional = {}
     for name, source in (("k_descale", k_descale), ("v_descale", v_descale)):
@@ -2053,19 +2079,21 @@ def materialize_paged_resources(
             and source.shape[1] == 1
             and not source[:, 0].is_contiguous()
         ):
-            optional[name] = torch.empty(
-                source.shape[0], dtype=source.dtype, device=source.device
+            optional[name] = allocate_constant(
+                (int(source.shape[0]),), dtype=source.dtype, device=source.device
             )
     if attention_sink_bias is None:
-        optional["attention_sink_bias"] = torch.empty(
-            0, dtype=torch.float32, device=k_cache.device
+        optional["attention_sink_bias"] = allocate_constant(
+            (0,), dtype=torch.float32, device=k_cache.device
         )
     elif (
         attention_sink_bias.dtype != torch.float32
         or not attention_sink_bias.is_contiguous()
     ):
-        optional["attention_sink_bias"] = torch.empty(
-            attention_sink_bias.shape, dtype=torch.float32, device=k_cache.device
+        optional["attention_sink_bias"] = allocate_constant(
+            tuple(int(dim) for dim in attention_sink_bias.shape),
+            dtype=torch.float32,
+            device=k_cache.device,
         )
     return MappingProxyType(
         {"plane_tma_descs": plane_tma_descs, "optional_buffers": optional}

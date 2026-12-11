@@ -31,6 +31,7 @@ from b12x.attention.paged.planner import (
     plan_decode_graph_capacity,
 )
 from ._tuning import GqaConfig
+from b12x._lib.device_constants import allocate_constant, copy_to_device_constant
 from b12x._lib.scratch import (
     ScratchBufferSpec,
     scratch_buffer_spec,
@@ -55,6 +56,17 @@ def _copy_int_metadata(
     device: torch.device,
 ) -> torch.Tensor:
     return torch.tensor(values, dtype=torch.int32, device=device)
+
+
+def _copy_persistent_int_metadata(
+    values: tuple[int, ...] | tuple[bool, ...],
+    *,
+    device: torch.device,
+) -> torch.Tensor:
+    return copy_to_device_constant(
+        torch.tensor(values, dtype=torch.int32, device="cpu"),
+        device,
+    )
 
 
 def _canonical_device(device: torch.device | str) -> torch.device:
@@ -83,10 +95,14 @@ def _shape_only_cuda_tensor(
     *,
     dtype: torch.dtype,
     device: torch.device,
+    persistent: bool = False,
 ) -> torch.Tensor:
     if any(dim <= 0 for dim in shape):
         raise ValueError(f"shape must be positive in every dimension, got {shape}")
-    base = torch.empty(1, dtype=dtype, device=device)
+    if persistent:
+        base = allocate_constant((1,), dtype=dtype, device=device)
+    else:
+        base = torch.empty(1, dtype=dtype, device=device)
     return base.as_strided(shape, (0,) * len(shape))
 
 
@@ -434,24 +450,36 @@ def _make_plan_metadata_cache(
     plan: PagedPlan,
     *,
     device: torch.device,
+    persistent: bool = False,
 ) -> _B12XPagedPlanMetadataCache:
+    copy_meta = _copy_persistent_int_metadata if persistent else _copy_int_metadata
+    if persistent:
+        kv_chunk_size_ptr = allocate_constant(
+            (1,), dtype=torch.int32, device=device
+        ).fill_(int(plan.kv_chunk_size))
+        total_num_rows_ptr = allocate_constant(
+            (1,), dtype=torch.int32, device=device
+        ).fill_(int(plan.total_q))
+    else:
+        kv_chunk_size_ptr = torch.full(
+            (1,), int(plan.kv_chunk_size), dtype=torch.int32, device=device
+        )
+        total_num_rows_ptr = torch.full(
+            (1,), int(plan.total_q), dtype=torch.int32, device=device
+        )
     return _B12XPagedPlanMetadataCache(
-        request_indices=_copy_int_metadata(plan.request_indices, device=device),
-        qo_tile_indices=_copy_int_metadata(plan.qo_tile_indices, device=device),
-        kv_tile_indices=_copy_int_metadata(plan.kv_tile_indices, device=device),
-        merge_indptr=_copy_int_metadata(plan.merge_indptr, device=device),
-        o_indptr=_copy_int_metadata(plan.o_indptr, device=device),
-        block_valid_mask=_copy_int_metadata(plan.block_valid_mask, device=device),
-        kv_window_start_tokens=_copy_int_metadata(
+        request_indices=copy_meta(plan.request_indices, device=device),
+        qo_tile_indices=copy_meta(plan.qo_tile_indices, device=device),
+        kv_tile_indices=copy_meta(plan.kv_tile_indices, device=device),
+        merge_indptr=copy_meta(plan.merge_indptr, device=device),
+        o_indptr=copy_meta(plan.o_indptr, device=device),
+        block_valid_mask=copy_meta(plan.block_valid_mask, device=device),
+        kv_window_start_tokens=copy_meta(
             plan.kv_window_start_tokens,
             device=device,
         ),
-        kv_chunk_size_ptr=torch.full(
-            (1,), int(plan.kv_chunk_size), dtype=torch.int32, device=device
-        ),
-        total_num_rows_ptr=torch.full(
-            (1,), int(plan.total_q), dtype=torch.int32, device=device
-        ),
+        kv_chunk_size_ptr=kv_chunk_size_ptr,
+        total_num_rows_ptr=total_num_rows_ptr,
         kv_chunk_size=int(plan.kv_chunk_size),
         total_q=int(plan.total_q),
     )
@@ -2196,6 +2224,7 @@ class B12XPagedAttentionScratchPlan:
         self._plan_metadata_cache = _make_plan_metadata_cache(
             plan,
             device=self.caps.device,
+            persistent=True,
         )
         return self
 
@@ -2325,11 +2354,11 @@ class B12XPagedAttentionScratchPlan:
             self._ensure_capacity(plan)
             self._plan = plan
             self._plan_metadata_cache = _make_plan_metadata_cache(
-                plan, device=self.caps.device
+                plan, device=self.caps.device, persistent=True
             )
-            self._decode_graph_chunk_pages_lut = torch.empty(
+            self._decode_graph_chunk_pages_lut = allocate_constant(
                 (1,), dtype=torch.int32, device=self.caps.device
-            )
+            ).zero_()
             self._decode_graph_max_chunks_per_req = max(
                 int(plan.o_indptr[idx + 1] - plan.o_indptr[idx]) for idx in range(batch)
             )
@@ -2417,11 +2446,12 @@ class B12XPagedAttentionScratchPlan:
         self._ensure_capacity(plan)
         self._plan = plan
         self._plan_metadata_cache = _make_plan_metadata_cache(
-            plan, device=self.caps.device
+            plan, device=self.caps.device, persistent=True
         )
         self._decode_graph_chunk_pages_lut = make_decode_chunk_pages_lut_tensor(
             decode_chunk_pages_lut,
             device=self.caps.device,
+            persistent=True,
         )
         self._decode_graph_max_chunks_per_req = int(max_chunks_per_req)
         self._use_regular_decode_graph_replay = int(plan.gqa_group_size) <= int(
@@ -2956,21 +2986,25 @@ def plan_paged_attention_scratch(
         (caps.max_total_q, caps.num_q_heads, caps.head_dim_qk),
         dtype=caps.dtype,
         device=caps.device,
+        persistent=True,
     )
     plan_output = _shape_only_cuda_tensor(
         (caps.max_total_q, caps.num_q_heads, caps.head_dim_vo),
         dtype=caps.dtype,
         device=caps.device,
+        persistent=True,
     )
     plan_k_cache = _shape_only_cuda_tensor(
         (caps.num_cache_pages, caps.page_size, caps.num_kv_heads, caps.head_dim_qk),
         dtype=caps.kv_dtype,
         device=caps.device,
+        persistent=True,
     )
     plan_v_cache = _shape_only_cuda_tensor(
         (caps.num_cache_pages, caps.page_size, caps.num_kv_heads, caps.head_dim_vo),
         dtype=caps.kv_dtype,
         device=caps.device,
+        persistent=True,
     )
     planner_budget = PagedPlanBudget(
         max_total_q=caps.max_total_q,
