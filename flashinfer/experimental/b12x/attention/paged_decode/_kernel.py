@@ -85,6 +85,11 @@ LOG2_E = 1.4426950408889634
 PLANE_DIM = 64
 SMEM_LIMIT = 99 * 1024
 _KV_FORMATS = ("bfloat16", "float8_e4m3fn", "nvfp4_4o6k", "nvfp4_4o6kv")
+MSA_BLOCK_TOKENS = 128
+MSA_TOPK = 16
+MSA_DECODE_MAX_Q = 16
+MSA_DECODE_MAX_UNION = MSA_DECODE_MAX_Q * MSA_TOPK  # 256
+MSA_SMEM_BYTES = (2 * MSA_DECODE_MAX_UNION + 4) * 4
 
 
 @cute.jit
@@ -97,6 +102,8 @@ def _mask_subtile(
     causal_hi: cute.Tensor,
     window_lo: cute.Tensor,
     use_window: cutlass.Constexpr,
+    row_sel: cute.Tensor | None = None,
+    use_row_sel: cutlass.Constexpr = False,
 ):
     for reg_id in cutlass.range_constexpr(8):
         row_slot = (reg_id % 4) // 2
@@ -106,6 +113,8 @@ def _mask_subtile(
         valid = valid and key_abs <= causal_hi[row_slot]
         if const_expr(use_window):
             valid = valid and key_abs >= window_lo[row_slot]
+        if const_expr(use_row_sel):
+            valid = valid and (row_sel[row_slot] != Int32(0))
         if not valid:
             frag_S[0, 0, reg_id] = Float32(-Float32.inf)
 
@@ -363,6 +372,7 @@ class PagedDecodeKernel:
         has_relative_bias: bool = False,
         sink_layout: str = "head",
         tail_pages_per_request: int = 0,
+        msa_block_sparse: bool = False,
     ):
         if kv_format is None:
             kv_format = "float8_e4m3fn" if kv_fp8 else "bfloat16"
@@ -415,6 +425,44 @@ class PagedDecodeKernel:
         self.kv_format = kv_format
         self.kv_fp8 = kv_format == "float8_e4m3fn"
         self.kv_nvfp4 = is_nvfp4_kv_format(kv_format)
+        self.msa_block_sparse = bool(msa_block_sparse)
+        if self.msa_block_sparse:
+            if self.kv_format != "nvfp4_4o6k":
+                raise ValueError(
+                    "PagedDecodeKernel msa_block_sparse requires kv_format='nvfp4_4o6k'"
+                )
+            if (int(head_dim_qk), int(head_dim_vo)) != (128, 128):
+                raise ValueError(
+                    "PagedDecodeKernel msa_block_sparse requires head_dim=(128, 128)"
+                )
+            if int(page_size) != MSA_BLOCK_TOKENS:
+                raise ValueError(
+                    f"PagedDecodeKernel msa_block_sparse requires page_size={MSA_BLOCK_TOKENS}"
+                )
+            if not self.causal:
+                raise ValueError(
+                    "PagedDecodeKernel msa_block_sparse requires causal=True"
+                )
+            if self.window_left >= 0:
+                raise ValueError(
+                    "PagedDecodeKernel msa_block_sparse does not support window_left >= 0"
+                )
+            if self.has_sinks:
+                raise ValueError(
+                    "PagedDecodeKernel msa_block_sparse does not support attention sinks"
+                )
+            if self.has_relative_bias:
+                raise ValueError(
+                    "PagedDecodeKernel msa_block_sparse does not support relative bias"
+                )
+            if self.tail_pages_per_request != 0:
+                raise ValueError(
+                    "PagedDecodeKernel msa_block_sparse does not support tail pages"
+                )
+            if int(max_q_per_req) > MSA_DECODE_MAX_Q:
+                raise ValueError(
+                    f"PagedDecodeKernel msa_block_sparse requires max_q_per_req <= {MSA_DECODE_MAX_Q}, got {max_q_per_req}"
+                )
         if descale_layout not in ("tensor", "request", "head"):
             raise ValueError(f"unsupported descale layout {descale_layout!r}")
         self.descale_layout = descale_layout
@@ -477,9 +525,10 @@ class PagedDecodeKernel:
         self.comb_md_floats = self.ncw * 2 * 32
         comb_bytes = (self.comb_o_floats + 2 * self.comb_md_floats) * 4
         self.shared_storage_bytes = max(self.k_bytes + self.v_bytes, comb_bytes)
-        if self.shared_storage_bytes + 2048 > SMEM_LIMIT:
+        msa_extra = MSA_SMEM_BYTES if self.msa_block_sparse else 0
+        if self.shared_storage_bytes + msa_extra + 2048 > SMEM_LIMIT:
             raise ValueError(
-                f"shared storage {self.shared_storage_bytes} exceeds SM120 limit"
+                f"shared storage {self.shared_storage_bytes + msa_extra} exceeds SM120 limit"
             )
 
     def _get_shared_storage_cls(self):
@@ -487,14 +536,23 @@ class PagedDecodeKernel:
             pass
 
         if self.kv_nvfp4:
-            SharedStorage.__annotations__ = {
+            ann = {
                 "full_K": cute.struct.MemRange[cutlass.Int64, self.num_stages],
                 "empty": cute.struct.MemRange[cutlass.Int64, self.num_stages],
-                "payload": cute.struct.Align[
-                    cute.struct.MemRange[cutlass.Uint8, int(self.shared_storage_bytes)],
-                    16,
-                ],
             }
+            if self.msa_block_sparse:
+                ann["msa_blocks"] = cute.struct.MemRange[
+                    cutlass.Int32, MSA_DECODE_MAX_UNION
+                ]
+                ann["msa_masks"] = cute.struct.MemRange[
+                    cutlass.Uint32, MSA_DECODE_MAX_UNION
+                ]
+                ann["msa_count"] = cute.struct.MemRange[cutlass.Int32, 4]
+            ann["payload"] = cute.struct.Align[
+                cute.struct.MemRange[cutlass.Uint8, int(self.shared_storage_bytes)],
+                16,
+            ]
+            SharedStorage.__annotations__ = ann
         else:
             SharedStorage.__annotations__ = {
                 "full_K": cute.struct.MemRange[cutlass.Int64, self.num_stages],
@@ -527,6 +585,7 @@ class PagedDecodeKernel:
         mTailV: cute.Tensor,
         mTailKScales: cute.Tensor,
         mTailVScales: cute.Tensor,
+        mQ2KIndices: Optional[cute.Tensor],
         sm_scale: Float32,
         stream: cuda.CUstream,
     ):
@@ -623,6 +682,7 @@ class PagedDecodeKernel:
             tail_tensor_V,
             mTailKScales,
             mTailVScales,
+            mQ2KIndices,
             tail_atom_K,
             tail_atom_V,
             tail_k_tiles_per_entry,
@@ -655,6 +715,7 @@ class PagedDecodeKernel:
         mTailV: cute.Tensor,
         mTailKScales: cute.Tensor,
         mTailVScales: cute.Tensor,
+        mQ2KIndices: Optional[cute.Tensor],
         tail_atom_K: Optional[cute.CopyAtom],
         tail_atom_V: Optional[cute.CopyAtom],
         tail_k_tiles_per_entry: Int32,
@@ -711,38 +772,6 @@ class PagedDecodeKernel:
             head_base = head_base + head_slice * sub_group
         packed_rows = qo_len * sub_group
 
-        first_key = Int32(0)
-        if const_expr(self.window_left >= 0):
-            first_key = cutlass.select_(
-                context_len - Int32(self.window_left) > Int32(0),
-                context_len - Int32(self.window_left),
-                Int32(0),
-            )
-        tile_begin = first_key // STAGE
-        tile_end = (seq_len + (STAGE - 1)) // STAGE
-        my_tile_lo = tile_begin
-        my_tile_hi = tile_end
-        if const_expr(self.split_kv):
-            num_tiles = tile_end - tile_begin
-            tiles_per_split = (num_tiles + num_splits - 1) // num_splits
-            tiles_per_split = cutlass.select_(
-                tiles_per_split < Int32(self.min_tiles_per_split),
-                Int32(self.min_tiles_per_split),
-                tiles_per_split,
-            )
-            my_tile_lo = tile_begin + split_idx * tiles_per_split
-            my_tile_hi = cutlass.select_(
-                my_tile_lo + tiles_per_split < tile_end,
-                my_tile_lo + tiles_per_split,
-                tile_end,
-            )
-            if my_tile_lo >= tile_end:
-                _exit_thread()
-        chunk_start = my_tile_lo * STAGE
-        chunk_end = cutlass.select_(
-            my_tile_hi * STAGE < seq_len, my_tile_hi * STAGE, seq_len
-        )
-        ntiles = my_tile_hi - my_tile_lo
         num_row_groups = (packed_rows + 15) // 16
         if num_row_groups > Int32(NCW):
             _exit_thread()
@@ -769,7 +798,142 @@ class PagedDecodeKernel:
                 cute.arch.mbarrier_init(full_V + tidx, Int32(1))
                 cute.arch.mbarrier_init(empty + tidx, num_row_groups)
         cute.arch.mbarrier_init_fence()
+
+        sMsaBlocks = None
+        sMsaMasks = None
+        if const_expr(self.msa_block_sparse):
+            sMsaBlocks = storage.msa_blocks.get_tensor(
+                cute.make_layout((MSA_DECODE_MAX_UNION,), stride=(1,))
+            )
+            sMsaMasks = storage.msa_masks.get_tensor(
+                cute.make_layout((MSA_DECODE_MAX_UNION,), stride=(1,))
+            )
+            sMsaCount = storage.msa_count.get_tensor(
+                cute.make_layout((4,), stride=(1,))
+            )
+            if warp == Int32(0):
+                pt_width = mPageTable.shape[1]
+                q2k_cap = mQ2KIndices.shape[1]
+                union_count = Int32(0)
+                tok_limit = cutlass.select_(
+                    qo_len < Int32(MSA_DECODE_MAX_Q), qo_len, Int32(MSA_DECODE_MAX_Q)
+                )
+                tok = Int32(0)
+                while tok < tok_limit:
+                    q_row = q_start + tok
+                    visible_len = context_len + tok + Int32(1)
+                    visible_len = cutlass.select_(
+                        visible_len < seq_len, visible_len, seq_len
+                    )
+                    visible_blocks = cutlass.select_(
+                        visible_len > Int32(0),
+                        Int32(1) + (visible_len - Int32(1)) // Int32(MSA_BLOCK_TOKENS),
+                        Int32(0),
+                    )
+                    tok_bit = Uint32(1) << Uint32(tok)
+                    my_blk = Int32(-1)
+                    if lane < Int32(MSA_TOPK) and q_row >= Int32(0) and q_row < q2k_cap:
+                        cand = mQ2KIndices[kv_head_idx, q_row, lane]
+                        if (
+                            cand >= Int32(0)
+                            and cand < pt_width
+                            and cand < visible_blocks
+                        ):
+                            my_blk = cand
+                    for list_idx in cutlass.range_constexpr(MSA_TOPK):
+                        blk = cute.arch.shuffle_sync(my_blk, Int32(list_idx))
+                        if blk >= Int32(0):
+                            found = Int32(0)
+                            found_slot = Int32(0)
+                            base = Int32(0)
+                            while base < union_count and found == Int32(0):
+                                idx = base + lane
+                                match = Int32(0)
+                                if idx < union_count:
+                                    if sMsaBlocks[idx] == blk:
+                                        match = Int32(1)
+                                ballot = Uint32(
+                                    cute.arch.vote_ballot_sync(match != Int32(0))
+                                )
+                                if ballot != Uint32(0):
+                                    lsb = ballot & (Uint32(0) - ballot)
+                                    found_slot = base + (
+                                        Int32(31) - Int32(cute.arch.clz(lsb))
+                                    )
+                                    found = Int32(1)
+                                base += Int32(32)
+                            if found != Int32(0):
+                                if lane == Int32(0):
+                                    sMsaMasks[found_slot] = (
+                                        sMsaMasks[found_slot] | tok_bit
+                                    )
+                                cute.arch.sync_warp()
+                            elif union_count < Int32(MSA_DECODE_MAX_UNION):
+                                if lane == Int32(0):
+                                    sMsaBlocks[union_count] = blk
+                                    sMsaMasks[union_count] = tok_bit
+                                union_count += Int32(1)
+                                cute.arch.sync_warp()
+                    tok += Int32(1)
+                if lane == Int32(0):
+                    sMsaCount[0] = union_count
         cute.arch.sync_threads()
+
+        tile_begin = Int32(0)
+        tile_end = Int32(0)
+        if const_expr(self.msa_block_sparse):
+            union_count = storage.msa_count.get_tensor(
+                cute.make_layout((4,), stride=(1,))
+            )[0]
+            tile_begin = Int32(0)
+            tile_end = union_count * Int32(self.page_size // STAGE)
+        else:
+            first_key = Int32(0)
+            if const_expr(self.window_left >= 0):
+                first_key = cutlass.select_(
+                    context_len - Int32(self.window_left) > Int32(0),
+                    context_len - Int32(self.window_left),
+                    Int32(0),
+                )
+            tile_begin = first_key // STAGE
+            tile_end = (seq_len + (STAGE - 1)) // STAGE
+        my_tile_lo = tile_begin
+        my_tile_hi = tile_end
+        if const_expr(self.split_kv):
+            num_tiles = tile_end - tile_begin
+            tiles_per_split = (num_tiles + num_splits - 1) // num_splits
+            tiles_per_split = cutlass.select_(
+                tiles_per_split < Int32(self.min_tiles_per_split),
+                Int32(self.min_tiles_per_split),
+                tiles_per_split,
+            )
+            my_tile_lo = tile_begin + split_idx * tiles_per_split
+            my_tile_hi = cutlass.select_(
+                my_tile_lo + tiles_per_split < tile_end,
+                my_tile_lo + tiles_per_split,
+                tile_end,
+            )
+            if my_tile_lo >= tile_end:
+                if const_expr(self.msa_block_sparse):
+                    if warp == Int32(0):
+                        idx = lane
+                        while idx < packed_rows:
+                            tok = idx // sub_group
+                            h_off = idx - tok * sub_group
+                            mLsePart[q_start + tok, head_base + h_off, split_idx] = (
+                                Float32(-Float32.inf)
+                            )
+                            idx += Int32(32)
+                _exit_thread()
+        chunk_start = my_tile_lo * STAGE
+        # Dense paths bound tiles with physical chunk_end; MSA derives each
+        # tile's physical length from seq_len - (block_id * page_size + tok_in_page).
+        chunk_end = Int32(0)
+        if const_expr(not self.msa_block_sparse):
+            chunk_end = cutlass.select_(
+                my_tile_hi * STAGE < seq_len, my_tile_hi * STAGE, seq_len
+            )
+        ntiles = my_tile_hi - my_tile_lo
 
         payload_u8 = storage.payload.get_tensor(
             cute.make_layout((self.shared_storage_bytes,), stride=(1,))
@@ -826,6 +990,8 @@ class PagedDecodeKernel:
                     mTailVScales=mTailVScales,
                     tail_start_page=tail_start_page,
                     tail_pages_per_request=self.tail_pages_per_request,
+                    sMsaBlocks=sMsaBlocks,
+                    msa_block_sparse=self.msa_block_sparse,
                 )
             else:
                 load_K0, load_K1, load_K2, load_K3 = _kv_stage_loads(
@@ -1150,6 +1316,9 @@ class PagedDecodeKernel:
             if const_expr(not self.causal):
                 causal_hi_min = seq_len - Int32(1)
             window_lo_max = context_len + qo_len - Int32(1) - Int32(self.window_left)
+            row_sel = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Int32)
+            row_sel[0] = Int32(1)
+            row_sel[1] = Int32(1)
             t = key_group
             j = Int32(0)
             while t < ntiles:
@@ -1158,10 +1327,46 @@ class PagedDecodeKernel:
                 cute.arch.mbarrier_wait(full_K + buf, phase=use & Int32(1))
                 if const_expr(not self.kv_nvfp4):
                     cute.arch.mbarrier_wait(full_V + buf, phase=use & Int32(1))
-                tile_base = chunk_start + t * Int32(STAGE)
-                tile_tokens = cutlass.select_(
-                    tile_base + STAGE < chunk_end, Int32(STAGE), chunk_end - tile_base
-                )
+                warp_any_sel = True
+                warp_all_sel = True
+                if const_expr(self.msa_block_sparse):
+                    virtual_tok = chunk_start + t * Int32(STAGE)
+                    block_j = virtual_tok // Int32(self.page_size)
+                    tok_in_page = virtual_tok - block_j * Int32(self.page_size)
+                    block_id = sMsaBlocks[block_j]
+                    block_mask = sMsaMasks[block_j]
+                    tile_base = block_id * Int32(self.page_size) + tok_in_page
+                    rem_tokens = seq_len - tile_base
+                    tile_tokens = cutlass.select_(
+                        rem_tokens > Int32(STAGE),
+                        Int32(STAGE),
+                        rem_tokens,
+                    )
+                    tile_tokens = cutlass.select_(
+                        tile_tokens > Int32(0), tile_tokens, Int32(0)
+                    )
+                    for row_slot in cutlass.range_constexpr(2):
+                        row_sel[row_slot] = Int32(
+                            (row_valid[row_slot] != Int32(0))
+                            and (
+                                ((block_mask >> Uint32(q_token[row_slot])) & Uint32(1))
+                                != Uint32(0)
+                            )
+                        )
+                    warp_any_sel = cute.arch.vote_any_sync(
+                        (row_sel[0] != Int32(0)) or (row_sel[1] != Int32(0))
+                    )
+                    warp_all_sel = cute.arch.vote_all_sync(
+                        ((row_valid[0] == Int32(0)) or (row_sel[0] != Int32(0)))
+                        and ((row_valid[1] == Int32(0)) or (row_sel[1] != Int32(0)))
+                    )
+                else:
+                    tile_base = chunk_start + t * Int32(STAGE)
+                    tile_tokens = cutlass.select_(
+                        tile_base + STAGE < chunk_end,
+                        Int32(STAGE),
+                        chunk_end - tile_base,
+                    )
                 sK_data = Int32(0)
                 sK_scale = Int32(0)
                 sV_data = Int32(0)
@@ -1224,7 +1429,7 @@ class PagedDecodeKernel:
                     if const_expr(not self.kv_fp8 and self.num_k_planes == 2):
                         k2 = k1
                 for sub in cutlass.range_constexpr(STAGE // 16):
-                    if Int32(sub * 16) < tile_tokens:
+                    if warp_any_sel and Int32(sub * 16) < tile_tokens:
                         frag_S = cute.make_rmem_tensor(frag_s_layout, Float32)
                         frag_S.fill(0.0)
                         if const_expr(self.kv_nvfp4):
@@ -1284,8 +1489,10 @@ class PagedDecodeKernel:
                                     bias_extent,
                                     inv_sm_scale,
                                 )
-                        interior = (tile_tokens >= Int32(sub * 16 + 16)) and (
-                            sub_base + Int32(15) <= causal_hi_min
+                        interior = (
+                            warp_all_sel
+                            and (tile_tokens >= Int32(sub * 16 + 16))
+                            and (sub_base + Int32(15) <= causal_hi_min)
                         )
                         if const_expr(self.window_left >= 0):
                             interior = interior and sub_base >= window_lo_max
@@ -1299,6 +1506,8 @@ class PagedDecodeKernel:
                                 causal_hi,
                                 window_lo,
                                 self.window_left >= 0,
+                                row_sel,
+                                self.msa_block_sparse,
                             )
                         _literal_update_mdo_states_fp32_pack_p(
                             frag_S,
@@ -1590,6 +1799,7 @@ class PagedDecodeMergeKernel:
         warps_per_row: int = 4,
         has_sinks: bool = False,
         sink_layout: str = "head",
+        msa_block_sparse: bool = False,
     ):
         if sink_layout not in ("head", "row"):
             raise ValueError(f"unsupported sink layout {sink_layout!r}")
@@ -1608,6 +1818,7 @@ class PagedDecodeMergeKernel:
         self.warps_per_row = int(warps_per_row)
         # Split partials exclude the attention sink; it joins the normalizer here.
         self.has_sinks = bool(has_sinks)
+        self.msa_block_sparse = bool(msa_block_sparse)
 
     def _get_shared_storage_cls(self):
         class SharedStorage:
@@ -1664,24 +1875,26 @@ class PagedDecodeMergeKernel:
         if token_local >= qo_len or seq_len <= Int32(0):
             _exit_thread()
         num_splits = mLsePart.shape[2]
-        context_len = seq_len - qo_len
-        first_key = Int32(0)
-        if const_expr(self.window_left >= 0):
-            first_key = cutlass.select_(
-                context_len - Int32(self.window_left) > Int32(0),
-                context_len - Int32(self.window_left),
-                Int32(0),
+        active = num_splits
+        if const_expr(not self.msa_block_sparse):
+            context_len = seq_len - qo_len
+            first_key = Int32(0)
+            if const_expr(self.window_left >= 0):
+                first_key = cutlass.select_(
+                    context_len - Int32(self.window_left) > Int32(0),
+                    context_len - Int32(self.window_left),
+                    Int32(0),
+                )
+            tile_begin = first_key // STAGE
+            tile_end = (seq_len + (STAGE - 1)) // STAGE
+            num_tiles = tile_end - tile_begin
+            tiles_per_split = (num_tiles + num_splits - 1) // num_splits
+            tiles_per_split = cutlass.select_(
+                tiles_per_split < Int32(self.min_tiles_per_split),
+                Int32(self.min_tiles_per_split),
+                tiles_per_split,
             )
-        tile_begin = first_key // STAGE
-        tile_end = (seq_len + (STAGE - 1)) // STAGE
-        num_tiles = tile_end - tile_begin
-        tiles_per_split = (num_tiles + num_splits - 1) // num_splits
-        tiles_per_split = cutlass.select_(
-            tiles_per_split < Int32(self.min_tiles_per_split),
-            Int32(self.min_tiles_per_split),
-            tiles_per_split,
-        )
-        active = (num_tiles + tiles_per_split - 1) // tiles_per_split
+            active = (num_tiles + tiles_per_split - 1) // tiles_per_split
         q_row = q_start + token_local
 
         # Row max and normalizer over all active splits (lanes stride splits).
@@ -1743,64 +1956,89 @@ class PagedDecodeMergeKernel:
             acc2 = Float32(0.0)
             acc3 = Float32(0.0)
             if m_row != -Float32.inf and lane < Int32(self.head_dim_vo // 4):
-                # Empty splits store zero with LSE -inf, so weights need no branch.
-                # Four independent vector loads per step keep the latency hidden.
-                sp = warp_in_row
-                while sp + Int32(3 * WPR) < active:
-                    w0 = cute.math.exp2(
-                        mLsePart[q_row, head, sp] - m_row, fastmath=True
-                    )
-                    w1 = cute.math.exp2(
-                        mLsePart[q_row, head, sp + Int32(WPR)] - m_row, fastmath=True
-                    )
-                    w2 = cute.math.exp2(
-                        mLsePart[q_row, head, sp + Int32(2 * WPR)] - m_row,
-                        fastmath=True,
-                    )
-                    w3 = cute.math.exp2(
-                        mLsePart[q_row, head, sp + Int32(3 * WPR)] - m_row,
-                        fastmath=True,
-                    )
-                    x0, x1, x2, x3 = ld_global_v4_f32(
-                        get_ptr_as_int64(
-                            mOPartBytes, row_base + Int64(sp) * split_stride_bytes
+                if const_expr(self.msa_block_sparse):
+                    # MSA idle splits write only LSE=-inf (leaving mOPart untouched),
+                    # so guard each split load against LSE=-inf to avoid 0 * NaN.
+                    sp = warp_in_row
+                    while sp < active:
+                        lse = mLsePart[q_row, head, sp]
+                        if lse != -Float32.inf:
+                            w = cute.math.exp2(lse - m_row, fastmath=True)
+                            o0, o1, o2, o3 = ld_global_v4_f32(
+                                get_ptr_as_int64(
+                                    mOPartBytes,
+                                    row_base + Int64(sp) * split_stride_bytes,
+                                )
+                            )
+                            acc0 += w * o0
+                            acc1 += w * o1
+                            acc2 += w * o2
+                            acc3 += w * o3
+                        sp += Int32(WPR)
+                else:
+                    # Empty splits store zero with LSE -inf, so weights need no branch.
+                    # Four independent vector loads per step keep the latency hidden.
+                    sp = warp_in_row
+                    while sp + Int32(3 * WPR) < active:
+                        w0 = cute.math.exp2(
+                            mLsePart[q_row, head, sp] - m_row, fastmath=True
                         )
-                    )
-                    y0, y1, y2, y3 = ld_global_v4_f32(
-                        get_ptr_as_int64(
-                            mOPartBytes,
-                            row_base + Int64(sp + Int32(WPR)) * split_stride_bytes,
+                        w1 = cute.math.exp2(
+                            mLsePart[q_row, head, sp + Int32(WPR)] - m_row,
+                            fastmath=True,
                         )
-                    )
-                    z0, z1, z2, z3 = ld_global_v4_f32(
-                        get_ptr_as_int64(
-                            mOPartBytes,
-                            row_base + Int64(sp + Int32(2 * WPR)) * split_stride_bytes,
+                        w2 = cute.math.exp2(
+                            mLsePart[q_row, head, sp + Int32(2 * WPR)] - m_row,
+                            fastmath=True,
                         )
-                    )
-                    u0, u1, u2, u3 = ld_global_v4_f32(
-                        get_ptr_as_int64(
-                            mOPartBytes,
-                            row_base + Int64(sp + Int32(3 * WPR)) * split_stride_bytes,
+                        w3 = cute.math.exp2(
+                            mLsePart[q_row, head, sp + Int32(3 * WPR)] - m_row,
+                            fastmath=True,
                         )
-                    )
-                    acc0 += w0 * x0 + w1 * y0 + w2 * z0 + w3 * u0
-                    acc1 += w0 * x1 + w1 * y1 + w2 * z1 + w3 * u1
-                    acc2 += w0 * x2 + w1 * y2 + w2 * z2 + w3 * u2
-                    acc3 += w0 * x3 + w1 * y3 + w2 * z3 + w3 * u3
-                    sp += Int32(4 * WPR)
-                while sp < active:
-                    w = cute.math.exp2(mLsePart[q_row, head, sp] - m_row, fastmath=True)
-                    o0, o1, o2, o3 = ld_global_v4_f32(
-                        get_ptr_as_int64(
-                            mOPartBytes, row_base + Int64(sp) * split_stride_bytes
+                        x0, x1, x2, x3 = ld_global_v4_f32(
+                            get_ptr_as_int64(
+                                mOPartBytes, row_base + Int64(sp) * split_stride_bytes
+                            )
                         )
-                    )
-                    acc0 += w * o0
-                    acc1 += w * o1
-                    acc2 += w * o2
-                    acc3 += w * o3
-                    sp += Int32(WPR)
+                        y0, y1, y2, y3 = ld_global_v4_f32(
+                            get_ptr_as_int64(
+                                mOPartBytes,
+                                row_base + Int64(sp + Int32(WPR)) * split_stride_bytes,
+                            )
+                        )
+                        z0, z1, z2, z3 = ld_global_v4_f32(
+                            get_ptr_as_int64(
+                                mOPartBytes,
+                                row_base
+                                + Int64(sp + Int32(2 * WPR)) * split_stride_bytes,
+                            )
+                        )
+                        u0, u1, u2, u3 = ld_global_v4_f32(
+                            get_ptr_as_int64(
+                                mOPartBytes,
+                                row_base
+                                + Int64(sp + Int32(3 * WPR)) * split_stride_bytes,
+                            )
+                        )
+                        acc0 += w0 * x0 + w1 * y0 + w2 * z0 + w3 * u0
+                        acc1 += w0 * x1 + w1 * y1 + w2 * z1 + w3 * u1
+                        acc2 += w0 * x2 + w1 * y2 + w2 * z2 + w3 * u2
+                        acc3 += w0 * x3 + w1 * y3 + w2 * z3 + w3 * u3
+                        sp += Int32(4 * WPR)
+                    while sp < active:
+                        w = cute.math.exp2(
+                            mLsePart[q_row, head, sp] - m_row, fastmath=True
+                        )
+                        o0, o1, o2, o3 = ld_global_v4_f32(
+                            get_ptr_as_int64(
+                                mOPartBytes, row_base + Int64(sp) * split_stride_bytes
+                            )
+                        )
+                        acc0 += w * o0
+                        acc1 += w * o1
+                        acc2 += w * o2
+                        acc3 += w * o3
+                        sp += Int32(WPR)
 
             if lane < Int32(self.head_dim_vo // 4):
                 sAcc[head_local, warp_in_row, column_offset + lane * 4 + 0] = acc0

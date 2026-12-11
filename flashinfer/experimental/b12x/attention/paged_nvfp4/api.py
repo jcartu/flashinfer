@@ -70,6 +70,7 @@ class Caps:
     has_sinks: bool = False
     sink_layout: str = "head"
     has_factored_relative_bias: bool = False
+    msa_block_sparse: bool = False
     caller_owned_placeholders: bool = False
 
 
@@ -96,13 +97,16 @@ def bind(
     attention_sink_bias: torch.Tensor | None = None,
     relative_bias_factors: torch.Tensor | None = None,
     relative_bias_projection: torch.Tensor | None = None,
+    q2k_indices: torch.Tensor | None = None,
     softmax_scale: float | None = None,
 ) -> Binding:
     """Validate and bind live tensors to a prepared ``paged_nvfp4`` prefill plan.
 
     Requires ``1 <= q.shape[0] <= max_batch * max_q_per_req`` and each request's
     device query span ``cu_seqlens_q[b + 1] - cu_seqlens_q[b] <= max_q_per_req``
-    (not host-synced here to keep ``bind()`` CUDA-graph capture-safe).
+    (not host-synced here to keep ``bind()`` CUDA-graph capture-safe).  Live KV
+    cache entries (positions ``< cache_seqlens[b]``) must be finite; unused
+    page tails ``>= cache_seqlens[b]`` are masked/zero-filled before PV MMA.
     """
     state = require_prepared(plan, _COMPONENT, q.device)
     return state.bind(
@@ -120,6 +124,7 @@ def bind(
         attention_sink_bias=attention_sink_bias,
         relative_bias_factors=relative_bias_factors,
         relative_bias_projection=relative_bias_projection,
+        q2k_indices=q2k_indices,
         softmax_scale=softmax_scale,
     )
 
@@ -150,6 +155,7 @@ def supports(
     has_sinks: bool = False,
     sink_layout: str = "head",
     has_factored_relative_bias: bool = False,
+    msa_block_sparse: bool = False,
 ) -> bool:
     """Return True if the requested prefill geometry and feature flags are supported."""
     try:
@@ -168,6 +174,7 @@ def supports(
                 has_sinks=bool(has_sinks),
                 sink_layout=sink_layout,
                 has_factored_relative_bias=bool(has_factored_relative_bias),
+                msa_block_sparse=bool(msa_block_sparse),
             )
         )
     except (TypeError, ValueError):

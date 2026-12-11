@@ -251,6 +251,8 @@ def run_kv_producer_loop(
     mTailVScales: cute.Tensor | None = None,
     tail_start_page=0,
     tail_pages_per_request: cutlass.Constexpr = 0,
+    sMsaBlocks: cute.Tensor | None = None,
+    msa_block_sparse: cutlass.Constexpr = False,
 ):
     """Warp-specialized producer loop streaming paged NVFP4 K/V + scales via ``cp.async``."""
     tail_start_page_i32 = Int32(tail_start_page)
@@ -309,13 +311,15 @@ def run_kv_producer_loop(
         tvs_ps, tvs_ts = Int64(mTailVScales.stride[0]), Int64(mTailVScales.stride[1])
 
     pt_width = mPageTable.shape[1]
-    pt_base = chunk_start // Int32(page_size)
-    pt_idx = pt_base + lane
+    pt_base = Int32(0)
     pid_lane = Int32(0)
-    if pt_idx < pt_width and (
-        Int32(tail_pages_per_request) == Int32(0) or pt_idx < tail_start_page_i32
-    ):
-        pid_lane = mPageTable[request_idx, pt_idx]
+    if const_expr(not msa_block_sparse):
+        pt_base = chunk_start // Int32(page_size)
+        pt_idx = pt_base + lane
+        if pt_idx < pt_width and (
+            Int32(tail_pages_per_request) == Int32(0) or pt_idx < tail_start_page_i32
+        ):
+            pid_lane = mPageTable[request_idx, pt_idx]
 
     t = Int32(0)
     while t < ntiles:
@@ -327,17 +331,26 @@ def run_kv_producer_loop(
             cute.arch.mbarrier_wait(empty_mbar + buf, phase=(use - Int32(1)) & Int32(1))
         token_base = chunk_start + t * Int32(stage_rows)
         page_idx = token_base // Int32(page_size)
-        if page_idx - pt_base >= Int32(32):
-            pt_base = pt_base + Int32(32)
-            pt_idx = pt_base + lane
-            pid_lane = Int32(0)
-            if pt_idx < pt_width and (
-                Int32(tail_pages_per_request) == Int32(0)
-                or pt_idx < tail_start_page_i32
-            ):
-                pid_lane = mPageTable[request_idx, pt_idx]
-        page_id = cute.arch.shuffle_sync(pid_lane, page_idx - pt_base)
         tok_in_page = token_base - page_idx * Int32(page_size)
+        if const_expr(msa_block_sparse):
+            block_id = sMsaBlocks[page_idx]
+            safe_block_id = cutlass.select_(
+                (block_id >= Int32(0)) and (block_id < pt_width),
+                block_id,
+                Int32(0),
+            )
+            page_id = mPageTable[request_idx, safe_block_id]
+        else:
+            if page_idx - pt_base >= Int32(32):
+                pt_base = pt_base + Int32(32)
+                pt_idx = pt_base + lane
+                pid_lane = Int32(0)
+                if pt_idx < pt_width and (
+                    Int32(tail_pages_per_request) == Int32(0)
+                    or pt_idx < tail_start_page_i32
+                ):
+                    pid_lane = mPageTable[request_idx, pt_idx]
+            page_id = cute.arch.shuffle_sync(pid_lane, page_idx - pt_base)
         sK_data = payload_base_addr + buf * Int32(stage_b)
         sK_scale = sK_data + Int32(kd_b)
         sV_data = sK_scale + Int32(ks_b)

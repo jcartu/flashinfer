@@ -23,7 +23,12 @@ from b12x._lib.scratch import ScratchBufferSpec
 from b12x._lib.utils.device import current_cuda_stream
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
-from ._prefill_kernel import REL_RANK
+from ._prefill_kernel import (
+    MSA_TOPK,
+    REL_RANK,
+    msa_max_union_blocks,
+    prefill_grid_geometry,
+)
 from ._tuning import (
     TUNING,
     PagedNVFP4Config,
@@ -34,7 +39,18 @@ from ._tuning import (
 
 _PREFILL_ID = "attention.paged_nvfp4.prefill"
 _MERGE_ID = "attention.paged_nvfp4.split_merge"
-_COMPILE_VERSION = 11
+_MSA_UNION_ID = "attention.paged_nvfp4.msa_union"
+_COMPILE_VERSION = 12
+
+_MSA_UNION_OPERANDS = (
+    ("q2k_indices", 3, cutlass.Int32, 4),
+    ("page_table", 2, cutlass.Int32, 4),
+    ("cache_seqlens", 1, cutlass.Int32, 4),
+    ("cu_seqlens_q", 1, cutlass.Int32, 4),
+    ("msa_union_blocks", 4, cutlass.Int32, 4),
+    ("msa_union_masks", 4, cutlass.Int32, 4),
+    ("msa_union_counts", 3, cutlass.Int32, 4),
+)
 
 _MERGE_OPERANDS = (
     ("split_o", 3, cutlass.BFloat16, 16),
@@ -154,7 +170,11 @@ def _compile_key(query: PagedNVFP4Query, config: PagedNVFP4Config) -> tuple:
 
 @program_cache(scope="preparation")
 def compile_paged_nvfp4(query_payload, config_payload, ordinal):
-    from ._prefill_kernel import PagedNVFP4PrefillKernel, PagedNVFP4SplitMergeKernel
+    from ._prefill_kernel import (
+        PagedNVFP4MsaUnionKernel,
+        PagedNVFP4PrefillKernel,
+        PagedNVFP4SplitMergeKernel,
+    )
 
     query = PagedNVFP4Query(**dict(query_payload))
     config = PagedNVFP4Config.from_config(FrozenMapping(config_payload))
@@ -170,6 +190,15 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
         partial_lse_arg = (
             _fake_operand(cutlass.Float32, 2, 4) if config.split_kv else None
         )
+        union_blocks_arg = (
+            _fake_operand(cutlass.Int32, 4, 4) if query.msa_block_sparse else None
+        )
+        union_masks_arg = (
+            _fake_operand(cutlass.Int32, 4, 4) if query.msa_block_sparse else None
+        )
+        union_counts_arg = (
+            _fake_operand(cutlass.Int32, 3, 4) if query.msa_block_sparse else None
+        )
         kernel = PagedNVFP4PrefillKernel(
             group_size=query.group_size,
             window_left=query.window_left,
@@ -182,12 +211,16 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
             page_size=query.page_size,
             has_factored_relative_bias=query.has_factored_relative_bias,
             split_kv=config.split_kv,
+            msa_block_sparse=query.msa_block_sparse,
         )
         programs = {
             "forward": b12x_compile(
                 kernel,
                 *args,
                 partial_lse_arg,
+                union_blocks_arg,
+                union_masks_arg,
+                union_counts_arg,
                 Int32(1),
                 Int32(max(config.work_slots, 1)),
                 Int32(max(config.partial_rows_capacity, 1)),
@@ -198,6 +231,31 @@ def compile_paged_nvfp4(query_payload, config_payload, ordinal):
                 ),
             )
         }
+        if query.msa_block_sparse:
+            _, q_tokens_per_cta, _ = prefill_grid_geometry(
+                query.group_size, query.num_kv_heads
+            )
+            union_args = [
+                _fake_operand(dt, rank, align)
+                for _, rank, dt, align in _MSA_UNION_OPERANDS
+            ]
+            union_key = (
+                ("page_size", query.page_size),
+                ("q_tokens_per_cta", q_tokens_per_cta),
+            )
+            union_kernel = PagedNVFP4MsaUnionKernel(
+                q_tokens_per_cta=q_tokens_per_cta,
+                page_size=query.page_size,
+            )
+            programs["msa_union"] = b12x_compile(
+                union_kernel,
+                *union_args,
+                Int32(1),
+                stream,
+                compile_spec=KernelCompileSpec.from_key(
+                    _MSA_UNION_ID, _COMPILE_VERSION, union_key
+                ),
+            )
         if config.split_kv:
             merge_args = [
                 _fake_operand(dt, rank, align) for _, rank, dt, align in _MERGE_OPERANDS
@@ -251,6 +309,48 @@ def scratch_specs(
                 device=device,
             )
         )
+    if query.msa_block_sparse:
+        _, q_tokens_per_cta, _ = prefill_grid_geometry(
+            query.group_size, query.num_kv_heads
+        )
+        max_q_tiles_per_req = (
+            query.max_q_per_req + q_tokens_per_cta - 1
+        ) // q_tokens_per_cta
+        max_union = msa_max_union_blocks(q_tokens_per_cta)
+        specs.append(
+            ScratchBufferSpec(
+                name="paged_nvfp4.msa_union_blocks",
+                shape=(
+                    query.max_batch,
+                    max_q_tiles_per_req,
+                    query.num_kv_heads,
+                    max_union,
+                ),
+                dtype=torch.int32,
+                device=device,
+            )
+        )
+        specs.append(
+            ScratchBufferSpec(
+                name="paged_nvfp4.msa_union_masks",
+                shape=(
+                    query.max_batch,
+                    max_q_tiles_per_req,
+                    query.num_kv_heads,
+                    max_union,
+                ),
+                dtype=torch.int32,
+                device=device,
+            )
+        )
+        specs.append(
+            ScratchBufferSpec(
+                name="paged_nvfp4.msa_union_counts",
+                shape=(query.max_batch, max_q_tiles_per_req, query.num_kv_heads),
+                dtype=torch.int32,
+                device=device,
+            )
+        )
     if query.caller_owned_placeholders:
         if not query.has_sinks:
             sink_shape = (1, heads) if query.sink_layout == "row" else (heads,)
@@ -294,6 +394,10 @@ class Binding:
     softmax_scale: float
     split_o: torch.Tensor | None = None
     split_lse: torch.Tensor | None = None
+    q2k_indices: torch.Tensor | None = None
+    msa_union_blocks: torch.Tensor | None = None
+    msa_union_masks: torch.Tensor | None = None
+    msa_union_counts: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -325,6 +429,7 @@ class PreparedPagedNVFP4:
         attention_sink_bias: torch.Tensor | None = None,
         relative_bias_factors: torch.Tensor | None = None,
         relative_bias_projection: torch.Tensor | None = None,
+        q2k_indices: torch.Tensor | None = None,
         softmax_scale: float | None = None,
     ) -> Binding:
         query = self.query
@@ -505,6 +610,37 @@ class PreparedPagedNVFP4:
             rel_fac = q
             rel_proj = sliced.get("paged_nvfp4.dummy_rel_proj", self.dummy_rel_proj)
 
+        if query.msa_block_sparse:
+            if q2k_indices is None:
+                raise ValueError("MSA block-sparse paged_nvfp4 requires q2k_indices")
+            _validate_operand(
+                "q2k_indices",
+                q2k_indices,
+                device=self.device,
+                rank=3,
+                align=4,
+                dtype=torch.int32,
+            )
+            if not q2k_indices.is_contiguous():
+                raise ValueError("q2k_indices must be contiguous")
+            if (
+                int(q2k_indices.shape[0]) != query.num_kv_heads
+                or int(q2k_indices.shape[2]) != MSA_TOPK
+            ):
+                raise ValueError(
+                    "q2k_indices must have shape "
+                    f"({query.num_kv_heads}, >=total_q, {MSA_TOPK}), "
+                    f"got {tuple(q2k_indices.shape)}"
+                )
+            if int(q2k_indices.shape[1]) < total_q:
+                raise ValueError(
+                    "q2k_indices total_q_capacity is smaller than the query tensor"
+                )
+        elif q2k_indices is not None:
+            raise ValueError(
+                "q2k_indices can only be supplied for MSA block-sparse plans"
+            )
+
         scale = (
             float(softmax_scale)
             if softmax_scale is not None
@@ -527,6 +663,10 @@ class PreparedPagedNVFP4:
             softmax_scale=scale,
             split_o=sliced.get("paged_nvfp4.split_o"),
             split_lse=sliced.get("paged_nvfp4.split_lse"),
+            q2k_indices=q2k_indices,
+            msa_union_blocks=sliced.get("paged_nvfp4.msa_union_blocks"),
+            msa_union_masks=sliced.get("paged_nvfp4.msa_union_masks"),
+            msa_union_counts=sliced.get("paged_nvfp4.msa_union_counts"),
         )
 
     def run(self, binding: Binding) -> torch.Tensor:
@@ -551,10 +691,40 @@ class PreparedPagedNVFP4:
         }
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
+            if self.query.msa_block_sparse:
+                union_tensors = {
+                    "q2k_indices": binding.q2k_indices,
+                    "page_table": binding.page_table,
+                    "cache_seqlens": binding.cache_seqlens,
+                    "cu_seqlens_q": binding.cu_seqlens_q,
+                    "msa_union_blocks": binding.msa_union_blocks,
+                    "msa_union_masks": binding.msa_union_masks,
+                    "msa_union_counts": binding.msa_union_counts,
+                }
+                union_args = _pack_operands(_MSA_UNION_OPERANDS, union_tensors)
+                run_compiled(
+                    self.programs["msa_union"],
+                    (*union_args, Int32(max_q), stream),
+                )
             args = _pack_operands(_PREFILL_OPERANDS, tensors)
             partial_lse_arg = (
                 _kernel_operand(binding.split_lse, cutlass.Float32, 4)
                 if split_kv
+                else None
+            )
+            union_blocks_arg = (
+                _kernel_operand(binding.msa_union_blocks, cutlass.Int32, 4)
+                if self.query.msa_block_sparse
+                else None
+            )
+            union_masks_arg = (
+                _kernel_operand(binding.msa_union_masks, cutlass.Int32, 4)
+                if self.query.msa_block_sparse
+                else None
+            )
+            union_counts_arg = (
+                _kernel_operand(binding.msa_union_counts, cutlass.Int32, 4)
+                if self.query.msa_block_sparse
                 else None
             )
             work_slots = Int32(max(self.config.work_slots, 1))
@@ -564,6 +734,9 @@ class PreparedPagedNVFP4:
                 (
                     *args,
                     partial_lse_arg,
+                    union_blocks_arg,
+                    union_masks_arg,
+                    union_counts_arg,
                     Int32(max_q),
                     work_slots,
                     partial_rows_cap,
@@ -611,6 +784,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         has_sinks=bool(caps.has_sinks),
         sink_layout=caps.sink_layout,
         has_factored_relative_bias=bool(caps.has_factored_relative_bias),
+        msa_block_sparse=bool(caps.msa_block_sparse),
         caller_owned_placeholders=bool(caps.caller_owned_placeholders),
     )
     validate_query(query)

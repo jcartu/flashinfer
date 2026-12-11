@@ -51,6 +51,7 @@ class Caps:
     has_relative_bias: bool = False
     sink_layout: str = "head"
     tail_pages_per_request: int = 0
+    msa_block_sparse: bool = False
 
 
 def plan(
@@ -81,6 +82,7 @@ def bind(
     tail_v_cache: torch.Tensor | None = None,
     tail_k_scales: torch.Tensor | None = None,
     tail_v_scales: torch.Tensor | None = None,
+    q2k_indices: torch.Tensor | None = None,
     softmax_scale: float | None = None,
 ) -> Binding:
     """Bind caller tensors to a prepared plan (capture-safe: no allocation).
@@ -95,7 +97,10 @@ def bind(
     ``cache_seqlens [B]`` (KV length including the new rows), ``cu_seqlens_q
     [B + 1]``; FP8 caches take float32 ``k_descale``/``v_descale`` of shape
     ``[1]``, ``[B]`` or ``[B, Hkv]`` per ``Caps.descale_layout``.  ``scratch`` is the
-    caller-owned buffers of ``plan.scratch_specs()``.
+    caller-owned buffers of ``plan.scratch_specs()``.  For ``msa_block_sparse=True``,
+    pass contiguous int32 ``q2k_indices [Hkv, >=total_q, 16]``; live KV entries
+    (positions ``< cache_seqlens[b]``) must be finite while unused page tails
+    ``>= cache_seqlens[b]`` are masked before PV MMA.
 
     A plan with ``Caps.has_relative_bias`` takes BF16 ``relative_attention_bias
     [T, Hq, extent]`` (more rows allowed).  Query row ``t`` of a request sits at
@@ -150,6 +155,7 @@ def bind(
         tail_v_cache=tail_v_cache,
         tail_k_scales=tail_k_scales,
         tail_v_scales=tail_v_scales,
+        q2k_indices=q2k_indices,
         softmax_scale=softmax_scale,
     )
 
@@ -220,6 +226,7 @@ def supports(
     has_relative_bias: bool = False,
     sink_layout: str = "head",
     tail_pages_per_request: int = 0,
+    msa_block_sparse: bool = False,
 ) -> bool:
     """Whether a layer family's geometry is within this op's contract."""
     try:
@@ -241,6 +248,7 @@ def supports(
                 has_relative_bias=bool(has_relative_bias),
                 sink_layout=str(sink_layout),
                 tail_pages_per_request=int(tail_pages_per_request),
+                msa_block_sparse=bool(msa_block_sparse),
             )
         )
     except (TypeError, ValueError):

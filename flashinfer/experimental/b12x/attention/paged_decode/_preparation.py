@@ -22,12 +22,13 @@ from b12x.attention._shared._relative_prep import make_dummy_part
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
 from .._shared.nvfp4 import is_nvfp4_kv_format
+from ._kernel import MSA_TOPK
 from ._kv_write import compile_paged_kv_write, kv_write_operands
 from ._tuning import TUNING, PagedDecodeConfig, PagedDecodeQuery, _consumer_warps
 
 _FORWARD_ID = "attention.paged_decode.forward"
 _MERGE_ID = "attention.paged_decode.merge"
-_COMPILE_VERSION = 8
+_COMPILE_VERSION = 9
 _KV_CUTE_DTYPE = {
     "bfloat16": cutlass.BFloat16,
     "float8_e4m3fn": cutlass.Uint8,
@@ -159,6 +160,7 @@ def _forward_kernel(query: PagedDecodeQuery, config: PagedDecodeConfig):
         has_relative_bias=query.has_relative_bias,
         sink_layout=query.sink_layout,
         tail_pages_per_request=query.tail_pages_per_request,
+        msa_block_sparse=query.msa_block_sparse,
     )
 
 
@@ -176,6 +178,7 @@ def _merge_kernel(query: PagedDecodeQuery, config: PagedDecodeConfig):
         heads_per_cta=heads_per_cta,
         has_sinks=query.has_sinks,
         sink_layout=query.sink_layout,
+        msa_block_sparse=query.msa_block_sparse,
     )
 
 
@@ -210,9 +213,11 @@ def compile_paged_decode(query_payload, config_payload, ordinal):
             )
             for _, rank, dt, align in _FORWARD_OPERANDS
         ]
+        q2k_arg = _fake_operand(cutlass.Int32, 3, 4) if query.msa_block_sparse else None
         programs["forward"] = b12x_compile(
             _forward_kernel(query, config),
             *fwd_args,
+            q2k_arg,
             Float32(1.0),
             stream,
             compile_spec=KernelCompileSpec.from_key(_FORWARD_ID, _COMPILE_VERSION, key),
@@ -303,6 +308,7 @@ class Binding:
     tail_k_scales: torch.Tensor
     tail_v_scales: torch.Tensor
     softmax_scale: float
+    q2k_indices: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -337,6 +343,7 @@ class PreparedPagedDecode:
         tail_v_cache: torch.Tensor | None = None,
         tail_k_scales: torch.Tensor | None = None,
         tail_v_scales: torch.Tensor | None = None,
+        q2k_indices: torch.Tensor | None = None,
         softmax_scale: float | None = None,
     ) -> Binding:
         """Validate caller tensors against the prepared contract (no allocation,
@@ -723,6 +730,35 @@ class PreparedPagedDecode:
             )
         else:
             o_part, lse_part = self.dummy_part
+        if query.msa_block_sparse:
+            if q2k_indices is None:
+                raise ValueError("MSA block-sparse paged_decode requires q2k_indices")
+            _validate_operand(
+                "q2k_indices", q2k_indices, device=self.device, rank=3, align=4
+            )
+            if q2k_indices.dtype != torch.int32:
+                raise ValueError(
+                    f"q2k_indices must have dtype torch.int32, got {q2k_indices.dtype}"
+                )
+            if not q2k_indices.is_contiguous():
+                raise ValueError("q2k_indices must be contiguous")
+            if (
+                int(q2k_indices.shape[0]) != query.num_kv_heads
+                or int(q2k_indices.shape[2]) != MSA_TOPK
+            ):
+                raise ValueError(
+                    "q2k_indices must have shape "
+                    f"({query.num_kv_heads}, >=total_q, {MSA_TOPK}), "
+                    f"got {tuple(q2k_indices.shape)}"
+                )
+            if int(q2k_indices.shape[1]) < total_q:
+                raise ValueError(
+                    "q2k_indices total_q_capacity is smaller than the query tensor"
+                )
+        elif q2k_indices is not None:
+            raise ValueError(
+                "q2k_indices can only be supplied for MSA block-sparse plans"
+            )
         scale = (
             float(softmax_scale)
             if softmax_scale is not None
@@ -748,6 +784,7 @@ class PreparedPagedDecode:
             tail_k_scales=tail_k_scales_bound,
             tail_v_scales=tail_v_scales_bound,
             softmax_scale=scale,
+            q2k_indices=q2k_indices,
         )
 
     def write_kv(
@@ -934,6 +971,11 @@ class PreparedPagedDecode:
         }
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
+            q2k_arg = (
+                _kernel_operand(binding.q2k_indices, cutlass.Int32, 4)
+                if query.msa_block_sparse
+                else None
+            )
             run_compiled(
                 self.programs["forward"],
                 (
@@ -945,6 +987,7 @@ class PreparedPagedDecode:
                         )
                         for name, _, dt, align in _FORWARD_OPERANDS
                     ),
+                    q2k_arg,
                     Float32(binding.softmax_scale),
                     stream,
                 ),
@@ -993,6 +1036,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         has_relative_bias=bool(caps.has_relative_bias),
         sink_layout=str(caps.sink_layout),
         tail_pages_per_request=int(caps.tail_pages_per_request),
+        msa_block_sparse=bool(caps.msa_block_sparse),
     )
     TUNING.validate_query(query, None)
     compile_query = TUNING.encode_query(replace(query, autotune_effort="default"))

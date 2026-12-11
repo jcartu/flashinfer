@@ -51,6 +51,8 @@ from .._shared.nvfp4 import LOG2_E, _extract_e4m3_broadcast
 
 WARP_Q_ROWS = 16
 REL_RANK = 16
+MSA_BLOCK_TOKENS = 128
+MSA_TOPK = 16
 # Bounded so FP16 MMA accumulators cannot overflow for any finite E4M3 K/V (|K|,|V| <= 448):
 #   QK (D=128): 128 * 1.0 * 448 = 57,344 < 65,504
 #   QK (D=256): 256 * 0.5 * 448 = 57,344 < 65,504
@@ -60,6 +62,11 @@ Q_FP8_MAX = 1.0
 Q_FP8_MAX_D256 = 0.5
 P_FP8_SCALE = 4.0
 _SUBTILE_BYTES_16x128 = 16 * 128  # 2048 B per [16, 128] XOR-swizzled E4M3 subtile
+
+
+def msa_max_union_blocks(q_tokens_per_cta: int) -> int:
+    """Return the exact worst-case distinct MSA block count for one prefill CTA."""
+    return int(q_tokens_per_cta) * MSA_TOPK
 
 
 def _make_prefill_e4m3_shared_storage_cls(
@@ -203,6 +210,9 @@ def _run_e4m3_dequant_producer_half(
     page_size: cutlass.Constexpr,
     stage_rows: cutlass.Constexpr,
     head_dim: cutlass.Constexpr,
+    mUnionBlocks: cute.Tensor | None = None,
+    q_tile_idx: Int32 = Int32(0),
+    msa_block_sparse: cutlass.Constexpr = False,
 ):
     """Load 16x128 NVFP4 elements across 1 warp (2 lanes/row = 64 cols/lane), dequant to E4M3 SMEM."""
     mCacheFlat = cute.flatten(mCache)
@@ -241,6 +251,7 @@ def _run_e4m3_dequant_producer_half(
     )
     chunk_base = half * Int32(4)
 
+    pt_width = mPageTable.shape[1]
     t = Int32(0)
     while t < ntiles:
         buf = t % Int32(num_stages)
@@ -248,16 +259,36 @@ def _run_e4m3_dequant_producer_half(
         if t >= Int32(num_stages):
             cute.arch.mbarrier_wait(empty_mbar + buf, phase=(use - Int32(1)) & Int32(1))
 
-        row_abs = chunk_start + t * Int32(stage_rows) + row_in_stage
         stage_base = (
             payload_base_addr
             + buf * Int32(stage_bytes)
             + Int32(plane_offset_bytes)
             + subtile_off
         )
-        if row_abs >= first_key and row_abs < last_key_exclusive:
-            page_idx = Int64(mPageTable[request_idx, row_abs // Int32(page_size)])
-            slot = Int64(row_abs % Int32(page_size))
+        in_bounds = False
+        page_idx = Int64(0)
+        slot = Int64(0)
+        if const_expr(msa_block_sparse):
+            block_j = t >> Int32(2)
+            sub_stage = t & Int32(3)
+            block_id = mUnionBlocks[request_idx, q_tile_idx, kv_head_idx, block_j]
+            slot_i32 = sub_stage * Int32(stage_rows) + row_in_stage
+            row_abs = block_id * Int32(MSA_BLOCK_TOKENS) + slot_i32
+            in_bounds = (
+                (block_id >= Int32(0))
+                and (block_id < pt_width)
+                and (row_abs < last_key_exclusive)
+            )
+            if in_bounds:
+                page_idx = Int64(mPageTable[request_idx, block_id])
+                slot = Int64(slot_i32)
+        else:
+            row_abs = chunk_start + t * Int32(stage_rows) + row_in_stage
+            in_bounds = row_abs >= first_key and row_abs < last_key_exclusive
+            if in_bounds:
+                page_idx = Int64(mPageTable[request_idx, row_abs // Int32(page_size)])
+                slot = Int64(row_abs % Int32(page_size))
+        if in_bounds:
             d_off = page_idx * d_s0 + slot * d_s1 + d_h_off + d_col_off
             s_off = page_idx * s_s0 + slot * s_s1 + s_h_off + s_col_off
             sf = ld_global_nc_u32(s_base_ptr + s_off)
@@ -469,8 +500,10 @@ def _mask_subtile_kv(
     causal_hi: cute.Tensor,
     window_lo: cute.Tensor,
     has_window: cutlass.Constexpr,
+    row_sel: cute.Tensor | None = None,
+    use_row_sel: cutlass.Constexpr = False,
 ):
-    """Apply bounds, causal, and optional sliding-window mask to ``frag_S[mma_kv, :]``."""
+    """Apply bounds, causal, optional window, and optional MSA mask to ``frag_S[mma_kv, :]``."""
     for reg_id in cutlass.range_constexpr(8):
         row_slot = (reg_id % 4) // 2
         key_rel = key_offset + lane_pair_base + Int32(8 * (reg_id // 4) + (reg_id % 2))
@@ -478,6 +511,8 @@ def _mask_subtile_kv(
         masked = (key_rel >= tile_tokens) or (key_abs > causal_hi[row_slot])
         if const_expr(has_window):
             masked = masked or (key_abs < window_lo[row_slot])
+        if const_expr(use_row_sel):
+            masked = masked or (row_sel[row_slot] == Int32(0))
         if masked:
             frag_S[mma_kv, reg_id] = Float32(-Float32.inf)
 
@@ -650,6 +685,182 @@ def _split_kv_request_num_splits(
     return cutlass.select_(ns > Int32(0), ns, Int32(1))
 
 
+class PagedNVFP4MsaUnionKernel:
+    """Warp-parallel MSA block-list union builder aligned to ``paged_nvfp4`` Q tiles.
+
+    One 32-thread CTA owns ``(request_idx, q_tile_idx, kv_head_idx)``, deduplicating
+    valid causal block IDs from ``mQ2KIndices[kv_head, q_row, 0..15]`` across the
+    ``q_tokens_per_cta`` (<= 32) query tokens of the tile using ``vote_ballot_sync``
+    and writing ``mUnionBlocks``, ``mUnionMasks`` (1 bit per local token), and
+    ``mUnionCounts``.
+    """
+
+    def __init__(self, *, q_tokens_per_cta: int, page_size: int = 128):
+        if not (1 <= int(q_tokens_per_cta) <= 32):
+            raise ValueError(
+                f"MSA union kernel requires 1 <= q_tokens_per_cta <= 32, got {q_tokens_per_cta}"
+            )
+        if int(page_size) != MSA_BLOCK_TOKENS:
+            raise ValueError(
+                f"MSA union kernel requires page_size={MSA_BLOCK_TOKENS}, got {page_size}"
+            )
+        self.q_tokens_per_cta = int(q_tokens_per_cta)
+        self.page_size = int(page_size)
+        self.max_union_blocks = msa_max_union_blocks(self.q_tokens_per_cta)
+
+    def _get_shared_storage_cls(self):
+        cap = self.max_union_blocks
+
+        class SharedStorage:
+            pass
+
+        SharedStorage.__annotations__ = {
+            "blocks": cute.struct.MemRange[cutlass.Int32, cap],
+            "masks": cute.struct.MemRange[cutlass.Uint32, cap],
+        }
+        return cute.struct(SharedStorage)
+
+    @cute.jit
+    def __call__(
+        self,
+        mQ2KIndices: cute.Tensor,  # [Hkv, Q_cap, 16] i32
+        mPageTable: cute.Tensor,  # [B, W] i32
+        mSeqLens: cute.Tensor,  # [B] i32
+        mCuSeqlensQ: cute.Tensor,  # [B + 1] i32
+        mUnionBlocks: cute.Tensor,  # [B, max_qt, Hkv, max_union] i32
+        mUnionMasks: cute.Tensor,  # [B, max_qt, Hkv, max_union] i32
+        mUnionCounts: cute.Tensor,  # [B, max_qt, Hkv] i32
+        max_q_per_req: Int32,
+        stream: cuda.CUstream,
+    ):
+        batch = mSeqLens.shape[0]
+        num_kv_heads = mQ2KIndices.shape[0]
+        q_tiles = (max_q_per_req + Int32(self.q_tokens_per_cta - 1)) // Int32(
+            self.q_tokens_per_cta
+        )
+        self.kernel(
+            mQ2KIndices,
+            mPageTable,
+            mSeqLens,
+            mCuSeqlensQ,
+            mUnionBlocks,
+            mUnionMasks,
+            mUnionCounts,
+        ).launch(
+            grid=(q_tiles, num_kv_heads, batch),
+            block=[32, 1, 1],
+            smem=self._get_shared_storage_cls().size_in_bytes(),
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        mQ2KIndices: cute.Tensor,
+        mPageTable: cute.Tensor,
+        mSeqLens: cute.Tensor,
+        mCuSeqlensQ: cute.Tensor,
+        mUnionBlocks: cute.Tensor,
+        mUnionMasks: cute.Tensor,
+        mUnionCounts: cute.Tensor,
+    ):
+        q_tile_idx, kv_head_idx, request_idx = cute.arch.block_idx()
+        lane, _, _ = cute.arch.thread_idx()
+
+        q_start = mCuSeqlensQ[request_idx]
+        qo_len = mCuSeqlensQ[request_idx + Int32(1)] - q_start
+        seq_len = mSeqLens[request_idx]
+        q_tile_base = q_tile_idx * Int32(self.q_tokens_per_cta)
+        if qo_len <= Int32(0) or seq_len <= Int32(0) or q_tile_base >= qo_len:
+            if lane == Int32(0):
+                mUnionBlocks[request_idx, q_tile_idx, kv_head_idx, Int32(0)] = Int32(-1)
+                mUnionMasks[request_idx, q_tile_idx, kv_head_idx, Int32(0)] = Int32(0)
+                mUnionCounts[request_idx, q_tile_idx, kv_head_idx] = Int32(0)
+            _exit_thread()
+
+        smem = cutlass.utils.SmemAllocator()
+        storage = smem.allocate(self._get_shared_storage_cls())
+        s_blocks = storage.blocks.get_tensor(
+            cute.make_layout((self.max_union_blocks,), stride=(1,))
+        )
+        s_masks = storage.masks.get_tensor(
+            cute.make_layout((self.max_union_blocks,), stride=(1,))
+        )
+
+        context_len = seq_len - qo_len
+        q_tile_len = cutlass.select_(
+            q_tile_base + Int32(self.q_tokens_per_cta) < qo_len,
+            Int32(self.q_tokens_per_cta),
+            qo_len - q_tile_base,
+        )
+        pt_width = mPageTable.shape[1]
+        q2k_cap = mQ2KIndices.shape[1]
+        union_count = Int32(0)
+
+        tok = Int32(0)
+        while tok < q_tile_len:
+            q_row = q_start + q_tile_base + tok
+            visible_len = context_len + q_tile_base + tok + Int32(1)
+            visible_len = cutlass.select_(visible_len < seq_len, visible_len, seq_len)
+            visible_blocks = cutlass.select_(
+                visible_len > Int32(0),
+                Int32(1) + (visible_len - Int32(1)) // Int32(MSA_BLOCK_TOKENS),
+                Int32(0),
+            )
+            tok_bit = Uint32(1) << Uint32(tok)
+
+            my_blk = Int32(-1)
+            if lane < Int32(MSA_TOPK) and q_row >= Int32(0) and q_row < q2k_cap:
+                cand = mQ2KIndices[kv_head_idx, q_row, lane]
+                if cand >= Int32(0) and cand < pt_width and cand < visible_blocks:
+                    my_blk = cand
+
+            for list_idx in cutlass.range_constexpr(MSA_TOPK):
+                blk = cute.arch.shuffle_sync(my_blk, Int32(list_idx))
+                if blk >= Int32(0):
+                    found = Int32(0)
+                    found_slot = Int32(0)
+                    base = Int32(0)
+                    while base < union_count and found == Int32(0):
+                        idx = base + lane
+                        match = Int32(0)
+                        if idx < union_count:
+                            if s_blocks[idx] == blk:
+                                match = Int32(1)
+                        ballot = Uint32(cute.arch.vote_ballot_sync(match != Int32(0)))
+                        if ballot != Uint32(0):
+                            lsb = ballot & (Uint32(0) - ballot)
+                            found_slot = base + (Int32(31) - Int32(cute.arch.clz(lsb)))
+                            found = Int32(1)
+                        base += Int32(32)
+                    if found != Int32(0):
+                        if lane == Int32(0):
+                            s_masks[found_slot] = s_masks[found_slot] | tok_bit
+                        cute.arch.sync_warp()
+                    elif union_count < Int32(self.max_union_blocks):
+                        if lane == Int32(0):
+                            s_blocks[union_count] = blk
+                            s_masks[union_count] = tok_bit
+                        union_count += Int32(1)
+                        cute.arch.sync_warp()
+            tok += Int32(1)
+
+        cute.arch.sync_warp()
+        if union_count == Int32(0):
+            if lane == Int32(0):
+                mUnionBlocks[request_idx, q_tile_idx, kv_head_idx, Int32(0)] = Int32(-1)
+                mUnionMasks[request_idx, q_tile_idx, kv_head_idx, Int32(0)] = Int32(0)
+                mUnionCounts[request_idx, q_tile_idx, kv_head_idx] = Int32(0)
+        else:
+            i = lane
+            while i < union_count:
+                mUnionBlocks[request_idx, q_tile_idx, kv_head_idx, i] = s_blocks[i]
+                mUnionMasks[request_idx, q_tile_idx, kv_head_idx, i] = Int32(s_masks[i])
+                i += Int32(32)
+            if lane == Int32(0):
+                mUnionCounts[request_idx, q_tile_idx, kv_head_idx] = union_count
+
+
 class PagedNVFP4PrefillKernel:
     """Warp-specialized 4-producer ldmatrix full-rate FP8-MMA prefill over paged block-16 NVFP4."""
 
@@ -667,6 +878,7 @@ class PagedNVFP4PrefillKernel:
         page_size: int = 128,
         has_factored_relative_bias: bool = False,
         split_kv: bool = False,
+        msa_block_sparse: bool = False,
     ):
         if sink_layout not in ("head", "row"):
             raise ValueError(f"unsupported sink layout {sink_layout!r}")
@@ -703,6 +915,28 @@ class PagedNVFP4PrefillKernel:
         self.page_size = int(page_size)
         self.has_factored_relative_bias = bool(has_factored_relative_bias)
         self.split_kv = bool(split_kv)
+        self.msa_block_sparse = bool(msa_block_sparse)
+        if self.msa_block_sparse:
+            if self.page_size != MSA_BLOCK_TOKENS:
+                raise ValueError(
+                    f"MSA block-sparse prefill requires page_size={MSA_BLOCK_TOKENS}"
+                )
+            if self.q_tokens_per_cta > 32:
+                raise ValueError(
+                    f"MSA block-sparse prefill requires q_tokens_per_cta <= 32, got {self.q_tokens_per_cta}"
+                )
+            if self.window_left >= 0:
+                raise ValueError(
+                    "MSA block-sparse prefill does not support window_left >= 0"
+                )
+            if self.has_sinks:
+                raise ValueError("MSA block-sparse prefill does not support sinks")
+            if self.has_factored_relative_bias:
+                raise ValueError(
+                    "MSA block-sparse prefill does not support factored relative bias"
+                )
+            if self.split_kv:
+                raise ValueError("MSA block-sparse prefill does not support split_kv")
         self.num_warps = (
             self.num_q_warps + 4
         )  # +2 K producer/dequant, +2 V producer/dequant
@@ -728,6 +962,9 @@ class PagedNVFP4PrefillKernel:
         mRelFactors: cute.Tensor,  # [T, Hq, 16] bf16
         mRelProj: cute.Tensor,  # [extent, 16] bf16
         mPartialLSE: cute.Tensor | None,  # [partial_cap, Hq] f32 when split_kv
+        mUnionBlocks: cute.Tensor | None,  # [B, max_qt, Hkv, max_union] i32 when msa
+        mUnionMasks: cute.Tensor | None,  # [B, max_qt, Hkv, max_union] i32 when msa
+        mUnionCounts: cute.Tensor | None,  # [B, max_qt, Hkv] i32 when msa
         max_q_per_req: Int32,
         work_slots: Int32,
         partial_rows_capacity: Int32,
@@ -759,6 +996,9 @@ class PagedNVFP4PrefillKernel:
             mRelFactors,
             mRelProj,
             mPartialLSE,
+            mUnionBlocks,
+            mUnionMasks,
+            mUnionCounts,
             work_slots,
             partial_rows_capacity,
             sm_scale_log2,
@@ -785,6 +1025,9 @@ class PagedNVFP4PrefillKernel:
         mRelFactors: cute.Tensor,
         mRelProj: cute.Tensor,
         mPartialLSE: cute.Tensor | None,
+        mUnionBlocks: cute.Tensor | None,
+        mUnionMasks: cute.Tensor | None,
+        mUnionCounts: cute.Tensor | None,
         work_slots: Int32,
         partial_rows_capacity: Int32,
         sm_scale_log2: Float32,
@@ -893,9 +1136,14 @@ class PagedNVFP4PrefillKernel:
                 tile_begin = split_begin
             if split_end < tile_end:
                 tile_end = split_end
-        ntiles = tile_end - tile_begin
-        if ntiles < Int32(0):
-            ntiles = Int32(0)
+        if const_expr(self.msa_block_sparse):
+            union_count = mUnionCounts[request_idx, q_tile_idx, kv_head_idx]
+            union_count = cutlass.select_(union_count > Int32(0), union_count, Int32(0))
+            ntiles = union_count * Int32(self.page_size // STAGE)
+        else:
+            ntiles = tile_end - tile_begin
+            if ntiles < Int32(0):
+                ntiles = Int32(0)
 
         tidx = lane + warp * Int32(32)
         smem = cutlass.utils.SmemAllocator()
@@ -940,6 +1188,9 @@ class PagedNVFP4PrefillKernel:
                 self.page_size,
                 self.stage_rows,
                 self.head_dim_qk,
+                mUnionBlocks,
+                q_tile_idx,
+                self.msa_block_sparse,
             )
         elif warp >= Int32(NQW + 2):
             _run_e4m3_dequant_producer_half(
@@ -963,6 +1214,9 @@ class PagedNVFP4PrefillKernel:
                 self.page_size,
                 self.stage_rows,
                 self.head_dim_vo,
+                mUnionBlocks,
+                q_tile_idx,
+                self.msa_block_sparse,
             )
         else:
             lane_group = lane // Int32(4)
@@ -1132,26 +1386,77 @@ class PagedNVFP4PrefillKernel:
             q_amax0 = q_scale_log2[0]
             q_amax1 = q_scale_log2[1]
             sm_scale_log2_q = sm_scale_log2 * Float32(1.0 / self.q_fp8_max)
-            warp_max_key = context_len + warp_q_base + Int32(WARP_Q_ROWS - 1)
+            warp_valid_count = qo_len - warp_q_base
+            warp_valid_count = cutlass.select_(
+                warp_valid_count > Int32(0), warp_valid_count, Int32(0)
+            )
+            warp_valid_count = cutlass.select_(
+                warp_valid_count < Int32(WARP_Q_ROWS),
+                warp_valid_count,
+                Int32(WARP_Q_ROWS),
+            )
+            warp_max_key = cutlass.select_(
+                warp_valid_count > Int32(0),
+                context_len + warp_q_base + warp_valid_count - Int32(1),
+                Int32(-1),
+            )
+            warp_valid_mask = (Uint32(1) << Uint32(warp_valid_count)) - Uint32(1)
+            row_sel = cute.make_rmem_tensor(cute.make_layout((2,), stride=(1,)), Int32)
+            row_sel[0] = Int32(1)
+            row_sel[1] = Int32(1)
 
             t = Int32(0)
             while t < ntiles:
                 buf = t % Int32(S)
                 phase = (t // Int32(S)) & Int32(1)
-                tile_base = chunk_start + t * Int32(STAGE)
+                if const_expr(self.msa_block_sparse):
+                    block_j = t >> Int32(2)
+                    sub_stage = t & Int32(3)
+                    block_id = mUnionBlocks[
+                        request_idx, q_tile_idx, kv_head_idx, block_j
+                    ]
+                    block_mask = Uint32(
+                        mUnionMasks[request_idx, q_tile_idx, kv_head_idx, block_j]
+                    )
+                    warp_mask = (
+                        block_mask >> Uint32(warp_tok_in_cta)
+                    ) & warp_valid_mask
+                    tile_base = block_id * Int32(MSA_BLOCK_TOKENS) + sub_stage * Int32(
+                        STAGE
+                    )
+                    stage_active = (
+                        (block_id >= Int32(0))
+                        and (warp_mask != Uint32(0))
+                        and (tile_base <= warp_max_key)
+                        and (tile_base < last_key_exclusive)
+                    )
+                    all_warp_selected = warp_mask == warp_valid_mask
+                    for row_slot in cutlass.range_constexpr(2):
+                        tok_in_cta = warp_tok_in_cta + lane_group + Int32(8 * row_slot)
+                        row_sel[row_slot] = Int32(
+                            ((block_mask >> Uint32(tok_in_cta)) & Uint32(1))
+                            != Uint32(0)
+                        )
+                else:
+                    tile_base = chunk_start + t * Int32(STAGE)
+                    stage_active = tile_base <= warp_max_key
+                    all_warp_selected = True
 
                 cute.arch.mbarrier_wait(full_k_mbar + buf, phase=phase)
-                if tile_base <= warp_max_key:
+                if stage_active:
+                    rem_tokens = last_key_exclusive - tile_base
                     tile_tokens = cutlass.select_(
-                        tile_base + Int32(STAGE) < last_key_exclusive,
+                        rem_tokens > Int32(STAGE),
                         Int32(STAGE),
-                        last_key_exclusive - tile_base,
+                        rem_tokens,
                     )
                     sK_base = payload_base_addr + buf * Int32(self.stage_bytes)
                     sV_base = sK_base + Int32(self.stage_half_bytes)
 
-                    tile_interior = (tile_tokens >= Int32(STAGE)) and (
-                        tile_base + Int32(STAGE - 1) <= causal_hi_min
+                    tile_interior = (
+                        all_warp_selected
+                        and (tile_tokens >= Int32(STAGE))
+                        and (tile_base + Int32(STAGE - 1) <= causal_hi_min)
                     )
                     if const_expr(self.window_left >= 0):
                         tile_interior = tile_interior and (tile_base >= window_lo_max)
@@ -1198,6 +1503,8 @@ class PagedNVFP4PrefillKernel:
                                     causal_hi,
                                     window_lo,
                                     self.window_left >= 0,
+                                    row_sel,
+                                    self.msa_block_sparse,
                                 )
                         else:
                             for r in cutlass.range_constexpr(8):
@@ -1476,8 +1783,12 @@ class PagedNVFP4SplitMergeKernel:
 
 
 __all__ = [
+    "MSA_BLOCK_TOKENS",
+    "MSA_TOPK",
+    "PagedNVFP4MsaUnionKernel",
     "PagedNVFP4PrefillKernel",
     "PagedNVFP4SplitMergeKernel",
     "REL_RANK",
+    "msa_max_union_blocks",
     "prefill_grid_geometry",
 ]
