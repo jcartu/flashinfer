@@ -244,10 +244,24 @@ def _validate_query(query, device):
             raise ValueError(
                 "IQ2_XS requires BF16 activations without activation scaling"
             )
-    if query.recipe == "mxfp4" and (
-        query.activation_mode == "a16" or query.activation_scale_available
-    ):
-        raise ValueError("MXFP4 requires quantized activations without a global scale")
+    if query.recipe == "mxfp4" and query.activation_scale_available:
+        raise ValueError("MXFP4 does not use an activation global scale")
+    if query.recipe == "mxfp4" and query.activation_mode == "a16":
+        from ._nvfp4_tc_gemv import nvfp4_tc_gemv_max_rows
+
+        geom_ok = (
+            query.num_tokens <= nvfp4_tc_gemv_max_rows()
+            and (query.num_tokens <= 32 or query.out_features >= 1024)
+            and query.in_features % 8 == 0
+            and query.padded_in_features % 64 == 0
+            and query.out_features % 8 == 0
+            and query.source_aligned
+        )
+        dev_ok = device is None or device.compute_capability in ((12, 0), (12, 1))
+        if not (geom_ok and dev_ok):
+            raise ValueError(
+                "MXFP4 A16 execution requires an eligible SM120/SM121 TC-GEMV shape"
+            )
     if query.activation_mode not in ("auto", "a16", "quantized"):
         raise ValueError("activation mode must be auto, a16, or quantized")
     if query.output_mode not in (
@@ -424,8 +438,23 @@ def _nvfp4_tc_gemv_default_config(query, device=None):
     )
 
 
+def _mxfp4_quantized_ok(query, device) -> bool:
+    try:
+        _validate_config(query, BlockscaledConfig(mode="quantized"), device)
+    except ValueError:
+        return False
+    return True
+
+
 def _default_config(query, device):
-    if query.activation_mode == "quantized" or query.recipe == "mxfp4":
+    if query.activation_mode == "quantized":
+        return BlockscaledConfig(mode="quantized")
+    if query.recipe == "mxfp4":
+        if query.activation_mode == "a16" or (
+            not _mxfp4_quantized_ok(query, device)
+            and nvfp4_a16_tc_gemv_eligible(query, device)
+        ):
+            return _nvfp4_tc_gemv_default_config(query, device)
         return BlockscaledConfig(mode="quantized")
     sm120 = device is not None and device.compute_capability == (12, 0)
     if (
@@ -641,7 +670,7 @@ def nvfp4_a16_tc_gemv_eligible(query, device):
     return (
         device is not None
         and device.compute_capability in ((12, 0), (12, 1))
-        and query.recipe == "nvfp4"
+        and query.recipe in ("nvfp4", "mxfp4")
         and query.num_tokens <= max_rows
         and (query.num_tokens <= 32 or query.out_features >= 1024)
         and query.in_features % 8 == 0
@@ -708,19 +737,27 @@ def _validate_config(query, config, device):
         )
         or (
             config.a16_backend == "tc_gemv"
-            and (config.mode != "a16" or query.recipe not in ("mxfp8", "nvfp4"))
+            and (
+                config.mode != "a16" or query.recipe not in ("mxfp8", "nvfp4", "mxfp4")
+            )
         )
     ):
         raise ValueError(
-            "explicit packed A16 backend requires MXFP8 or NVFP4 A16 execution"
+            "explicit packed A16 backend requires MXFP8, NVFP4, or MXFP4 A16 execution"
         )
+    if (
+        config.mode == "a16"
+        and query.recipe == "mxfp4"
+        and config.a16_backend != "tc_gemv"
+    ):
+        raise ValueError("MXFP4 A16 execution requires the tc_gemv backend")
     if config.a16_backend == "tc_gemv":
-        if query.recipe == "nvfp4":
+        if query.recipe in ("nvfp4", "mxfp4"):
             from ._nvfp4_tc_gemv import nvfp4_tc_gemv_workspace_bytes
 
             if not nvfp4_a16_tc_gemv_eligible(query, device):
                 raise ValueError(
-                    "NVFP4 TC-GEMV A16 backend is ineligible for this query"
+                    f"{query.recipe.upper()} TC-GEMV A16 backend is ineligible for this query"
                 )
             ws_fn = nvfp4_tc_gemv_workspace_bytes
             active_k = query.padded_in_features
@@ -742,9 +779,9 @@ def _validate_config(query, config, device):
             valid_splits = (1, 2, 3, 4, 5, 7, 8, 10, 16)
         valid_tile_n = (
             (64,)
-            if query.recipe == "nvfp4" and query.num_tokens > 32
+            if query.recipe in ("nvfp4", "mxfp4") and query.num_tokens > 32
             else (16, 32, 64)
-            if query.recipe == "nvfp4"
+            if query.recipe in ("nvfp4", "mxfp4")
             else (16, 32)
         )
         valid_n64_warps = (4, 8) if query.num_tokens > 8 else (4,)
@@ -1104,6 +1141,8 @@ def _tuning_parameters(query, device):
             ):
                 return parameters["mma_warps"] in (4, 8)
             return parameters["mma_warps"] == 4
+        if query.recipe == "mxfp4":
+            return False
         if query.recipe == "nvfp4" and parameters["mma_warps"] is not None:
             return False
         if (
@@ -1227,11 +1266,25 @@ def _tuning_parameters(query, device):
         a16_backends = (*a16_backends, "packed")
     if tc_gemv:
         a16_backends = (*a16_backends, "tc_gemv")
+    if query.recipe == "mxfp4":
+        quantized_ok = _mxfp4_quantized_ok(query, device)
+        if query.activation_mode == "a16":
+            mxfp4_modes = ("a16",)
+        elif query.activation_mode == "quantized":
+            mxfp4_modes = ("quantized",)
+        elif nvfp4_tc_gemv and quantized_ok:
+            mxfp4_modes = ("a16", "quantized")
+        elif nvfp4_tc_gemv:
+            mxfp4_modes = ("a16",)
+        else:
+            mxfp4_modes = ("quantized",)
+    else:
+        mxfp4_modes = ()
 
     return ParameterSpace.create(
         TUNING.knobs,
         values={
-            "mode": ("quantized",)
+            "mode": mxfp4_modes
             if query.recipe == "mxfp4"
             else ("a16",)
             if query.recipe in BLOCK_CODECS
@@ -1318,7 +1371,7 @@ def _equivalence(query, device, config):
             "prefill_variant": pv,
         }
     if config.a16_backend == "tc_gemv":
-        if query.recipe == "nvfp4":
+        if query.recipe in ("nvfp4", "mxfp4"):
             from ._nvfp4_tc_gemv import (
                 effective_nvfp4_tc_gemv_chunk_k,
                 effective_nvfp4_tc_gemv_warps,
@@ -1386,7 +1439,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=75,
+    candidate_contract_version=76,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

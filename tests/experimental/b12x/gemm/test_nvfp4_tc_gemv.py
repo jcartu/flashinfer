@@ -453,3 +453,634 @@ def test_nvfp4_tc_gemv_swiglu_bf16():
     ) as (_, plan):
         blockscaled.mm(source, weight, out=out, workspace=ws, plan=plan)
         assert_close(out, expected)
+
+
+def _make_mxfp4_weight(
+    n: int, k: int, device: str = "cuda", *, logical_k: int | None = None
+):
+    from .test_blockscaled import _dequantize_mxfp4_rows, _quantize_mxfp4_rows
+
+    source = torch.randn(n, k, device=device, dtype=torch.bfloat16) * 0.25
+    packed, scale_rows = _quantize_mxfp4_rows(source)
+    storage = swizzle_block_scale(scale_rows)
+    weight = blockscaled.pack_weight(packed, storage, recipe="mxfp4")
+    if logical_k is not None and logical_k < k:
+        weight = replace(weight, in_features=logical_k)
+    decoded = _dequantize_mxfp4_rows(packed, scale_rows)
+    if logical_k is not None and logical_k < k:
+        decoded = decoded[:, :logical_k]
+    return weight, decoded, storage
+
+
+def test_nvfp4_tc_gemv_dsmem_auto_gating_and_smem_contracts(monkeypatch):
+    from types import SimpleNamespace
+
+    from b12x._lib.utils import dsmem
+    from b12x.gemm.blockscaled._nvfp4_tc_gemv import (
+        NVFP4MultiRowTCGemvKernel,
+        _nvfp4_tc_gemv_auto_dsmem,
+        nvfp4_tc_gemv_smem_bytes,
+    )
+
+    monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
+    monkeypatch.setattr(dsmem, "get_sm_version", lambda _d=None: 120)
+    monkeypatch.setattr(dsmem, "device_cluster_launch_supported", lambda _d=None: True)
+    monkeypatch.setattr(dsmem, "get_active_sm_count", lambda _d=None, stream=None: 188)
+    monkeypatch.setattr(dsmem, "device_sm_limits", lambda _d=None: (101376, 65536))
+
+    # Single-wave N16 split_k in (2, 4) auto-enables DSMEM on SM120.
+    assert (
+        _nvfp4_tc_gemv_auto_dsmem(0, 512, 2, 16, max_rows=8, warps=4, padded_k=2048)
+        is True
+    )
+    assert (
+        _nvfp4_tc_gemv_auto_dsmem(0, 512, 4, 16, max_rows=8, warps=4, padded_k=2048)
+        is True
+    )
+    # Multi-tile N32/N64/N128 and split_k=1/8 do not auto-enable DSMEM.
+    assert (
+        _nvfp4_tc_gemv_auto_dsmem(0, 512, 2, 32, max_rows=8, warps=4, padded_k=2048)
+        is False
+    )
+    assert (
+        _nvfp4_tc_gemv_auto_dsmem(0, 1024, 2, 64, max_rows=16, warps=4, padded_k=2048)
+        is False
+    )
+    assert (
+        _nvfp4_tc_gemv_auto_dsmem(0, 512, 1, 16, max_rows=8, warps=4, padded_k=2048)
+        is False
+    )
+    assert (
+        _nvfp4_tc_gemv_auto_dsmem(0, 512, 8, 16, max_rows=8, warps=4, padded_k=2048)
+        is False
+    )
+
+    # Env kill-switch disables auto DSMEM immediately.
+    monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
+    assert (
+        _nvfp4_tc_gemv_auto_dsmem(0, 512, 2, 16, max_rows=8, warps=4, padded_k=2048)
+        is False
+    )
+    monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
+
+    # Plan memory requirements drop split-K scratch to 0 under DSMEM for both NVFP4 and MXFP4.
+    fake_device = SimpleNamespace(ordinal=0, identity=IDENTITY_SM120)
+    for recipe in ("nvfp4", "mxfp4"):
+        q = BlockscaledQuery(
+            recipe=recipe,
+            num_tokens=8,
+            in_features=2048,
+            padded_in_features=2048,
+            out_features=512,
+            activation_mode="a16",
+            workspace_form="provided",
+            global_scale_kind="multiplier" if recipe == "nvfp4" else "none",
+        )
+        cfg = BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=16,
+            tile_k=64,
+            split_k=4,
+            mma_warps=4,
+            a16_backend="tc_gemv",
+        )
+        plan = blockscaled.plan(q, override=cfg)
+        mem_on = plan._memory_requirements(cfg, fake_device)
+        assert mem_on.scratch == ()
+        monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
+        mem_off = plan._memory_requirements(cfg, fake_device)
+        assert len(mem_off.scratch) == 1
+        assert mem_off.scratch[0].nbytes == nvfp4_tc_gemv_workspace_bytes(8, 512, 4, 16)
+        monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
+
+    # Kernel validation & SMEM sizing contracts.
+    k_nv = NVFP4MultiRowTCGemvKernel(
+        512,
+        2048,
+        2048,
+        1,
+        split_k=4,
+        warps=4,
+        n_per_cta=16,
+        use_dsmem=True,
+        recipe="nvfp4",
+    )
+    k_mx = NVFP4MultiRowTCGemvKernel(
+        512,
+        2048,
+        2048,
+        1,
+        split_k=4,
+        warps=4,
+        n_per_cta=16,
+        use_dsmem=True,
+        recipe="mxfp4",
+    )
+    assert k_nv.scale_group == 16 and k_nv.k_blocks4 == 32 and k_nv.scale_shift == 1
+    assert k_mx.scale_group == 32 and k_mx.k_blocks4 == 16 and k_mx.scale_shift == 2
+    assert nvfp4_tc_gemv_smem_bytes(
+        8, 16, 2048, 4, 4, use_dsmem=True
+    ) == dsmem.dsmem_partials_smem_bytes(4, 8, 1)
+    assert (
+        nvfp4_tc_gemv_smem_bytes(32, 64, 2048, 2, 4, use_dsmem=True)
+        >= 4 * 4 * 32 * 4 * 4 + 16
+    )
+    with pytest.raises(ValueError, match="DSMEM cluster split-K"):
+        NVFP4MultiRowTCGemvKernel(
+            512, 2048, 2048, 1, split_k=1, warps=4, n_per_cta=16, use_dsmem=True
+        )
+    with pytest.raises(ValueError, match="alpha_reciprocal"):
+        NVFP4MultiRowTCGemvKernel(
+            512,
+            2048,
+            2048,
+            1,
+            split_k=1,
+            warps=4,
+            n_per_cta=16,
+            alpha_reciprocal=True,
+            recipe="mxfp4",
+        )
+    with pytest.raises(ValueError, match="recipe"):
+        NVFP4MultiRowTCGemvKernel(512, 2048, 2048, 1, recipe="mxfp8")
+
+
+def test_nvfp4_tc_gemv_dsmem_occupancy_fallback_and_provided_fail_closed(monkeypatch):
+    from types import SimpleNamespace
+
+    from b12x._lib.utils import dsmem
+    from b12x.gemm.blockscaled import _nvfp4_tc_gemv as nv_mod
+
+    monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
+    monkeypatch.delenv("B12X_SM120_DSMEM_SPLIT", raising=False)
+    monkeypatch.setattr(dsmem, "get_sm_version", lambda _d=None: 120)
+    monkeypatch.setattr(dsmem, "device_cluster_launch_supported", lambda _d=None: True)
+    monkeypatch.setattr(dsmem, "get_active_sm_count", lambda _d=None, stream=None: 188)
+    monkeypatch.setattr(dsmem, "device_sm_limits", lambda _d=None: (101376, 65536))
+    monkeypatch.setattr(
+        nv_mod, "validate_launcher_dsmem_cluster", lambda *_a, **_kw: False
+    )
+
+    seen_dsmem: list[bool] = []
+
+    def _fake_cached(
+        ordinal,
+        n,
+        in_features,
+        padded_k,
+        max_rows,
+        split_k,
+        warps,
+        n_per_cta,
+        alpha_reciprocal,
+        use_pdl,
+        evict_ck128=False,
+        pipeline_x=False,
+        use_dsmem=False,
+        recipe="nvfp4",
+    ):
+        seen_dsmem.append(bool(use_dsmem))
+        fn = lambda *_a, **_kw: None
+        fn.use_dsmem = bool(use_dsmem)
+        fn.recipe = recipe
+        return fn
+
+    monkeypatch.setattr(nv_mod, "_compile_nvfp4_tc_gemv_cached", _fake_cached)
+
+    # Direct auto compile falls back cleanly from True -> False when live occupancy rejects cluster.
+    launcher = nv_mod.compile_nvfp4_tc_gemv(
+        0, 512, 2048, 2048, 8, 4, 4, 16, use_pdl=False
+    )
+    assert seen_dsmem == [True, False]
+    assert launcher.use_dsmem is False
+
+    # Explicit use_dsmem=True raises RuntimeError when occupancy rejects cluster.
+    with pytest.raises(RuntimeError, match="cannot launch cluster_size=4"):
+        nv_mod.compile_nvfp4_tc_gemv(
+            0, 512, 2048, 2048, 8, 4, 4, 16, use_pdl=False, use_dsmem=True
+        )
+
+    # Provided-workspace Plan._materialize fails closed if planning budgeted 0 split-K scratch
+    # for DSMEM but live occupancy fell back to a non-DSMEM launcher.
+    monkeypatch.setattr(_preparation, "load_programs", lambda _p: None)
+    monkeypatch.setattr(
+        _preparation, "compile_packed", lambda *_a, **_kw: {"gemm": launcher}
+    )
+    fake_device = SimpleNamespace(ordinal=0, identity=IDENTITY_SM120)
+    for recipe in ("nvfp4", "mxfp4"):
+        q = BlockscaledQuery(
+            recipe=recipe,
+            num_tokens=8,
+            in_features=2048,
+            padded_in_features=2048,
+            out_features=512,
+            activation_mode="a16",
+            workspace_form="provided",
+            global_scale_kind="multiplier" if recipe == "nvfp4" else "none",
+        )
+        cfg = BlockscaledConfig(
+            mode="a16",
+            tile_m=16,
+            tile_n=16,
+            tile_k=64,
+            split_k=4,
+            mma_warps=4,
+            a16_backend="tc_gemv",
+        )
+        plan = blockscaled.plan(q, override=cfg)
+        assert plan._memory_requirements(cfg, fake_device).scratch == ()
+        with pytest.raises(RuntimeError, match="failed live occupancy validation"):
+            plan._materialize(SimpleNamespace(config=cfg), fake_device)
+
+        # Env flip between memory() (budgeted 0 scratch) and materialize() still fails closed.
+        plan_flip = blockscaled.plan(q, override=cfg)
+        assert plan_flip._memory_requirements(cfg, fake_device).scratch == ()
+        monkeypatch.setenv("B12X_TC_GEMV_DSMEM_SPLIT", "0")
+        try:
+            with pytest.raises(RuntimeError, match="failed live occupancy validation"):
+                plan_flip._materialize(SimpleNamespace(config=cfg), fake_device)
+        finally:
+            monkeypatch.delenv("B12X_TC_GEMV_DSMEM_SPLIT", raising=False)
+
+        # Explicitly undersized caller workspace fails closed; sufficiently funded workspace succeeds.
+        needed_ws = _preparation._workspace_bytes(q, cfg, IDENTITY_SM120)
+        q_small = replace(q, workspace_nbytes=max(needed_ws - 1, 0))
+        plan_small = blockscaled.plan(q_small, override=cfg)
+        assert plan_small._memory_requirements(cfg, fake_device).scratch == ()
+        with pytest.raises(RuntimeError, match="failed live occupancy validation"):
+            plan_small._materialize(SimpleNamespace(config=cfg), fake_device)
+
+        q_large = replace(q, workspace_nbytes=needed_ws)
+        plan_large = blockscaled.plan(q_large, override=cfg)
+        assert plan_large._memory_requirements(cfg, fake_device).scratch == ()
+        state = plan_large._materialize(SimpleNamespace(config=cfg), fake_device)
+        assert state.required_workspace == needed_ws
+
+
+@pytest.mark.parametrize("identity", [IDENTITY_SM120, IDENTITY_SM121])
+def test_mxfp4_tc_gemv_tuning_contracts_and_defaults(identity):
+    # Explicit activation_mode="a16" is eligible and defaults to tc_gemv for M <= 80.
+    for m in (1, 7, 8, 16, 32, 64, 80):
+        q = BlockscaledQuery(
+            recipe="mxfp4",
+            num_tokens=m,
+            in_features=5120,
+            padded_in_features=5120,
+            out_features=4096,
+            activation_mode="a16",
+            global_scale_kind="none",
+        )
+        assert nvfp4_a16_tc_gemv_eligible(q, identity)
+        TUNING.validate_query(q, identity)
+        cfg = TUNING.default_config(q, identity)
+        assert cfg.mode == "a16"
+        assert cfg.a16_backend == "tc_gemv"
+        TUNING.validate_config(q, cfg, identity)
+        choices = [c for _, c in TUNING.choices(q, identity)]
+        assert choices and all(
+            c.mode == "a16" and c.a16_backend == "tc_gemv" for c in choices
+        )
+
+    # activation_mode="auto" keeps quantized default (backward-compat) while racing A16 + quantized.
+    q_auto = BlockscaledQuery(
+        recipe="mxfp4",
+        num_tokens=8,
+        in_features=2560,
+        padded_in_features=2560,
+        out_features=512,
+        activation_mode="auto",
+        global_scale_kind="none",
+    )
+    assert TUNING.default_config(q_auto, identity).mode == "quantized"
+    auto_choices = [c for _, c in TUNING.choices(q_auto, identity)]
+    assert any(c.mode == "quantized" for c in auto_choices)
+    assert any(c.mode == "a16" and c.a16_backend == "tc_gemv" for c in auto_choices)
+    assert not any(c.mode == "a16" and c.a16_backend == "auto" for c in auto_choices)
+    for c in auto_choices:
+        TUNING.validate_config(q_auto, c, identity)
+
+    # Non-K256-aligned K=128 with activation_mode="auto" routes cleanly to A16 tc_gemv.
+    q_k128 = BlockscaledQuery(
+        recipe="mxfp4",
+        num_tokens=4,
+        in_features=128,
+        padded_in_features=128,
+        out_features=256,
+        activation_mode="auto",
+        global_scale_kind="none",
+    )
+    assert TUNING.default_config(q_k128, identity).a16_backend == "tc_gemv"
+    k128_choices = [c for _, c in TUNING.choices(q_k128, identity)]
+    assert k128_choices and all(
+        c.mode == "a16" and c.a16_backend == "tc_gemv" for c in k128_choices
+    )
+
+    # K % 256 == 0 where quantized is ineligible (row-strided source or tight workspace_nbytes=0)
+    # must default and enumerate only valid A16 tc_gemv configs without raising ValueError.
+    for q_inelig in (
+        BlockscaledQuery(
+            recipe="mxfp4",
+            num_tokens=8,
+            in_features=256,
+            padded_in_features=256,
+            out_features=512,
+            activation_mode="auto",
+            source_contiguous=False,
+            source_aligned=True,
+            global_scale_kind="none",
+        ),
+        BlockscaledQuery(
+            recipe="mxfp4",
+            num_tokens=8,
+            in_features=256,
+            padded_in_features=256,
+            out_features=512,
+            activation_mode="auto",
+            workspace_form="provided",
+            workspace_nbytes=0,
+            global_scale_kind="none",
+        ),
+    ):
+        TUNING.validate_query(q_inelig, identity)
+        cfg_inelig = TUNING.default_config(q_inelig, identity)
+        assert cfg_inelig.mode == "a16" and cfg_inelig.a16_backend == "tc_gemv"
+        TUNING.validate_config(q_inelig, cfg_inelig, identity)
+        inelig_choices = [c for _, c in TUNING.choices(q_inelig, identity)]
+        assert inelig_choices and all(
+            c.mode == "a16" and c.a16_backend == "tc_gemv" for c in inelig_choices
+        )
+        for c in inelig_choices:
+            TUNING.validate_config(q_inelig, c, identity)
+
+    # Rejects TMA A16, ineligible A16 shapes, and activation global scale.
+    with pytest.raises(ValueError, match="tc_gemv"):
+        TUNING.validate_config(
+            q_auto,
+            BlockscaledConfig(mode="a16", tile_m=16, tile_n=64, tile_k=128, split_k=1),
+            identity,
+        )
+    with pytest.raises(ValueError, match="MXFP4 A16"):
+        TUNING.validate_query(
+            BlockscaledQuery(
+                recipe="mxfp4",
+                num_tokens=81,
+                in_features=2560,
+                padded_in_features=2560,
+                out_features=4096,
+                activation_mode="a16",
+                global_scale_kind="none",
+            ),
+            identity,
+        )
+    with pytest.raises(ValueError, match="global scale"):
+        TUNING.validate_query(
+            replace(q_auto, activation_scale_available=True),
+            identity,
+        )
+
+
+@pytest.mark.parametrize("m", [1, 7, 16, 32])
+@pytest.mark.parametrize("tile_n", [16, 32, 64])
+@pytest.mark.parametrize("split_k", [2, 4])
+def test_nvfp4_tc_gemv_dsmem_cluster_splitk_parity_and_graph_replay(m, tile_n, split_k):
+    from b12x.gemm.blockscaled._nvfp4_tc_gemv import (
+        compile_nvfp4_tc_gemv,
+        nvfp4_tc_gemv_flags_bytes,
+    )
+
+    device = require_b12x()
+    ordinal = torch.cuda.current_device()
+    torch.manual_seed(8100 + m * 17 + tile_n * 3 + split_k)
+    n, k = 384, 1024
+    weight, decoded, scale_bytes = make_weight("nvfp4", n, k)
+    source = torch.randn(m, k, device=device, dtype=torch.bfloat16) * 0.25
+    fp32_ref = source.float() @ decoded.T
+
+    fn_l2 = compile_nvfp4_tc_gemv(
+        ordinal, n, k, k, m, split_k, 4, tile_n, use_pdl=False, use_dsmem=False
+    )
+    fn_dsmem = compile_nvfp4_tc_gemv(
+        ordinal, n, k, k, m, split_k, 4, tile_n, use_pdl=False, use_dsmem=True
+    )
+    fn_dsmem_pdl = compile_nvfp4_tc_gemv(
+        ordinal, n, k, k, m, split_k, 4, tile_n, use_pdl=True, use_dsmem=True
+    )
+    assert fn_l2.use_dsmem is False
+    assert fn_dsmem.use_dsmem is True
+    assert fn_dsmem_pdl.use_dsmem is True
+
+    out_l2 = torch.full((m, n), float("nan"), device=device, dtype=torch.bfloat16)
+    out_dsmem = torch.full((m, n), float("nan"), device=device, dtype=torch.bfloat16)
+    out_pdl = torch.full((m, n), float("nan"), device=device, dtype=torch.bfloat16)
+    ws = torch.empty(
+        nvfp4_tc_gemv_workspace_bytes(m, n, split_k, tile_n),
+        device=device,
+        dtype=torch.uint8,
+    )
+    flags = torch.zeros(
+        nvfp4_tc_gemv_flags_bytes(n, split_k, tile_n) // 4,
+        device=device,
+        dtype=torch.uint32,
+    )
+    stream = torch.cuda.current_stream().cuda_stream
+    fn_l2(
+        source,
+        weight.values,
+        scale_bytes,
+        weight.global_scale,
+        out_l2,
+        ws,
+        flags,
+        stream,
+    )
+    # DSMEM runs with scratch=None and flags=None.
+    fn_dsmem(
+        source,
+        weight.values,
+        scale_bytes,
+        weight.global_scale,
+        out_dsmem,
+        None,
+        None,
+        stream,
+    )
+    fn_dsmem_pdl(
+        source,
+        weight.values,
+        scale_bytes,
+        weight.global_scale,
+        out_pdl,
+        None,
+        None,
+        stream,
+    )
+    torch.cuda.synchronize()
+    _assert_bf16_parity(out_dsmem, out_l2, fp32_ref)
+    torch.testing.assert_close(out_pdl, out_dsmem, atol=0, rtol=0)
+
+    # CUDA-graph capture and replay with zero allocations.
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        capture_stream = torch.cuda.current_stream().cuda_stream
+        fn_dsmem(
+            source,
+            weight.values,
+            scale_bytes,
+            weight.global_scale,
+            out_dsmem,
+            None,
+            None,
+            capture_stream,
+        )
+    for sign in (-1.0, 0.5):
+        source.mul_(sign)
+        fp32_ref = fp32_ref * sign
+        out_dsmem.fill_(float("nan"))
+        alloc_before = torch.cuda.memory_stats()["allocation.all.allocated"]
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.cuda.memory_stats()["allocation.all.allocated"] == alloc_before
+        assert_close(out_dsmem, fp32_ref)
+    graph.reset()
+
+
+@pytest.mark.parametrize("m", [1, 4, 8, 16, 32])
+@pytest.mark.parametrize("tile_n", [16, 32, 64])
+@pytest.mark.parametrize("split_k", [1, 2, 4])
+def test_mxfp4_tc_gemv_a16_parity_splits_and_dsmem(m, tile_n, split_k):
+    from b12x.gemm.blockscaled._nvfp4_tc_gemv import compile_nvfp4_tc_gemv
+
+    device = require_b12x()
+    ordinal = torch.cuda.current_device()
+    torch.manual_seed(9100 + m * 29 + tile_n * 5 + split_k)
+    n, k = 384, 1024
+    weight, decoded, scale_bytes = _make_mxfp4_weight(n, k, device=device)
+    source = torch.randn(m, k, device=device, dtype=torch.bfloat16) * 0.25
+    fp32_ref = source.float() @ decoded.T
+
+    cfg = BlockscaledConfig(
+        mode="a16",
+        tile_m=16,
+        tile_n=tile_n,
+        tile_k=64,
+        split_k=split_k,
+        mma_warps=4,
+        a16_backend="tc_gemv",
+    )
+    out = torch.full((m, n), float("nan"), device=device, dtype=torch.bfloat16)
+    ws = make_workspace(source, weight, activation_mode="a16", out=out, config=cfg)
+    ws.fill_(255)
+    with prepared_execution(
+        source, weight, activation_mode="a16", out=out, workspace=ws, config=cfg
+    ) as (_, plan):
+        actual = blockscaled.mm(source, weight, out=out, workspace=ws, plan=plan)
+        assert_close(actual, fp32_ref)
+
+    if split_k in (2, 4):
+        fn_dsmem = compile_nvfp4_tc_gemv(
+            ordinal, n, k, k, m, split_k, 4, tile_n, use_dsmem=True, recipe="mxfp4"
+        )
+        out_dsmem = torch.full(
+            (m, n), float("nan"), device=device, dtype=torch.bfloat16
+        )
+        stream = torch.cuda.current_stream().cuda_stream
+        fn_dsmem(
+            source, weight.values, scale_bytes, None, out_dsmem, None, None, stream
+        )
+        torch.cuda.synchronize()
+        assert_close(out_dsmem, fp32_ref)
+
+
+def test_mxfp4_tc_gemv_chunk_k_coverage_contract():
+    from b12x.gemm.blockscaled._nvfp4_tc_gemv import effective_nvfp4_tc_gemv_chunk_k
+
+    observed = {
+        effective_nvfp4_tc_gemv_chunk_k(
+            padded_k=k, split_k=1, mma_warps=4, n_per_cta=tile_n
+        )
+        for k in (64, 128, 256, 512, 2048)
+        for tile_n in (16, 64)
+    }
+    assert observed == {64, 128, 256}
+
+
+@pytest.mark.parametrize("k", [64, 128, 256, 512, 2048])
+@pytest.mark.parametrize("tile_n", [16, 64])
+def test_mxfp4_tc_gemv_all_chunk_k_and_padded_tail(k, tile_n):
+    device = require_b12x()
+    torch.manual_seed(9400 + k + tile_n)
+    m, n = 7, 256
+    logical_k = k - 16 if k >= 256 else k
+    weight, decoded, _ = _make_mxfp4_weight(n, k, device=device, logical_k=logical_k)
+    source = torch.randn(m, logical_k, device=device, dtype=torch.bfloat16) * 0.25
+    fp32_ref = source.float() @ decoded.T
+    cfg = BlockscaledConfig(
+        mode="a16",
+        tile_m=16,
+        tile_n=tile_n,
+        tile_k=64,
+        split_k=1,
+        mma_warps=4,
+        a16_backend="tc_gemv",
+    )
+    out = torch.empty(m, n, device=device, dtype=torch.bfloat16)
+    with prepared_execution(
+        source, weight, activation_mode="a16", out=out, config=cfg
+    ) as (_, plan):
+        blockscaled.mm(source, weight, out=out, plan=plan)
+        assert_close(out, fp32_ref)
+
+
+@pytest.mark.parametrize(
+    "recipe,m,n,k,split_k,warps,tile_n,use_pdl,pipeline_x",
+    [
+        ("nvfp4", 16, 256, 2048, 2, 4, 64, False, True),
+        ("nvfp4", 4, 256, 2048, 2, 8, 128, False, False),
+        ("mxfp4", 4, 256, 2048, 4, 4, 16, True, False),
+    ],
+)
+def test_tc_gemv_dsmem_extended_paths(
+    recipe, m, n, k, split_k, warps, tile_n, use_pdl, pipeline_x
+):
+    from b12x.gemm.blockscaled._nvfp4_tc_gemv import compile_nvfp4_tc_gemv
+
+    device = require_b12x()
+    torch.manual_seed(9700 + m + tile_n + int(use_pdl) + int(pipeline_x))
+    source = torch.randn(m, k, device=device, dtype=torch.bfloat16) * 0.25
+    if recipe == "nvfp4":
+        weight, decoded, scale_bytes = make_weight("nvfp4", n, k)
+        gscale = weight.global_scale
+    else:
+        weight, decoded, scale_bytes = _make_mxfp4_weight(n, k, device=device)
+        gscale = None
+    fp32_ref = source.float() @ decoded.T
+    out = torch.empty(m, n, device=device, dtype=torch.bfloat16)
+    fn = compile_nvfp4_tc_gemv(
+        torch.cuda.current_device(),
+        n,
+        k,
+        k,
+        m,
+        split_k,
+        warps,
+        tile_n,
+        use_pdl=use_pdl,
+        pipeline_x=pipeline_x,
+        use_dsmem=True,
+        recipe=recipe,
+    )
+    assert getattr(fn, "use_dsmem", False) is True
+    fn(
+        source,
+        weight.values,
+        scale_bytes,
+        gscale,
+        out,
+        None,
+        None,
+        torch.cuda.current_stream(device).cuda_stream,
+    )
+    torch.cuda.synchronize(device)
+    assert_close(out, fp32_ref)

@@ -183,7 +183,7 @@ def compile_packed(
             )
         if config.mode == "a16":
             if config.a16_backend == "tc_gemv":
-                if query.recipe == "nvfp4":
+                if query.recipe in ("nvfp4", "mxfp4"):
                     from ._nvfp4_tc_gemv import compile_nvfp4_tc_gemv
 
                     return {
@@ -197,6 +197,7 @@ def compile_packed(
                             config.mma_warps or 4,
                             config.tile_n or 16,
                             alpha_reciprocal=query.global_scale_kind == "reciprocal",
+                            recipe=query.recipe,
                         ),
                         **activation_program,
                     }
@@ -448,7 +449,7 @@ def _streamk_workspace_bytes(query, config, device) -> int:
 def _projection_workspace_bytes(query, config, device):
     if config.mode == "a16":
         if config.a16_backend == "tc_gemv":
-            if query.recipe == "nvfp4":
+            if query.recipe in ("nvfp4", "mxfp4"):
                 from ._nvfp4_tc_gemv import nvfp4_tc_gemv_workspace_bytes
 
                 return nvfp4_tc_gemv_workspace_bytes(
@@ -774,19 +775,19 @@ class _PackedExecutionState:
                 return out
             if config.mode == "a16" and config.a16_backend == "tc_gemv":
                 src_2d = source if source.ndim == 2 else source.view(m, q.in_features)
-                if nvfp4:
+                uses_dsmem = getattr(self.programs["gemm"], "use_dsmem", False)
+                if fp4:
                     self.programs["gemm"](
                         src_2d,
                         values,
                         scale_bytes,
-                        global_scale,
+                        global_scale if nvfp4 else None,
                         out.view(m, q.out_features),
-                        workspace if config.split_k > 1 else None,
-                        self.tc_flags,
+                        workspace if (config.split_k > 1 and not uses_dsmem) else None,
+                        None if uses_dsmem else self.tc_flags,
                         cuda_stream_to_int(stream),
                     )
                 else:
-                    uses_dsmem = getattr(self.programs["gemm"], "use_dsmem", False)
                     self.programs["gemm"](
                         src_2d,
                         values,
@@ -924,14 +925,25 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             ),
         )
 
-    def _uses_mxfp8_dsmem(config, ordinal):
+    def _uses_tc_gemv_dsmem(config, ordinal):
         if (
             config.mode != "a16"
             or config.a16_backend != "tc_gemv"
-            or query.recipe == "nvfp4"
             or config.split_k <= 1
         ):
             return False
+        if query.recipe in ("nvfp4", "mxfp4"):
+            from ._nvfp4_tc_gemv import _nvfp4_tc_gemv_auto_dsmem
+
+            return _nvfp4_tc_gemv_auto_dsmem(
+                ordinal,
+                query.out_features,
+                config.split_k,
+                config.tile_n or 16,
+                max_rows=query.num_tokens,
+                warps=config.mma_warps or 4,
+                padded_k=query.padded_in_features,
+            )
         from ._mxfp8_tc_gemv import _mxfp8_tc_gemv_auto_dsmem
 
         return _mxfp8_tc_gemv_auto_dsmem(
@@ -945,15 +957,18 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             padded_k=query.padded_in_features,
         )
 
+    planned_needed: dict[tuple[object, int], int] = {}
+
     def memory(config, device):
         from b12x.preparation import current_plan, current_prepared_state
 
-        uses_dsmem = _uses_mxfp8_dsmem(config, device.ordinal)
+        uses_dsmem = _uses_tc_gemv_dsmem(config, device.ordinal)
         needed = (
             _activation_bytes(query, config)
             if uses_dsmem
             else _workspace_bytes(query, config, device.identity)
         )
+        planned_needed[(config, device.ordinal)] = needed
         scratch = (
             (
                 scratch_buffer_spec(
@@ -1060,7 +1075,6 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
         gemm_uses_dsmem = bool(
             config.mode == "a16"
             and config.a16_backend == "tc_gemv"
-            and query.recipe != "nvfp4"
             and config.split_k > 1
             and getattr(programs.get("gemm"), "use_dsmem", False)
         )
@@ -1069,6 +1083,42 @@ def _plan_bf16(query: BlockscaledQuery, *, invocation=FrozenMapping(), override=
             if gemm_uses_dsmem
             else _workspace_bytes(query, config, device.identity)
         )
+        is_tc_gemv_split = (
+            config.mode == "a16"
+            and config.a16_backend == "tc_gemv"
+            and config.split_k > 1
+        )
+        if query.workspace_form == "provided":
+            if query.workspace_nbytes is not None:
+                if query.workspace_nbytes < needed:
+                    if is_tc_gemv_split and not gemm_uses_dsmem:
+                        raise RuntimeError(
+                            f"{query.recipe.upper()} TC-GEMV DSMEM cluster launch failed live occupancy "
+                            f"validation and requires {needed} workspace bytes, but caller supplied "
+                            f"{query.workspace_nbytes}; retry with B12X_TC_GEMV_DSMEM_SPLIT=0"
+                        )
+                    raise RuntimeError(
+                        f"{query.recipe.upper()} blockscaled plan requires {needed} workspace bytes, "
+                        f"but caller supplied {query.workspace_nbytes}"
+                    )
+            else:
+                budget = planned_needed.get((config, device.ordinal))
+                if (budget is not None and needed > budget) or (
+                    budget is None
+                    and is_tc_gemv_split
+                    and _uses_tc_gemv_dsmem(config, device.ordinal)
+                    and not gemm_uses_dsmem
+                ):
+                    if is_tc_gemv_split and not gemm_uses_dsmem:
+                        raise RuntimeError(
+                            f"{query.recipe.upper()} TC-GEMV DSMEM cluster launch failed live occupancy "
+                            "validation after planning insufficient split-K scratch; retry with "
+                            "B12X_TC_GEMV_DSMEM_SPLIT=0"
+                        )
+                    raise RuntimeError(
+                        f"{query.recipe.upper()} blockscaled plan requires {needed} workspace bytes "
+                        f"after planning {budget}"
+                    )
         workspace = bases = None
         if query.workspace_form == "owned":
             from b12x.preparation import current_prepared_state
