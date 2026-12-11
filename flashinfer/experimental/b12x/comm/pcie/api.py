@@ -35,6 +35,10 @@ from .pcie_oneshot import (
     parse_pcie_oneshot_max_size as parse_oneshot_max_size,
 )
 from .pcie_twoshot_bf16 import PCIeTwoShotBF16
+from .pcie_wire_mxfp8 import (
+    PCIeWireMxfp8RSAG as WireMxfp8RSAG,
+    scale_mma_num_bytes,
+)
 from .pcie_twoshot import (
     PCIeTwoShotSP as TwoShotReduceScatter,
 )
@@ -115,6 +119,8 @@ __all__ = [
     "DmaAllReduce",
     "supports_segmented_all_gather",
     "PCIeTwoShotBF16",
+    "WireMxfp8RSAG",
+    "scale_mma_num_bytes",
     "TwoShotReduceScatter",
     "DcpAllToAll",
     "DcpAllToAllPool",
