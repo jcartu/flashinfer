@@ -38,8 +38,10 @@ def _dtype_name(dtype: torch.dtype) -> str:
 def _sparse_mla_pdl_key(caps, ordinal, prefill_mg_enabled=True):
     del caps, prefill_mg_enabled
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_DECODE_PDL"),
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL"),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_DECODE_PDL", default=True
+        ),
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL", default=True),
     )
 
 

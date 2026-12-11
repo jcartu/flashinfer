@@ -162,6 +162,7 @@ class PagedKVWriteKernel:
             grid=(num_tokens, 1, 1),
             block=[KV_WRITE_THREADS, 1, 1],
             stream=stream,
+            use_pdl=False,
         )
 
     @cute.kernel
@@ -266,6 +267,8 @@ class PagedKVWriteKernel:
                         is_key[i],
                         dst_sf,
                     )
+        cute.arch.sync_threads()
+        cute.arch.griddepcontrol_launch_dependents()
 
     def _load(self, src: Int64):
         """This thread's source vector: 8 BF16 values, or 16 for FP8 / NVFP4."""
@@ -369,7 +372,7 @@ class PagedKVWriteKernel:
 
 
 KV_WRITE_COMPILE_ID = "attention.paged_kv_write"
-KV_WRITE_COMPILE_VERSION = 2
+KV_WRITE_COMPILE_VERSION = 3
 
 
 def kv_write_operands(kv_dtype: str):

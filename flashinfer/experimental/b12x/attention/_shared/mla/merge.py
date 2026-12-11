@@ -1778,7 +1778,9 @@ def _sparse_mla_split_decode_merge_flat_launch(
     )
     vector_output = _merge_vector_tensor(output)
     vector_partials = _merge_vector_tensor(tmp_output)
-    use_pdl = sm120_consumer_pdl_enabled(output.device, env_var="B12X_MLA_MERGE_PDL")
+    use_pdl = sm120_consumer_pdl_enabled(
+        output.device, env_var="B12X_MLA_MERGE_PDL", default=True
+    )
     m_rows = int(output.shape[0])
     reg_direct_mode = _select_reg_direct_mode(
         m_rows, static_num_chunks_or_none, int(output.shape[2])

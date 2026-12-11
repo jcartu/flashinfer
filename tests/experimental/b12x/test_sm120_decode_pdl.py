@@ -201,22 +201,53 @@ def test_pdl_helper_gating_and_env_precedence(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", lambda _dev: 120)
     monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
     monkeypatch.delenv("B12X_TEST_OP_PDL", raising=False)
-    # Opt-in by default so pipelines without producer launch_dependents keep
-    # standard launches unless explicitly enabled.
+    # Global helper defaults to opt-in (default=False); verified op families
+    # explicitly pass default=True, and both respect global and per-op overrides.
     assert sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL") is False
     assert (
         sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL", default=True) is True
     )
 
-    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
-    assert sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL") is True
-
-    monkeypatch.setenv("B12X_TEST_OP_PDL", "0")
-    assert sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL") is False
-
     monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    assert (
+        sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL", default=True) is False
+    )
+
     monkeypatch.setenv("B12X_TEST_OP_PDL", "1")
     assert sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL") is True
+    assert (
+        sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL", default=True) is True
+    )
+
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    monkeypatch.setenv("B12X_TEST_OP_PDL", "0")
+    assert sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL") is False
+    assert (
+        sm120_consumer_pdl_enabled(0, env_var="B12X_TEST_OP_PDL", default=True) is False
+    )
+
+    # Mixed-GPU safety: implicit current-device forms normalize to integer
+    # ordinals via _normalize_cuda_device before invoking cached get_sm_version().
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+    monkeypatch.delenv("B12X_TEST_OP_PDL", raising=False)
+    active_dev = [0]
+    seen_devs: list[object] = []
+
+    def _fake_sm(dev):
+        seen_devs.append(dev)
+        return 120 if dev == 0 else 90
+
+    monkeypatch.setattr("b12x._lib.utils.device.torch.cuda.is_available", lambda: True)
+    monkeypatch.setattr(
+        "b12x._lib.utils.device.torch.cuda.current_device", lambda: active_dev[0]
+    )
+    monkeypatch.setattr("b12x._lib.utils.pdl.get_sm_version", _fake_sm)
+    for implicit in (None, "cuda", torch.device("cuda")):
+        active_dev[0] = 0
+        assert sm120_consumer_pdl_enabled(implicit, default=True) is True
+        active_dev[0] = 1
+        assert sm120_consumer_pdl_enabled(implicit, default=True) is False
+    assert seen_devs == [0, 1, 0, 1, 0, 1]
 
 
 def test_preparation_program_cache_isolates_pdl_env_toggles(
@@ -226,6 +257,7 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
     from b12x.attention.compressed_sparse_mla._preparation import (
         compile_compressed_sparse_mla,
     )
+    from b12x.attention.dsa_indexer._mxfp4_preparation import compile_fused_mxfp4
     from b12x.attention.sparse_mla._preparation import compile_sparse_mla
     from b12x.gemm.bf16_gemv._preparation import compile_gemv
     from b12x.gemm.blockscaled._preparation import compile_packed
@@ -243,16 +275,19 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
         "B12X_BF16_GEMV_PDL",
         "B12X_MLA_DECODE_PDL",
         "B12X_MLA_MERGE_PDL",
+        "B12X_DSA_INDEXER_PDL",
         "B12X_W4A8_COMPACT_PDL",
     ):
         monkeypatch.delenv(var, raising=False)
 
+    # (label, factory, args, env_var, default_on, multi_key)
     cases = [
         (
             "blockscaled_mxfp8",
             compile_packed,
             ({"q": 1}, {"c": 1}, None, None, 0, 188, (12, 0)),
             "B12X_MXFP8_TC_GEMV_PDL",
+            False,
             True,
         ),
         (
@@ -260,6 +295,7 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
             compile_packed,
             ({"q": 2}, {"c": 2}, None, None, 0, 188, (12, 0)),
             "B12X_NVFP4_TC_GEMV_PDL",
+            False,
             True,
         ),
         (
@@ -267,6 +303,7 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
             compile_gemv,
             ({"q": 1}, {"c": 1}, 0),
             "B12X_BF16_GEMV_PDL",
+            None,  # mixed: TC/Dual-TC default=True, SIMT/MMA _kernel default=False
             False,
         ),
         (
@@ -274,6 +311,15 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
             compile_gate,
             ({"q": 1}, {"c": 1}, 0),
             "B12X_BF16_GEMV_PDL",
+            None,  # mixed: TC delegates to default=True, fused/other default=False
+            False,
+        ),
+        (
+            "dsa_indexer_mxfp4",
+            compile_fused_mxfp4,
+            ({"q": 1}, {"c": 1}, 0),
+            "B12X_DSA_INDEXER_PDL",
+            False,
             False,
         ),
         (
@@ -282,12 +328,14 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
             ({"q": 1}, {"c": 1}, 0),
             "B12X_MLA_DECODE_PDL",
             True,
+            True,
         ),
         (
             "compressed_sparse_mla_merge",
             compile_compressed_sparse_mla,
             ({"q": 2}, {"c": 2}, 0),
             "B12X_MLA_MERGE_PDL",
+            True,
             True,
         ),
         (
@@ -296,6 +344,7 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
             ("fake_caps", 0, True),
             "B12X_MLA_DECODE_PDL",
             True,
+            True,
         ),
         (
             "sparse_mla_merge",
@@ -303,10 +352,11 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
             ("fake_caps_2", 0, True),
             "B12X_MLA_MERGE_PDL",
             True,
+            True,
         ),
     ]
 
-    for label, factory, args, env_var, multi_key in cases:
+    for label, factory, args, env_var, default_on, multi_key in cases:
         calls: list[object] = []
 
         def _stub(*_args, _calls=calls):
@@ -317,50 +367,62 @@ def test_preparation_program_cache_isolates_pdl_env_toggles(
         with monkeypatch.context() as mp:
             mp.setattr(factory, "_function", _stub)
             with PreparationProgramCache().activate():
-                mp.setenv(env_var, "0")
-                entry_off = factory(*args)
-                assert factory(*args) is entry_off, (
-                    f"{label}: expected cache hit for PDL=0"
+                entry_default = factory(*args)
+                assert factory(*args) is entry_default, (
+                    f"{label}: expected cache hit for default entry"
                 )
                 assert len(calls) == 1
 
-                mp.setenv(env_var, "1")
-                entry_on = factory(*args)
-                assert entry_on is not entry_off, (
-                    f"{label}: toggling {env_var} served stale cached preparation"
+                if default_on is None:
+                    # Mixed family (bf16_gemv): unset has (True, False), while
+                    # explicit 1 -> (True, True) and explicit 0 -> (False, False).
+                    mp.setenv(env_var, "1")
+                    entry_on = factory(*args)
+                    assert entry_on is not entry_default
+                    mp.setenv(env_var, "0")
+                    entry_off = factory(*args)
+                    assert entry_off is not entry_default and entry_off is not entry_on
+                    mp.delenv(env_var, raising=False)
+                    mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
+                    assert factory(*args) is entry_off
+                    mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
+                    assert factory(*args) is entry_on
+                    assert len(calls) == 3
+                    continue
+
+                same_val = "1" if default_on else "0"
+                flip_val = "0" if default_on else "1"
+
+                mp.setenv(env_var, same_val)
+                assert factory(*args) is entry_default, (
+                    f"{label}: explicit {env_var}={same_val} should match SM120 default entry"
                 )
-                assert factory(*args) is entry_on, (
-                    f"{label}: expected cache hit for PDL=1"
+                assert len(calls) == 1
+
+                mp.setenv(env_var, flip_val)
+                entry_op_flip = factory(*args)
+                assert entry_op_flip is not entry_default, (
+                    f"{label}: toggling {env_var}={flip_val} served stale cached preparation"
                 )
+                assert factory(*args) is entry_op_flip
                 assert len(calls) == 2
 
-                mp.setenv(env_var, "0")
-                assert factory(*args) is entry_off, (
-                    f"{label}: toggling back to PDL=0 should reuse original entry"
-                )
-                assert len(calls) == 2
-
-                # Verify global B12X_SM120_CONSUMER_PDL toggle also isolates entries.
                 mp.delenv(env_var, raising=False)
-                mp.setenv("B12X_SM120_CONSUMER_PDL", "0")
-                entry_global_off = factory(*args)
-                assert entry_global_off is entry_off, (
-                    f"{label}: global B12X_SM120_CONSUMER_PDL=0 should match all-off entry"
+                mp.setenv("B12X_SM120_CONSUMER_PDL", flip_val)
+                entry_global_flip = factory(*args)
+                assert entry_global_flip is not entry_default, (
+                    f"{label}: global B12X_SM120_CONSUMER_PDL={flip_val} served stale default entry"
                 )
-                mp.setenv("B12X_SM120_CONSUMER_PDL", "1")
-                entry_global_on = factory(*args)
-                assert entry_global_on is not entry_off, (
-                    f"{label}: global B12X_SM120_CONSUMER_PDL=1 served stale PDL=0 entry"
-                )
-                assert factory(*args) is entry_global_on
+                assert factory(*args) is entry_global_flip
                 if multi_key:
-                    assert entry_global_on is not entry_on, (
-                        f"{label}: global PDL=1 should be distinct from single-op PDL=1"
-                    )
+                    assert entry_global_flip is not entry_op_flip
                     assert len(calls) == 3
                 else:
-                    assert entry_global_on is entry_on
+                    assert entry_global_flip is entry_op_flip
                     assert len(calls) == 2
+
+                mp.setenv("B12X_SM120_CONSUMER_PDL", same_val)
+                assert factory(*args) is entry_default
 
     # compile_fused_moe combines default-ON B12X_W4A8_COMPACT_PDL (default=True)
     # with default-ON SM120 consumer PDL (default=True).
@@ -469,6 +531,150 @@ def test_pdl_ast_contract_all_decode_kernels() -> None:
                 )
                 assert not wait_in_loop, (
                     f"{path.name}:{node.lineno}: griddepcontrol_wait() must not sit inside a loop"
+                )
+
+
+def test_mxfp8_tc_gemv_no_global_loads_before_pdl_wait_ast() -> None:
+    """MXFP8MultiRowTCGemvKernel must not issue weight/scale/activation loads before
+    griddepcontrol_wait() in either the n_tiles == 1 or n_tiles == 2 branch."""
+    b12x_root = Path(inspect.getfile(mla_kernel)).parents[3]
+    path = b12x_root / "gemm" / "blockscaled" / "_mxfp8_tc_gemv.py"
+    tree = ast.parse(path.read_text(), filename=str(path))
+
+    kernel_fn = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ClassDef) and node.name == "MXFP8MultiRowTCGemvKernel":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "kernel":
+                    kernel_fn = item
+                    break
+    assert kernel_fn is not None, "MXFP8MultiRowTCGemvKernel.kernel not found"
+
+    global_load_names = {
+        "_load_weight_v8_u32",
+        "_load_u8",
+        "_load_v4_u32",
+        "_ld_global_u8",
+        "_ld_global_nc_u8",
+        "_ld_global_evict_v8_u32",
+        "_ld_global_nc_evict_v8_u32",
+        "_ld_global_nc_v4_u32_ro",
+        "ld_global_v4_u32",
+        "ld_global_cs_v4_u32",
+        "ld_global_nc_v4_u32",
+    }
+
+    def _call_name(call: ast.Call) -> str:
+        if isinstance(call.func, ast.Name):
+            return call.func.id
+        if isinstance(call.func, ast.Attribute):
+            return call.func.attr
+        return ""
+
+    # Locate the top-level `if cutlass.const_expr(self.n_tiles == 1):` split and check
+    # both branches independently: first global load line must come strictly after wait.
+    n_tiles_if = None
+    for stmt in kernel_fn.body:
+        if isinstance(stmt, ast.If) and "n_tiles == 1" in ast.unparse(stmt.test):
+            n_tiles_if = stmt
+            break
+    assert n_tiles_if is not None, "n_tiles == 1 branch not found in MXFP8 kernel"
+
+    for branch_name, stmts in (
+        ("n_tiles==1", n_tiles_if.body),
+        ("n_tiles==2", n_tiles_if.orelse),
+    ):
+        wait_lines: list[int] = []
+        load_lines: list[int] = []
+        for stmt in stmts:
+            for sub in ast.walk(stmt):
+                if isinstance(sub, ast.Call):
+                    cname = _call_name(sub)
+                    if cname == "griddepcontrol_wait":
+                        wait_lines.append(sub.lineno)
+                    elif cname in global_load_names:
+                        load_lines.append(sub.lineno)
+        assert wait_lines, (
+            f"MXFP8MultiRowTCGemvKernel ({branch_name}) missing griddepcontrol_wait"
+        )
+        assert load_lines, (
+            f"MXFP8MultiRowTCGemvKernel ({branch_name}) found no global loads"
+        )
+        assert min(wait_lines) < min(load_lines), (
+            f"MXFP8MultiRowTCGemvKernel ({branch_name}) loads global memory at line "
+            f"{min(load_lines)} before griddepcontrol_wait at line {min(wait_lines)}"
+        )
+
+
+def test_pdl_producer_launch_dependents_contract() -> None:
+    """Each promoted decode producer kernel class must emit griddepcontrol_launch_dependents()."""
+    b12x_root = Path(inspect.getfile(mla_kernel)).parents[3]
+    producer_classes = [
+        (
+            b12x_root / "attention" / "paged_decode" / "_kv_write.py",
+            ("PagedKVWriteKernel",),
+        ),
+        (
+            b12x_root / "attention" / "_shared" / "mla" / "merge.py",
+            ("SparseMLASplitDecodeMergeKernel", "SparseMLASplitDecodeSinkMergeKernel"),
+        ),
+        (
+            b12x_root / "gemm" / "bf16_gemv" / "_dual_tc.py",
+            ("DualBf16TCGemvKernel",),
+        ),
+        (
+            b12x_root / "gemm" / "bf16_gemv" / "_kernel.py",
+            ("SmallNGemvKernel", "Bf16GemmKernel"),
+        ),
+        (
+            b12x_root / "gemm" / "bf16_gemv" / "_tensor_core.py",
+            ("TensorCoreGemvKernel",),
+        ),
+        (
+            b12x_root / "gemm" / "wo_projection" / "_tc_gemv.py",
+            ("GroupedWoaTCGemvKernel",),
+        ),
+    ]
+    for path, expected_classes in producer_classes:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        classes = {
+            node.name: node for node in tree.body if isinstance(node, ast.ClassDef)
+        }
+        for cls_name in expected_classes:
+            cls_node = classes.get(cls_name)
+            assert cls_node is not None, f"{path.name}: missing class {cls_name}"
+            kernel_fn = next(
+                (
+                    n
+                    for n in cls_node.body
+                    if isinstance(n, ast.FunctionDef) and n.name == "kernel"
+                ),
+                None,
+            )
+            assert kernel_fn is not None, f"{path.name}:{cls_name}: missing kernel()"
+            launch_lines = [
+                n.lineno
+                for n in ast.walk(kernel_fn)
+                if isinstance(n, ast.Attribute)
+                and n.attr == "griddepcontrol_launch_dependents"
+            ]
+            assert launch_lines, (
+                f"{path.name}:{cls_name}.kernel: missing griddepcontrol_launch_dependents()"
+            )
+            # For epilogue-signaling producers, verify launch_dependents sits in
+            # the tail of kernel() (after the midpoint / mainloop body).
+            if cls_name in {
+                "PagedKVWriteKernel",
+                "DualBf16TCGemvKernel",
+                "SmallNGemvKernel",
+                "Bf16GemmKernel",
+            }:
+                body_start = kernel_fn.body[0].lineno
+                body_end = kernel_fn.end_lineno or kernel_fn.body[-1].lineno
+                midpoint = (body_start + body_end) // 2
+                assert max(launch_lines) >= midpoint, (
+                    f"{path.name}:{cls_name}.kernel: griddepcontrol_launch_dependents() "
+                    f"at line {max(launch_lines)} precedes epilogue midpoint {midpoint}"
                 )
 
 
@@ -2048,4 +2254,606 @@ def test_pdl_delayed_activation_producer_all_decode_kernels(
         ),
         min_edges=2,
         label="mla_decode_and_merge_delayed_q",
+    )
+
+
+@torch.inference_mode()
+def test_pdl_chained_producer_edges_sm120(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify new producer launch_dependents edges (paged_kv_write, MLA merge + sink merge -> wo,
+    dual_tc -> tc, simt bf16 -> tc, mma bf16 -> tc) preserve 0-ULP bit-exact parity on every
+    poisoned CUDA-graph replay."""
+    from b12x.attention import paged_kv_write
+    from b12x.preparation import PreparedCall, PreparationSession
+
+    device = _require_sm120()
+    ordinal = torch.cuda.current_device()
+    gen = torch.Generator(device="cpu").manual_seed(202612)
+
+    def _capture_and_replay(
+        run_fn, poison_fn, *, check_fn=None, repeats: int = 4
+    ) -> None:
+        # Warmup eager before capture.
+        run_fn()
+        torch.cuda.synchronize(device)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run_fn()
+        torch.cuda.synchronize(device)
+        for _ in range(repeats):
+            poison_fn()
+            torch.cuda.synchronize(device)
+            graph.replay()
+            torch.cuda.synchronize(device)
+            if check_fn is not None:
+                check_fn()
+
+    def _assert_untouched_slots_byte_exact(
+        tensor: torch.Tensor,
+        expected: torch.Tensor,
+        untouched_page0_slots: tuple[int, ...],
+    ) -> None:
+        t_bytes = tensor.view(torch.uint8)
+        e_bytes = expected.view(torch.uint8)
+        for slot_idx in untouched_page0_slots:
+            assert torch.equal(t_bytes[0, slot_idx], e_bytes[0, slot_idx])
+        assert torch.equal(t_bytes[1:], e_bytes[1:])
+
+    # 1. PagedKVWriteKernel producer (BF16 data-dependent chain into PDL TC-GEMV, plus FP8/NVFP4
+    #    padded-slot preservation under open PreparationSession and CUDA-graph replay).
+    num_tokens, num_pages, page_size, num_kv_heads, head_dim = 8, 2, 8, 4, 128
+    untouched_p0 = (4, 7)
+    key_a = (
+        torch.randn((num_tokens, num_kv_heads, head_dim), generator=gen) * 0.25
+    ).to(device=device, dtype=torch.bfloat16)
+    val_a = (
+        torch.randn((num_tokens, num_kv_heads, head_dim), generator=gen) * 0.25
+    ).to(device=device, dtype=torch.bfloat16)
+    key_b = (
+        torch.randn((num_tokens, num_kv_heads, head_dim), generator=gen) * 0.25
+    ).to(device=device, dtype=torch.bfloat16)
+    val_b = (
+        torch.randn((num_tokens, num_kv_heads, head_dim), generator=gen) * 0.25
+    ).to(device=device, dtype=torch.bfloat16)
+    key_live = key_a.clone()
+    val_live = val_a.clone()
+    slots = torch.tensor([0, 1, 2, 3, -1, 5, 6, -1], dtype=torch.int64, device=device)
+
+    # 1a. BF16 paged_kv_write -> data-dependent TC-GEMV consuming the written k_cache rows.
+    k_flat_dim = num_kv_heads * head_dim
+    n_gemv, sk_kv = 256, 2
+    w_kv = (torch.randn((n_gemv, k_flat_dim), generator=gen) * 0.2).to(
+        device=device, dtype=torch.bfloat16
+    )
+    kv_tc_sc = torch.empty(
+        tc_splitk_scratch_bytes(page_size, n_gemv, sk_kv) // 4,
+        dtype=torch.float32,
+        device=device,
+    )
+    kv_tc_fl = torch.zeros(
+        tc_splitk_flags_bytes(n_gemv, sk_kv) // 4,
+        dtype=torch.uint32,
+        device=device,
+    )
+    tc_kv_off = compile_tc_projection(
+        ordinal, page_size, sk_kv, n_gemv, k_flat_dim, "bfloat16", use_pdl=False
+    )
+    tc_kv_on = compile_tc_projection(
+        ordinal, page_size, sk_kv, n_gemv, k_flat_dim, "bfloat16", use_pdl=True
+    )
+
+    k_sentinel_bf16 = torch.full(
+        (num_pages, page_size, num_kv_heads, head_dim),
+        1.25,
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    v_sentinel_bf16 = torch.full_like(k_sentinel_bf16, -0.75)
+    k_cache_bf16 = k_sentinel_bf16.clone()
+    v_cache_bf16 = v_sentinel_bf16.clone()
+    kv_out_off = torch.empty((page_size, n_gemv), dtype=torch.bfloat16, device=device)
+    kv_out_on = torch.empty_like(kv_out_off)
+    bf16_decl = paged_kv_write.plan(
+        paged_kv_write.Caps(
+            device=device,
+            kv_dtype="bfloat16",
+            num_kv_heads=num_kv_heads,
+            head_dim_k=head_dim,
+            head_dim_v=head_dim,
+            page_size=page_size,
+        )
+    )
+    bf16_args = dict(
+        key=key_live,
+        value=val_live,
+        k_cache=k_cache_bf16,
+        v_cache=v_cache_bf16,
+        slot_mapping=slots,
+        k_scale=torch.ones((1,), dtype=torch.float32, device=device),
+        v_scale=torch.ones((1,), dtype=torch.float32, device=device),
+    )
+    with PreparationSession(device=device, autotune=False) as sess:
+        bf16_plan = sess.prepare(
+            (
+                bf16_decl.request(
+                    name="kv_bf16",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(**bf16_args)
+                    ),
+                ),
+            )
+        ).plans["kv_bf16"]
+
+        def _kv_chain_off():
+            paged_kv_write.run(bf16_plan, **bf16_args)
+            tc_kv_off(
+                k_cache_bf16[0].view(page_size, k_flat_dim),
+                w_kv,
+                kv_out_off,
+                scratch=kv_tc_sc,
+                flags=kv_tc_fl,
+            )
+
+        def _kv_chain_on():
+            paged_kv_write.run(bf16_plan, **bf16_args)
+            tc_kv_on(
+                k_cache_bf16[0].view(page_size, k_flat_dim),
+                w_kv,
+                kv_out_on,
+                scratch=kv_tc_sc,
+                flags=kv_tc_fl,
+            )
+
+        def _poison_bf16_kv(out_buf: torch.Tensor) -> None:
+            k_cache_bf16.copy_(k_sentinel_bf16)
+            v_cache_bf16.copy_(v_sentinel_bf16)
+            out_buf.zero_()
+
+        # Mutate live inputs to key_b/val_b after capture, restore sentinel before every replay.
+        key_live.copy_(key_b)
+        val_live.copy_(val_b)
+        _capture_and_replay(
+            _kv_chain_off,
+            lambda: _poison_bf16_kv(kv_out_off),
+            repeats=1,
+        )
+        ref_k_cache = k_cache_bf16.clone()
+        ref_v_cache = v_cache_bf16.clone()
+        ref_kv_out = kv_out_off.clone()
+
+        def _check_bf16_kv_replay() -> None:
+            assert torch.equal(
+                k_cache_bf16.view(torch.uint16), ref_k_cache.view(torch.uint16)
+            )
+            assert torch.equal(
+                v_cache_bf16.view(torch.uint16), ref_v_cache.view(torch.uint16)
+            )
+            assert torch.equal(
+                kv_out_on.view(torch.uint16), ref_kv_out.view(torch.uint16)
+            )
+            for written_slot in (0, 1, 2, 3, 5, 6):
+                assert torch.equal(
+                    k_cache_bf16[0, written_slot].view(torch.uint16),
+                    key_b[written_slot].view(torch.uint16),
+                )
+                assert torch.equal(
+                    v_cache_bf16[0, written_slot].view(torch.uint16),
+                    val_b[written_slot].view(torch.uint16),
+                )
+            _assert_untouched_slots_byte_exact(
+                k_cache_bf16, k_sentinel_bf16, untouched_p0
+            )
+            _assert_untouched_slots_byte_exact(
+                v_cache_bf16, v_sentinel_bf16, untouched_p0
+            )
+
+        _capture_and_replay(
+            _kv_chain_on,
+            lambda: _poison_bf16_kv(kv_out_on),
+            check_fn=_check_bf16_kv_replay,
+        )
+
+    # 1b. FP8 and NVFP4 paged_kv_write CUDA-graph replay parity + byte-exact untouched slots.
+    for kv_dtype in ("float8_e4m3fn", "nvfp4_4o6k"):
+        decl = paged_kv_write.plan(
+            paged_kv_write.Caps(
+                device=device,
+                kv_dtype=kv_dtype,
+                num_kv_heads=num_kv_heads,
+                head_dim_k=head_dim,
+                head_dim_v=head_dim,
+                page_size=page_size,
+            )
+        )
+        if kv_dtype == "nvfp4_4o6k":
+            k_sentinel = torch.full(
+                (num_pages, page_size, num_kv_heads, head_dim // 2),
+                0xA5,
+                dtype=torch.uint8,
+                device=device,
+            )
+            v_sentinel = torch.full_like(k_sentinel, 0x5A)
+            ks_sentinel = torch.full(
+                (num_pages, page_size, num_kv_heads, head_dim // 16),
+                0x3C,
+                dtype=torch.uint8,
+                device=device,
+            )
+            vs_sentinel = torch.full_like(ks_sentinel, 0xC3)
+            k_c = k_sentinel.clone()
+            v_c = v_sentinel.clone()
+            k_s = ks_sentinel.clone()
+            v_s = vs_sentinel.clone()
+            args = dict(
+                key=key_live,
+                value=val_live,
+                k_cache=k_c,
+                v_cache=v_c,
+                slot_mapping=slots,
+                k_scales=k_s,
+                v_scales=v_s,
+            )
+        else:
+            k_sentinel = torch.full(
+                (num_pages, page_size, num_kv_heads, head_dim),
+                0xA5,
+                dtype=torch.uint8,
+                device=device,
+            )
+            v_sentinel = torch.full_like(k_sentinel, 0x5A)
+            ks_sentinel = None
+            vs_sentinel = None
+            k_c = k_sentinel.clone()
+            v_c = v_sentinel.clone()
+            k_s = None
+            v_s = None
+            args = dict(
+                key=key_live,
+                value=val_live,
+                k_cache=k_c,
+                v_cache=v_c,
+                slot_mapping=slots,
+                k_scale=torch.ones((1,), dtype=torch.float32, device=device),
+                v_scale=torch.ones((1,), dtype=torch.float32, device=device),
+            )
+        with PreparationSession(device=device, autotune=False) as sess:
+            plan = sess.prepare(
+                (
+                    decl.request(
+                        name=f"kv_{kv_dtype}",
+                        prepare_call=lambda st, _args=args: PreparedCall(
+                            run=lambda: st.run(**_args)
+                        ),
+                    ),
+                )
+            ).plans[f"kv_{kv_dtype}"]
+
+            def _poison_quant_kv() -> None:
+                k_c.copy_(k_sentinel)
+                v_c.copy_(v_sentinel)
+                if k_s is not None:
+                    k_s.copy_(ks_sentinel)
+                    v_s.copy_(vs_sentinel)
+
+            # Eager reference vs CUDA-graph replay must be bit-exact and preserve every
+            # untouched K/V (and NVFP4 scale) slot byte-for-byte.
+            _poison_quant_kv()
+            paged_kv_write.run(plan, **args)
+            torch.cuda.synchronize(device)
+            k_ref = k_c.clone()
+            v_ref = v_c.clone()
+            ks_ref = k_s.clone() if k_s is not None else None
+            vs_ref = v_s.clone() if v_s is not None else None
+
+            def _check_quant_kv_replay() -> None:
+                assert torch.equal(k_c, k_ref)
+                assert torch.equal(v_c, v_ref)
+                assert not torch.equal(k_c[0, 0], k_sentinel[0, 0])
+                assert not torch.equal(v_c[0, 0], v_sentinel[0, 0])
+                _assert_untouched_slots_byte_exact(k_c, k_sentinel, untouched_p0)
+                _assert_untouched_slots_byte_exact(v_c, v_sentinel, untouched_p0)
+                if ks_ref is not None:
+                    assert torch.equal(k_s, ks_ref)
+                    assert torch.equal(v_s, vs_ref)
+                    _assert_untouched_slots_byte_exact(k_s, ks_sentinel, untouched_p0)
+                    _assert_untouched_slots_byte_exact(v_s, vs_sentinel, untouched_p0)
+
+            _capture_and_replay(
+                lambda: paged_kv_write.run(plan, **args),
+                _poison_quant_kv,
+                check_fn=_check_quant_kv_replay,
+            )
+
+    # 2. 3-stage MLA decode -> MLA merge (regular + sink merge!) -> GroupedWoaTCGemvKernel
+    #    under captured CUDA-graph replay with zero-poisoned intermediates verified every replay.
+    rows, heads = 4, 8
+    q_src, mc, mi, ec, ei = _make_dsv4_mla_case(
+        rows=rows, heads=heads, main_width=128, extra_width=256, device=device, seed=101
+    )
+    ml = torch.tensor([128, 96, 64, 32], dtype=torch.int32, device=device)
+    el = torch.tensor([256, 128, 64, 32], dtype=torch.int32, device=device)
+    ws = _make_mla_workspace(
+        rows=rows, heads=heads, width=384, max_chunks=8, device=device
+    )
+    mla_mid = torch.empty((rows, heads, 512), dtype=torch.bfloat16, device=device)
+    groups, rank, width, sk = 2, 1024, 2048, 2
+    wa, sa = _make_mxfp8_weight(groups * rank, width, device, seed=109)
+    pos = torch.arange(rows, dtype=torch.int64, device=device)
+    cs_cache = torch.randn((16, 64), generator=gen, dtype=torch.float32).to(device)
+    wo_sc = torch.empty(
+        wo_a16_tc_gemv_splitk_bytes(rows, groups, rank, sk) // 4,
+        dtype=torch.float32,
+        device=device,
+    )
+    wo_fl = torch.zeros(
+        wo_a16_tc_gemv_flags_bytes(groups, rank, sk) // 4,
+        dtype=torch.uint32,
+        device=device,
+    )
+    wo_out_off = torch.empty((rows, groups * rank), dtype=torch.bfloat16, device=device)
+    wo_out_on = torch.empty_like(wo_out_off)
+    attn_sink = (
+        torch.randn((heads,), generator=gen, dtype=torch.float32).to(device) * 0.1
+    )
+    wo_off_fn = compile_grouped_woa_tc_gemv(
+        ordinal, groups, rank, width, rows, sk, 4, use_pdl=False
+    )
+    wo_on_fn = compile_grouped_woa_tc_gemv(
+        ordinal, groups, rank, width, rows, sk, 4, use_pdl=True
+    )
+    monkeypatch.delenv("B12X_MLA_DECODE_PDL", raising=False)
+    monkeypatch.delenv("B12X_MLA_MERGE_PDL", raising=False)
+
+    for sink_arg in (None, attn_sink):
+        mla_kwargs = dict(
+            q_all=q_src,
+            swa_k_cache=mc,
+            swa_indices=mi,
+            swa_topk_lengths=ml,
+            indexed_k_cache=ec,
+            indexed_indices=ei,
+            indexed_topk_lengths=el,
+            indexed_page_size=64,
+            workspace=ws,
+            sm_scale=512**-0.5,
+            swa_page_size=64,
+            forced_num_splits=4,
+            attn_sink=sink_arg,
+        )
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+        _capture_and_replay(
+            lambda: (
+                mla_kernel.run_unified_decode(out=mla_mid, **mla_kwargs),
+                wo_off_fn(
+                    mla_mid.view(rows, groups, width),
+                    pos,
+                    cs_cache,
+                    wa,
+                    sa,
+                    wo_out_off,
+                    wo_sc,
+                    wo_fl,
+                    None,
+                ),
+            ),
+            lambda: (mla_mid.zero_(), wo_out_off.zero_()),
+            repeats=1,
+        )
+        ref_mla = mla_mid.clone()
+        ref_wo = wo_out_off.clone()
+
+        def _check_mla_replay(_ref_mla=ref_mla, _ref_wo=ref_wo) -> None:
+            assert torch.equal(mla_mid.view(torch.uint16), _ref_mla.view(torch.uint16))
+            assert torch.equal(wo_out_on.view(torch.uint16), _ref_wo.view(torch.uint16))
+
+        monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+        _capture_and_replay(
+            lambda: (
+                mla_kernel.run_unified_decode(out=mla_mid, **mla_kwargs),
+                wo_on_fn(
+                    mla_mid.view(rows, groups, width),
+                    pos,
+                    cs_cache,
+                    wa,
+                    sa,
+                    wo_out_on,
+                    wo_sc,
+                    wo_fl,
+                    None,
+                ),
+            ),
+            lambda: (mla_mid.zero_(), wo_out_on.zero_()),
+            check_fn=_check_mla_replay,
+        )
+
+    # 3. DualBf16TCGemvKernel (producer) -> TensorCoreGemvKernel under CUDA-graph replay.
+    m, k, n_a, n_b, n_out, sk_d = 4, 2048, 2048, 256, 512, 2
+    x = (torch.randn((m, k), generator=gen) * 0.2).to(
+        device=device, dtype=torch.bfloat16
+    )
+    wa_bf16 = (torch.randn((n_a, k), generator=gen) * 0.2).to(
+        device=device, dtype=torch.bfloat16
+    )
+    wb_bf16 = (torch.randn((n_b, k), generator=gen) * 0.2).to(
+        device=device, dtype=torch.bfloat16
+    )
+    wc_bf16 = (torch.randn((n_out, n_a), generator=gen) * 0.2).to(
+        device=device, dtype=torch.bfloat16
+    )
+    d_sc = torch.empty(
+        dual_tc_scratch_numel(n_a, n_b, m, sk_d), dtype=torch.float32, device=device
+    )
+    d_fl = torch.zeros(dual_tc_flags_numel(n_a, n_b), dtype=torch.uint32, device=device)
+    t_sc = torch.empty(
+        tc_splitk_scratch_bytes(m, n_out, sk_d) // 4, dtype=torch.float32, device=device
+    )
+    t_fl = torch.zeros(
+        tc_splitk_flags_bytes(n_out, sk_d) // 4, dtype=torch.uint32, device=device
+    )
+    oa = torch.empty((m, n_a), dtype=torch.bfloat16, device=device)
+    ob = torch.empty((m, n_b), dtype=torch.float32, device=device)
+    oc_off = torch.empty((m, n_out), dtype=torch.bfloat16, device=device)
+    oc_on = torch.empty_like(oc_off)
+
+    dual_off = compile_dual_tc_projection(ordinal, m, sk_d, n_a, n_b, k, use_pdl=False)
+    dual_on = compile_dual_tc_projection(ordinal, m, sk_d, n_a, n_b, k, use_pdl=True)
+    tc_off = compile_tc_projection(
+        ordinal, m, sk_d, n_out, n_a, "bfloat16", use_pdl=False
+    )
+    tc_on = compile_tc_projection(
+        ordinal, m, sk_d, n_out, n_a, "bfloat16", use_pdl=True
+    )
+
+    _capture_and_replay(
+        lambda: (
+            dual_off(x, wa_bf16, wb_bf16, oa, ob, scratch=d_sc, flags=d_fl),
+            tc_off(oa, wc_bf16, oc_off, scratch=t_sc, flags=t_fl),
+        ),
+        lambda: (oa.zero_(), ob.zero_(), oc_off.zero_()),
+        repeats=1,
+    )
+    ref_oa, ref_ob, ref_oc = oa.clone(), ob.clone(), oc_off.clone()
+
+    def _check_dual_replay() -> None:
+        assert torch.equal(oa.view(torch.uint16), ref_oa.view(torch.uint16))
+        assert torch.equal(ob.view(torch.uint32), ref_ob.view(torch.uint32))
+        assert torch.equal(oc_on.view(torch.uint16), ref_oc.view(torch.uint16))
+
+    _capture_and_replay(
+        lambda: (
+            dual_on(x, wa_bf16, wb_bf16, oa, ob, scratch=d_sc, flags=d_fl),
+            tc_on(oa, wc_bf16, oc_on, scratch=t_sc, flags=t_fl),
+        ),
+        lambda: (oa.zero_(), ob.zero_(), oc_on.zero_()),
+        check_fn=_check_dual_replay,
+    )
+
+    # 4. SmallNGemvKernel ("simt" producer) -> TensorCoreGemvKernel under CUDA-graph replay.
+    n_small = 64
+    w_sm = (torch.randn((n_small, k), generator=gen) * 0.2).to(
+        device=device, dtype=torch.bfloat16
+    )
+    w_sm2 = (torch.randn((n_out, n_small), generator=gen) * 0.2).to(
+        device=device, dtype=torch.bfloat16
+    )
+    mid_sm = torch.empty((m, n_small), dtype=torch.bfloat16, device=device)
+    out_sm_off = torch.empty((m, n_out), dtype=torch.bfloat16, device=device)
+    out_sm_on = torch.empty_like(out_sm_off)
+    simt_off = compile_projection(
+        ordinal,
+        "simt",
+        4,
+        n_small,
+        k,
+        "bfloat16",
+        "bfloat16",
+        "bfloat16",
+        None,
+        128,
+        use_pdl=False,
+    )
+    simt_on = compile_projection(
+        ordinal,
+        "simt",
+        4,
+        n_small,
+        k,
+        "bfloat16",
+        "bfloat16",
+        "bfloat16",
+        None,
+        128,
+        use_pdl=True,
+    )
+    tc_sm_off = compile_tc_projection(
+        ordinal, m, 1, n_out, n_small, "bfloat16", use_pdl=False
+    )
+    tc_sm_on = compile_tc_projection(
+        ordinal, m, 1, n_out, n_small, "bfloat16", use_pdl=True
+    )
+    _capture_and_replay(
+        lambda: (simt_off(x, w_sm, mid_sm), tc_sm_off(mid_sm, w_sm2, out_sm_off)),
+        lambda: (mid_sm.zero_(), out_sm_off.zero_()),
+        repeats=1,
+    )
+    ref_mid_sm = mid_sm.clone()
+    ref_sm = out_sm_off.clone()
+
+    def _check_simt_replay() -> None:
+        assert torch.equal(mid_sm.view(torch.uint16), ref_mid_sm.view(torch.uint16))
+        assert torch.equal(out_sm_on.view(torch.uint16), ref_sm.view(torch.uint16))
+
+    _capture_and_replay(
+        lambda: (simt_on(x, w_sm, mid_sm), tc_sm_on(mid_sm, w_sm2, out_sm_on)),
+        lambda: (mid_sm.zero_(), out_sm_on.zero_()),
+        check_fn=_check_simt_replay,
+    )
+
+    # 5. Bf16GemmKernel ("mma" producer) -> TensorCoreGemvKernel under CUDA-graph replay.
+    m_mma, k_mma, n_mma, n_mma_out = 16, 512, 256, 256
+    x_mma = (torch.randn((m_mma, k_mma), generator=gen) * 0.2).to(
+        device=device, dtype=torch.bfloat16
+    )
+    w_mma = (torch.randn((n_mma, k_mma), generator=gen) * 0.2).to(
+        device=device, dtype=torch.bfloat16
+    )
+    w_mma2 = (torch.randn((n_mma_out, n_mma), generator=gen) * 0.2).to(
+        device=device, dtype=torch.bfloat16
+    )
+    mid_mma = torch.empty((m_mma, n_mma), dtype=torch.bfloat16, device=device)
+    out_mma_off = torch.empty((m_mma, n_mma_out), dtype=torch.bfloat16, device=device)
+    out_mma_on = torch.empty_like(out_mma_off)
+    mma_off = compile_projection(
+        ordinal,
+        "mma",
+        8,
+        n_mma,
+        k_mma,
+        "bfloat16",
+        "bfloat16",
+        "bfloat16",
+        None,
+        128,
+        use_pdl=False,
+    )
+    mma_on = compile_projection(
+        ordinal,
+        "mma",
+        8,
+        n_mma,
+        k_mma,
+        "bfloat16",
+        "bfloat16",
+        "bfloat16",
+        None,
+        128,
+        use_pdl=True,
+    )
+    tc_mma_off = compile_tc_projection(
+        ordinal, m_mma, 1, n_mma_out, n_mma, "bfloat16", use_pdl=False
+    )
+    tc_mma_on = compile_tc_projection(
+        ordinal, m_mma, 1, n_mma_out, n_mma, "bfloat16", use_pdl=True
+    )
+    _capture_and_replay(
+        lambda: (
+            mma_off(x_mma, w_mma, mid_mma),
+            tc_mma_off(mid_mma, w_mma2, out_mma_off),
+        ),
+        lambda: (mid_mma.zero_(), out_mma_off.zero_()),
+        repeats=1,
+    )
+    ref_mid_mma = mid_mma.clone()
+    ref_mma = out_mma_off.clone()
+
+    def _check_mma_replay() -> None:
+        assert torch.equal(mid_mma.view(torch.uint16), ref_mid_mma.view(torch.uint16))
+        assert torch.equal(out_mma_on.view(torch.uint16), ref_mma.view(torch.uint16))
+
+    _capture_and_replay(
+        lambda: (
+            mma_on(x_mma, w_mma, mid_mma),
+            tc_mma_on(mid_mma, w_mma2, out_mma_on),
+        ),
+        lambda: (mid_mma.zero_(), out_mma_on.zero_()),
+        check_fn=_check_mma_replay,
     )

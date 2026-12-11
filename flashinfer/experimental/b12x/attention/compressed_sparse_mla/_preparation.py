@@ -833,8 +833,10 @@ def _compressed_sparse_mla_pdl_key(query_payload, config_payload, ordinal):
     mode = query_payload.get("mode") if isinstance(query_payload, Mapping) else None
     is_prefill = mode in ("extend", "verify", "draft_extend")
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_DECODE_PDL"),
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL"),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_MLA_DECODE_PDL", default=True
+        ),
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MLA_MERGE_PDL", default=True),
         sm120_consumer_pdl_enabled(
             ordinal, env_var="B12X_MLA_PREFILL_PDL", default=True
         )

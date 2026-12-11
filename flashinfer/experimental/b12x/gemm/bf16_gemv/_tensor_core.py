@@ -1080,7 +1080,7 @@ def compile_tc_projection(
             )
         return compile_small_k16_projection(ordinal, n)
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL")
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL", default=True)
         if use_pdl is None
         else bool(use_pdl)
     )
