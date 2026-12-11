@@ -312,7 +312,7 @@ def test_dense_gemm_streamk_auto_swiglu_direct_and_compact_predicates() -> None:
     # Compact efficiency predicates on dense, blockscaled, and wo_projection preserve
     # default membership and off <= default <= audit while pruning dominated configs.
     assert DENSE_TUNING.candidate_contract_version == 52
-    assert BS_TUNING.candidate_contract_version == 77
+    assert BS_TUNING.candidate_contract_version == 78
     dq = DenseGemmQuery(
         recipe="mxfp8",
         entry_point="gemm.mm",

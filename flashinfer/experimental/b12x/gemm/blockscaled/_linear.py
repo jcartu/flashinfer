@@ -538,7 +538,8 @@ def pack_weight(
     (``'multiplier'`` or ``'reciprocal'``); no scale transformation occurs.
 
     ``recipe='mxfp4'`` borrows packed uint8 values and swizzled K/32 E8M0
-    scales without a global scale. BF16 inputs use MXFP4 activation quantization.
+    scales without a global scale. BF16 inputs use either MXFP4 activation
+    quantization or native SM120 A16 TC-GEMV.
 
     ``recipe='iq2_xs'`` takes CUDA uint8 ``[N,K/256,74]`` safetensors block
     payloads with embedded scales; ``iq2_xxs`` takes 66-byte blocks.
