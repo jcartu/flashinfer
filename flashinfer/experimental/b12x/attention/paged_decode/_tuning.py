@@ -15,11 +15,12 @@ from b12x.preparation._efficiency import (
     capture_autotune_effort,
 )
 
-from .._shared.nvfp4 import kv_stage_sizes
+from .._shared.nvfp4 import is_nvfp4_kv_format, kv_stage_sizes
 from ._kernel import SMEM_LIMIT, default_max_splits
 
 HEAD_DIMS = ((256, 256), (192, 128), (128, 128), (64, 64))
-KV_DTYPES = ("bfloat16", "float8_e4m3fn", "nvfp4_4o6k")
+NVFP4_HEAD_DIMS = ((256, 256), (192, 128), (128, 128))
+KV_DTYPES = ("bfloat16", "float8_e4m3fn", "nvfp4_4o6k", "nvfp4_4o6kv")
 PAGE_SIZES = (64, 128)
 MAX_Q_PER_REQ = 16
 MAX_SPLITS = 128
@@ -28,10 +29,12 @@ SINK_LAYOUTS = ("head", "row")
 
 
 def _consumer_warps(query):
-    if query.kv_dtype == "nvfp4_4o6k":
+    if query.head_dim_vo == 256:
+        return 4
+    if is_nvfp4_kv_format(query.kv_dtype):
         rows = query.group_size * query.max_q_per_req
         return 4 if (rows + 15) // 16 <= 4 else 8
-    return 4 if query.head_dim_vo == 256 else 8
+    return 8
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -130,17 +133,15 @@ def validate_query(query: PagedDecodeQuery) -> None:
         raise ValueError("a per-row sink layout requires has_sinks")
     if query.descale_layout not in DESCALE_LAYOUTS:
         raise ValueError(f"descale_layout must be one of {DESCALE_LAYOUTS}")
-    if query.kv_dtype == "nvfp4_4o6k":
-        if (query.head_dim_qk, query.head_dim_vo) != (128, 128):
-            raise ValueError("nvfp4_4o6k decode requires head dims (128, 128)")
-        if query.page_size != 128:
-            raise ValueError("nvfp4_4o6k decode requires page_size=128")
+    if is_nvfp4_kv_format(query.kv_dtype):
+        if (query.head_dim_qk, query.head_dim_vo) not in NVFP4_HEAD_DIMS:
+            raise ValueError(f"NVFP4 decode requires head dims in {NVFP4_HEAD_DIMS}")
         if not query.causal:
-            raise ValueError("nvfp4_4o6k decode currently supports causal=True only")
-        if query.tail_pages_per_request != 0:
-            raise ValueError("nvfp4_4o6k decode does not support private tail pages")
+            raise ValueError("NVFP4 decode currently supports causal=True only")
         if query.descale_layout != "tensor":
-            raise ValueError("nvfp4_4o6k decode uses block-16 scales, not FP8 descale_layout")
+            raise ValueError(
+                "NVFP4 decode uses block-16 scales, not FP8 descale_layout"
+            )
     if not any(_rows_fit(query, hs) for hs in _head_split_choices(query)):
         raise ValueError("no head split fits the query rows into one CTA")
 
@@ -156,7 +157,7 @@ def _rows_fit(query: PagedDecodeQuery, head_splits: int) -> bool:
 
 def _stage_bytes(query: PagedDecodeQuery, stage_rows: int, num_stages: int) -> int:
     """Shared payload: the K/V stage ring, reused afterwards by the combine."""
-    if query.kv_dtype == "nvfp4_4o6k":
+    if is_nvfp4_kv_format(query.kv_dtype):
         *_, per_stage = kv_stage_sizes(stage_rows, query.head_dim_qk, query.head_dim_vo)
         ring = num_stages * per_stage
     else:
@@ -174,8 +175,11 @@ def _stage_bytes(query: PagedDecodeQuery, stage_rows: int, num_stages: int) -> i
 
 
 def _split_budget(query: PagedDecodeQuery, head_splits: int) -> int:
-    if query.kv_dtype == "nvfp4_4o6k":
-        target_ctas = query.sm_count * (2 if _consumer_warps(query) == 4 else 1)
+    if is_nvfp4_kv_format(query.kv_dtype):
+        ncw = _consumer_warps(query)
+        per_cta = _stage_bytes(query, 16, 12 if ncw == 4 else 16)
+        ctas_per_sm = 2 if (ncw == 4 and 2 * (per_cta + 2048) <= SMEM_LIMIT) else 1
+        target_ctas = query.sm_count * ctas_per_sm
         return default_max_splits(
             query.max_batch,
             query.num_kv_heads,
@@ -231,7 +235,7 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     if hs not in hs_choices:
         hs = min(hs_choices, key=lambda value: abs(value - hs))
     # FP8 and NVFP4 stages are smaller, so the ring runs deeper.
-    if query.kv_dtype == "nvfp4_4o6k":
+    if is_nvfp4_kv_format(query.kv_dtype):
         stages = 12 if _consumer_warps(query) == 4 else 16
     elif query.kv_dtype == "float8_e4m3fn":
         stages = 16 if query.head_dim_qk <= 128 else 12
@@ -295,16 +299,16 @@ def _parameters(query, device):
 def _materialize(query, device, choice):
     base = default_config(query, device)
     config = {**base.to_dict(), **dict(choice)}
-    if (
-        query.head_dim_vo == 256 or query.kv_dtype == "nvfp4_4o6k"
-    ) and config["split_kv"]:
+    if (query.head_dim_vo == 256 or is_nvfp4_kv_format(query.kv_dtype)) and config[
+        "split_kv"
+    ]:
         config["max_splits"] = _split_budget(query, config["head_splits"])
     return PagedDecodeConfig(**config)
 
 
 TUNING = TuningContract(
     component_id="attention.paged_decode",
-    query_schema_version=27,
+    query_schema_version=28,
     config_schema_version=22,
     query_fields=frozenset(field.name for field in fields(PagedDecodeQuery)),
     config_fields=frozenset(field.name for field in fields(PagedDecodeConfig)),

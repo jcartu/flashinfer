@@ -4,18 +4,26 @@
 """Public surface for :mod:`b12x.attention.paged_nvfp4` (standalone prefill).
 
 Numerical and edge-case contract:
-  - ``kv_format="nvfp4_4o6k"`` reads block-16 NVFP4 K (hardcoded K-only 4-or-6
-    MAE block scales, no global tensor scale) and block-16 NVFP4 V (fixed max/6
-    block scales) from ``b12x``'s token-major 4-tensor paged cache layout
-    (``[pages, page_size, Hkv, D // 2]`` packed uint8 data and
-    ``[pages, page_size, Hkv, D // 16]`` E4M3 scales). See
+  - Supports ``kv_format in ("nvfp4_4o6k", "nvfp4_4o6kv")``,
+    ``(head_dim_qk, head_dim_vo) in ((128, 128), (256, 256))``, and
+    ``page_size in (64, 128)``. Both formats share ``b12x``'s token-major
+    4-tensor paged cache layout (``[pages, page_size, Hkv, D // 2]`` packed
+    uint8 data with 16-byte alignment and ``[pages, page_size, Hkv, D // 16]``
+    E4M3 scales with 8-byte alignment, no global tensor scale):
+    ``nvfp4_4o6k`` uses 4-or-6 MAE block scales for K and fixed max/6 for V;
+    ``nvfp4_4o6kv`` uses 4-or-6 MAE block scales for both K and V. See
     ``docs/design_docs/b12x_paged_nvfp4_kv_layout.md``.
   - Prefill uses SM120 FP8-MMA with producer-dequant ``e2m1 * e4m3 -> e4m3``
     saturation (clamping dequantized ``|K|`` and ``|V|`` to ``<= 448.0``) and
-    overflow-safe FP16-accum scaling (``Q_FP8_MAX=1.0``, ``P_FP8_SCALE=4.0``).
-  - For KV cache writes and decode/verify over the same cache layout, use
-    :mod:`b12x.attention.paged_kv_write` and :mod:`b12x.attention.paged_decode`
-    with ``kv_dtype="nvfp4_4o6k"``.
+    overflow-safe FP16-accum scaling: ``Q_FP8_MAX=1.0`` for ``D=128``
+    (``128 * 1.0 * 448 = 57,344 < 65,504``), ``Q_FP8_MAX_D256=0.5`` for
+    ``D=256`` (``256 * 0.5 * 448 = 57,344 < 65,504``) with factorized
+    ``((dot * sm_scale_log2_q) * q_amax)`` Q-scale restoration (preventing
+    ``0 * inf = NaN`` when ``q_amax * sm_scale_log2_q`` would overflow FP32),
+    and ``P_FP8_SCALE=4.0``.
+  - For KV cache writes over ``nvfp4_4o6k`` or ``nvfp4_4o6kv``, use
+    :mod:`b12x.attention.paged_kv_write` or :mod:`b12x.attention.paged_decode`
+    ``write_kv()``.
   - Requests with ``cache_seqlens[b] <= 0`` or ``qo_len <= 0`` exit early without
     writing ``output`` rows (matching ``b12x.attention.paged_decode``).
 """

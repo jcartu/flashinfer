@@ -19,9 +19,9 @@ from b12x.preparation._efficiency import capture_autotune_effort
 
 from .._shared._relative_constants import SMEM_LIMIT
 
-HEAD_DIMS = ((128, 128),)
-KV_FORMATS = ("nvfp4_4o6k",)
-PAGE_SIZES = (128,)
+HEAD_DIMS = ((128, 128), (256, 256))
+KV_FORMATS = ("nvfp4_4o6k", "nvfp4_4o6kv")
+PAGE_SIZES = (64, 128)
 SINK_LAYOUTS = ("head", "row")
 STAGE_CHOICES = (2, 3, 4)
 SMEM_HEADROOM_BYTES = 2048
@@ -90,7 +90,7 @@ def resolve_split_kv_config(
     from ._prefill_kernel import prefill_grid_geometry
 
     _, q_tokens_per_cta, grid_y = prefill_grid_geometry(
-        query.group_size, query.num_kv_heads
+        query.group_size, query.num_kv_heads, head_dim_vo=query.head_dim_vo
     )
     max_q_tiles = query.max_batch * (
         (query.max_q_per_req + q_tokens_per_cta - 1) // q_tokens_per_cta
@@ -105,6 +105,10 @@ def resolve_split_kv_config(
         return False, 0, 0
     partial_rows_capacity = max(query.max_total_q, wave_slots * q_tokens_per_cta)
     return True, int(wave_slots), int(partial_rows_capacity)
+
+
+def default_stage_rows(head_dim_qk: int, head_dim_vo: int) -> int:
+    return 16 if (head_dim_qk == 256 or head_dim_vo == 256) else 32
 
 
 def _stage_bytes(query: PagedNVFP4Query, stage_rows: int, num_stages: int) -> int:
@@ -151,13 +155,14 @@ def _is_sm121(device: DeviceIdentity | None) -> bool:
 def default_config(
     query: PagedNVFP4Query, device: DeviceIdentity | None = None
 ) -> PagedNVFP4Config:
+    stage_rows = default_stage_rows(query.head_dim_qk, query.head_dim_vo)
     # On SM121 (GB10), 3 pipeline stages (24,672 B SMEM/CTA vs 32,896 B for 4
     # stages) consistently outperforms 4 stages for non-relative-bias prefill
     # and chunked extend while keeping 4 stages for factored relative bias.
     stages = 3 if (_is_sm121(device) and not query.has_factored_relative_bias) else 4
     while (
         stages > 2
-        and _stage_bytes(query, 32, stages) + SMEM_HEADROOM_BYTES > SMEM_LIMIT
+        and _stage_bytes(query, stage_rows, stages) + SMEM_HEADROOM_BYTES > SMEM_LIMIT
     ):
         stages -= 1
     sm_count = int(getattr(device, "sm_count", 0) or 0)
@@ -165,7 +170,7 @@ def default_config(
         query, sm_count
     )
     return PagedNVFP4Config(
-        stage_rows=32,
+        stage_rows=stage_rows,
         num_stages=stages,
         split_kv=split_kv,
         work_slots=work_slots,
@@ -179,8 +184,14 @@ def validate_config(
     del device
     if not isinstance(config, PagedNVFP4Config):
         raise TypeError("config must be PagedNVFP4Config")
-    if config.stage_rows != 32:
-        raise ValueError("paged_nvfp4 prefill requires stage_rows == 32")
+    expected_stage_rows = default_stage_rows(query.head_dim_qk, query.head_dim_vo)
+    if (
+        config.stage_rows != expected_stage_rows
+        or query.page_size % config.stage_rows != 0
+    ):
+        raise ValueError(
+            f"paged_nvfp4 prefill requires stage_rows == {expected_stage_rows} dividing page_size"
+        )
     if (
         config.num_stages not in STAGE_CHOICES
         or _stage_bytes(query, config.stage_rows, config.num_stages)
@@ -194,7 +205,7 @@ def validate_config(
         from ._prefill_kernel import prefill_grid_geometry
 
         _, q_tokens_per_cta, _ = prefill_grid_geometry(
-            query.group_size, query.num_kv_heads
+            query.group_size, query.num_kv_heads, head_dim_vo=query.head_dim_vo
         )
         min_work_slots = query.max_batch * (
             (query.max_q_per_req + q_tokens_per_cta - 1) // q_tokens_per_cta
@@ -219,13 +230,15 @@ def _validate_query(query, device):
 
 
 def _parameters(query: PagedNVFP4Query, device):
-    default_stages = default_config(query, device).num_stages
+    base = default_config(query, device)
+    default_stages = base.num_stages
+    stage_rows = base.stage_rows
     return ParameterSpace.create(
         TUNING.knobs,
         values={"num_stages": STAGE_CHOICES},
         predicates=(
             lambda p: (
-                _stage_bytes(query, 32, p["num_stages"]) + SMEM_HEADROOM_BYTES
+                _stage_bytes(query, stage_rows, p["num_stages"]) + SMEM_HEADROOM_BYTES
                 <= SMEM_LIMIT
             ),
         ),
@@ -241,7 +254,7 @@ def _materialize(query: PagedNVFP4Query, device, choice):
 
 TUNING = TuningContract(
     component_id="attention.paged_nvfp4",
-    query_schema_version=3,
+    query_schema_version=4,
     config_schema_version=3,
     query_fields=frozenset(f.name for f in fields(PagedNVFP4Query)),
     config_fields=frozenset(f.name for f in fields(PagedNVFP4Config)),

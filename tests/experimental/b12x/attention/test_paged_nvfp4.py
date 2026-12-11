@@ -243,7 +243,8 @@ def test_paged_decode_nvfp4_materialize_recomputes_max_splits():
 
 def test_paged_nvfp4_consolidated_contracts_cpu(monkeypatch):
     """Validate CPU contracts for paged_decode, paged_kv_write, and standalone paged_nvfp4."""
-    # paged_decode accepts nvfp4_4o6k only for 128/128, page_size=128, causal=True, no tail.
+    # paged_decode accepts nvfp4_4o6k/nvfp4_4o6kv for (128,128)/(192,128)/(256,256),
+    # page_size in (64, 128), causal=True, and private tail pages.
     assert paged_decode.supports(
         num_q_heads=16,
         num_kv_heads=8,
@@ -252,13 +253,22 @@ def test_paged_nvfp4_consolidated_contracts_cpu(monkeypatch):
         page_size=128,
         kv_dtype="nvfp4_4o6k",
     )
-    assert not paged_decode.supports(
+    assert paged_decode.supports(
         num_q_heads=16,
         num_kv_heads=8,
         head_dim_qk=128,
         head_dim_vo=128,
         page_size=64,
         kv_dtype="nvfp4_4o6k",
+    )
+    assert paged_decode.supports(
+        num_q_heads=16,
+        num_kv_heads=8,
+        head_dim_qk=256,
+        head_dim_vo=256,
+        page_size=64,
+        kv_dtype="nvfp4_4o6kv",
+        tail_pages_per_request=2,
     )
     assert not paged_decode.supports(
         num_q_heads=16,
@@ -277,7 +287,7 @@ def test_paged_nvfp4_consolidated_contracts_cpu(monkeypatch):
         kv_dtype="nvfp4_4o6k",
         causal=False,
     )
-    assert not paged_decode.supports(
+    assert paged_decode.supports(
         num_q_heads=16,
         num_kv_heads=8,
         head_dim_qk=128,

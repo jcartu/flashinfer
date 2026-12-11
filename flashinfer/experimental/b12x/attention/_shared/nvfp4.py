@@ -13,16 +13,22 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.intrinsics.memory import (
     cp_async4_shared_global,
+    cp_async_u32_shared_global,
     cp_async_u64_shared_global,
     get_ptr_as_int64,
     ld_shared_u8_offset,
-    ld_shared_v2_u32,
 )
 from b12x._lib.intrinsics.mma import bf16_mma_m16n16k16_f32
 from b12x._lib.intrinsics.packed import bfloat2_mul
 from b12x.attention.paged.forward_paged import _mask_pv_bf16_pair_windowed
 
 LOG2_E = 1.4426950408889634
+NVFP4_KV_FORMATS = ("nvfp4_4o6k", "nvfp4_4o6kv")
+
+
+def is_nvfp4_kv_format(kv_format: str) -> bool:
+    """Return True when ``kv_format`` uses the 4-tensor block-16 NVFP4 cache layout."""
+    return kv_format in NVFP4_KV_FORMATS
 
 
 def kv_stage_sizes(
@@ -34,6 +40,28 @@ def kv_stage_sizes(
     vd = stage_rows * (head_dim_vo // 2)
     vs = stage_rows * (head_dim_vo // 16)
     return kd, ks, vd, vs, kd + ks + vd + vs
+
+
+@dsl_user_op
+def _ld_shared_u32(smem_addr: Int32, *, loc=None, ip=None) -> Uint32:
+    """Load one 4-byte aligned ``u32`` from shared memory.
+
+    Ordered against barriers and pipelined ring-buffer reuse so LLVM cannot
+    hoist or CSE loads across stages.
+    """
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(smem_addr).ir_value(loc=loc, ip=ip)],
+            "ld.shared.u32 $0, [$1];",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
 
 
 @dsl_user_op
@@ -190,8 +218,10 @@ def _cp_async_2d(
             dst = smem_base + r * Int32(row_bytes) + c * Int32(vec_bytes)
             if const_expr(vec_bytes == 16):
                 cp_async4_shared_global(dst, src)
-            else:
+            elif const_expr(vec_bytes == 8):
                 cp_async_u64_shared_global(dst, src)
+            else:
+                cp_async_u32_shared_global(dst, src)
 
 
 @cute.jit
@@ -215,13 +245,28 @@ def run_kv_producer_loop(
     stage_rows: cutlass.Constexpr,
     head_dim_qk: cutlass.Constexpr,
     head_dim_vo: cutlass.Constexpr,
+    mTailK: cute.Tensor | None = None,
+    mTailKScales: cute.Tensor | None = None,
+    mTailV: cute.Tensor | None = None,
+    mTailVScales: cute.Tensor | None = None,
+    tail_start_page=0,
+    tail_pages_per_request: cutlass.Constexpr = 0,
 ):
     """Warp-specialized producer loop streaming paged NVFP4 K/V + scales via ``cp.async``."""
-    kd_b: cutlass.Constexpr = stage_rows * (head_dim_qk // 2)
-    ks_b: cutlass.Constexpr = stage_rows * (head_dim_qk // 16)
-    vd_b: cutlass.Constexpr = stage_rows * (head_dim_vo // 2)
-    vs_b: cutlass.Constexpr = stage_rows * (head_dim_vo // 16)
+    tail_start_page_i32 = Int32(tail_start_page)
+    kd_row_b: cutlass.Constexpr = head_dim_qk // 2
+    ks_row_b: cutlass.Constexpr = head_dim_qk // 16
+    vd_row_b: cutlass.Constexpr = head_dim_vo // 2
+    vs_row_b: cutlass.Constexpr = head_dim_vo // 16
+    kd_b: cutlass.Constexpr = stage_rows * kd_row_b
+    ks_b: cutlass.Constexpr = stage_rows * ks_row_b
+    vd_b: cutlass.Constexpr = stage_rows * vd_row_b
+    vs_b: cutlass.Constexpr = stage_rows * vs_row_b
     stage_b: cutlass.Constexpr = kd_b + ks_b + vd_b + vs_b
+
+    # Cap scale cp.async width at 8B to match _nvfp4_scale_align (8B for D=128/256, 4B for D=192).
+    ks_vec: cutlass.Constexpr = 8 if ks_row_b % 8 == 0 else 4
+    vs_vec: cutlass.Constexpr = 8 if vs_row_b % 8 == 0 else 4
 
     k_base = get_ptr_as_int64(mKCache, 0) + Int64(kv_head_idx) * Int64(
         mKCache.stride[2]
@@ -240,11 +285,36 @@ def run_kv_producer_loop(
     v_ps, v_ts = Int64(mVCache.stride[0]), Int64(mVCache.stride[1])
     vs_ps, vs_ts = Int64(mVScales.stride[0]), Int64(mVScales.stride[1])
 
+    tk_base, tks_base, tv_base, tvs_base = Int64(0), Int64(0), Int64(0), Int64(0)
+    tk_ps, tk_ts = Int64(0), Int64(0)
+    tks_ps, tks_ts = Int64(0), Int64(0)
+    tv_ps, tv_ts = Int64(0), Int64(0)
+    tvs_ps, tvs_ts = Int64(0), Int64(0)
+    if const_expr(tail_pages_per_request > 0):
+        tk_base = get_ptr_as_int64(mTailK, 0) + Int64(kv_head_idx) * Int64(
+            mTailK.stride[2]
+        )
+        tks_base = get_ptr_as_int64(mTailKScales, 0) + Int64(kv_head_idx) * Int64(
+            mTailKScales.stride[2]
+        )
+        tv_base = get_ptr_as_int64(mTailV, 0) + Int64(kv_head_idx) * Int64(
+            mTailV.stride[2]
+        )
+        tvs_base = get_ptr_as_int64(mTailVScales, 0) + Int64(kv_head_idx) * Int64(
+            mTailVScales.stride[2]
+        )
+        tk_ps, tk_ts = Int64(mTailK.stride[0]), Int64(mTailK.stride[1])
+        tks_ps, tks_ts = Int64(mTailKScales.stride[0]), Int64(mTailKScales.stride[1])
+        tv_ps, tv_ts = Int64(mTailV.stride[0]), Int64(mTailV.stride[1])
+        tvs_ps, tvs_ts = Int64(mTailVScales.stride[0]), Int64(mTailVScales.stride[1])
+
     pt_width = mPageTable.shape[1]
     pt_base = chunk_start // Int32(page_size)
     pt_idx = pt_base + lane
     pid_lane = Int32(0)
-    if pt_idx < pt_width:
+    if pt_idx < pt_width and (
+        Int32(tail_pages_per_request) == Int32(0) or pt_idx < tail_start_page_i32
+    ):
         pid_lane = mPageTable[request_idx, pt_idx]
 
     t = Int32(0)
@@ -261,7 +331,10 @@ def run_kv_producer_loop(
             pt_base = pt_base + Int32(32)
             pt_idx = pt_base + lane
             pid_lane = Int32(0)
-            if pt_idx < pt_width:
+            if pt_idx < pt_width and (
+                Int32(tail_pages_per_request) == Int32(0)
+                or pt_idx < tail_start_page_i32
+            ):
                 pid_lane = mPageTable[request_idx, pt_idx]
         page_id = cute.arch.shuffle_sync(pid_lane, page_idx - pt_base)
         tok_in_page = token_base - page_idx * Int32(page_size)
@@ -269,46 +342,135 @@ def run_kv_producer_loop(
         sK_scale = sK_data + Int32(kd_b)
         sV_data = sK_scale + Int32(ks_b)
         sV_scale = sV_data + Int32(vd_b)
-        _cp_async_2d(
-            lane,
-            k_base + Int64(page_id) * k_ps,
-            k_ts,
-            sK_data,
-            tok_in_page,
-            stage_rows,
-            head_dim_qk // 2,
-            16,
-        )
-        _cp_async_2d(
-            lane,
-            ks_base + Int64(page_id) * ks_ps,
-            ks_ts,
-            sK_scale,
-            tok_in_page,
-            stage_rows,
-            head_dim_qk // 16,
-            8,
-        )
-        _cp_async_2d(
-            lane,
-            v_base + Int64(page_id) * v_ps,
-            v_ts,
-            sV_data,
-            tok_in_page,
-            stage_rows,
-            head_dim_vo // 2,
-            16,
-        )
-        _cp_async_2d(
-            lane,
-            vs_base + Int64(page_id) * vs_ps,
-            vs_ts,
-            sV_scale,
-            tok_in_page,
-            stage_rows,
-            head_dim_vo // 16,
-            8,
-        )
+        if const_expr(tail_pages_per_request > 0):
+            if page_idx >= tail_start_page_i32:
+                tail_page = (
+                    request_idx * Int32(tail_pages_per_request)
+                    + page_idx
+                    - tail_start_page_i32
+                )
+                _cp_async_2d(
+                    lane,
+                    tk_base + Int64(tail_page) * tk_ps,
+                    tk_ts,
+                    sK_data,
+                    tok_in_page,
+                    stage_rows,
+                    kd_row_b,
+                    16,
+                )
+                _cp_async_2d(
+                    lane,
+                    tks_base + Int64(tail_page) * tks_ps,
+                    tks_ts,
+                    sK_scale,
+                    tok_in_page,
+                    stage_rows,
+                    ks_row_b,
+                    ks_vec,
+                )
+                _cp_async_2d(
+                    lane,
+                    tv_base + Int64(tail_page) * tv_ps,
+                    tv_ts,
+                    sV_data,
+                    tok_in_page,
+                    stage_rows,
+                    vd_row_b,
+                    16,
+                )
+                _cp_async_2d(
+                    lane,
+                    tvs_base + Int64(tail_page) * tvs_ps,
+                    tvs_ts,
+                    sV_scale,
+                    tok_in_page,
+                    stage_rows,
+                    vs_row_b,
+                    vs_vec,
+                )
+            else:
+                _cp_async_2d(
+                    lane,
+                    k_base + Int64(page_id) * k_ps,
+                    k_ts,
+                    sK_data,
+                    tok_in_page,
+                    stage_rows,
+                    kd_row_b,
+                    16,
+                )
+                _cp_async_2d(
+                    lane,
+                    ks_base + Int64(page_id) * ks_ps,
+                    ks_ts,
+                    sK_scale,
+                    tok_in_page,
+                    stage_rows,
+                    ks_row_b,
+                    ks_vec,
+                )
+                _cp_async_2d(
+                    lane,
+                    v_base + Int64(page_id) * v_ps,
+                    v_ts,
+                    sV_data,
+                    tok_in_page,
+                    stage_rows,
+                    vd_row_b,
+                    16,
+                )
+                _cp_async_2d(
+                    lane,
+                    vs_base + Int64(page_id) * vs_ps,
+                    vs_ts,
+                    sV_scale,
+                    tok_in_page,
+                    stage_rows,
+                    vs_row_b,
+                    vs_vec,
+                )
+        else:
+            _cp_async_2d(
+                lane,
+                k_base + Int64(page_id) * k_ps,
+                k_ts,
+                sK_data,
+                tok_in_page,
+                stage_rows,
+                kd_row_b,
+                16,
+            )
+            _cp_async_2d(
+                lane,
+                ks_base + Int64(page_id) * ks_ps,
+                ks_ts,
+                sK_scale,
+                tok_in_page,
+                stage_rows,
+                ks_row_b,
+                ks_vec,
+            )
+            _cp_async_2d(
+                lane,
+                v_base + Int64(page_id) * v_ps,
+                v_ts,
+                sV_data,
+                tok_in_page,
+                stage_rows,
+                vd_row_b,
+                16,
+            )
+            _cp_async_2d(
+                lane,
+                vs_base + Int64(page_id) * vs_ps,
+                vs_ts,
+                sV_scale,
+                tok_in_page,
+                stage_rows,
+                vs_row_b,
+                vs_vec,
+            )
         cute.arch.cp_async_mbarrier_arrive_noinc(full_mbar + buf)
         t += Int32(1)
 
@@ -323,68 +485,74 @@ def qk_nvfp4_into_sfrag(
     key_base: Int32,
     mma_kv: cutlass.Constexpr = 0,
     num_mma_q: cutlass.Constexpr = 1,
+    head_dim_qk: cutlass.Constexpr = 128,
 ):
-    """S[num_mma_q*16, 16] += Q @ K_nvfp4->bf16^T using SM120 BF16 m16n16k16 MMA (D=128)."""
+    """S[num_mma_q*16, 16] += Q @ K_nvfp4->bf16^T using SM120 BF16 m16n16k16 MMA."""
+    scale_row_bytes: cutlass.Constexpr = head_dim_qk // 16
+    data_row_bytes: cutlass.Constexpr = head_dim_qk // 2
+    num_scale_words: cutlass.Constexpr = scale_row_bytes // 4
+
     g = lane // Int32(4)
     t = lane % Int32(4)
     k_lo = key_base + g
     k_hi = k_lo + Int32(8)
-    sf_lo_0, sf_lo_1 = ld_shared_v2_u32(sK_scale_addr + k_lo * Int32(8))
-    sf_hi_0, sf_hi_1 = ld_shared_v2_u32(sK_scale_addr + k_hi * Int32(8))
-    data_base_lo = sK_data_addr + k_lo * Int32(64) + t
-    data_base_hi = sK_data_addr + k_hi * Int32(64) + t
-    for s_idx in cutlass.range_constexpr(8):
-        off0: cutlass.Constexpr = s_idx * 8
-        off4: cutlass.Constexpr = off0 + 4
-        sf_lo_bf2 = _extract_e4m3_broadcast(
-            sf_lo_0 if const_expr(s_idx < 4) else sf_lo_1, s_idx & 3, "bf16x2"
-        )
-        sf_hi_bf2 = _extract_e4m3_broadcast(
-            sf_hi_0 if const_expr(s_idx < 4) else sf_hi_1, s_idx & 3, "bf16x2"
-        )
-        b0 = bfloat2_mul(
-            _cvt_e2m1x2_to_bf16x2_sm120(ld_shared_u8_offset(data_base_lo, off0)),
-            sf_lo_bf2,
-        )
-        b1 = bfloat2_mul(
-            _cvt_e2m1x2_to_bf16x2_sm120(ld_shared_u8_offset(data_base_lo, off4)),
-            sf_lo_bf2,
-        )
-        b2 = bfloat2_mul(
-            _cvt_e2m1x2_to_bf16x2_sm120(ld_shared_u8_offset(data_base_hi, off0)),
-            sf_hi_bf2,
-        )
-        b3 = bfloat2_mul(
-            _cvt_e2m1x2_to_bf16x2_sm120(ld_shared_u8_offset(data_base_hi, off4)),
-            sf_hi_bf2,
-        )
-        for mq in cutlass.range_constexpr(num_mma_q):
-            d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
-                frag_S[mq, mma_kv, 0],
-                frag_S[mq, mma_kv, 1],
-                frag_S[mq, mma_kv, 2],
-                frag_S[mq, mma_kv, 3],
-                frag_S[mq, mma_kv, 4],
-                frag_S[mq, mma_kv, 5],
-                frag_S[mq, mma_kv, 6],
-                frag_S[mq, mma_kv, 7],
-                q_regs[s_idx, mq, 0],
-                q_regs[s_idx, mq, 1],
-                q_regs[s_idx, mq, 2],
-                q_regs[s_idx, mq, 3],
-                b0,
-                b1,
-                b2,
-                b3,
+    scale_base_lo = sK_scale_addr + k_lo * Int32(scale_row_bytes)
+    scale_base_hi = sK_scale_addr + k_hi * Int32(scale_row_bytes)
+    data_base_lo = sK_data_addr + k_lo * Int32(data_row_bytes) + t
+    data_base_hi = sK_data_addr + k_hi * Int32(data_row_bytes) + t
+
+    for sw in cutlass.range_constexpr(num_scale_words):
+        sf_lo = _ld_shared_u32(scale_base_lo + Int32(sw * 4))
+        sf_hi = _ld_shared_u32(scale_base_hi + Int32(sw * 4))
+        for b_idx in cutlass.range_constexpr(4):
+            s_idx: cutlass.Constexpr = sw * 4 + b_idx
+            off0: cutlass.Constexpr = s_idx * 8
+            off4: cutlass.Constexpr = off0 + 4
+            sf_lo_bf2 = _extract_e4m3_broadcast(sf_lo, b_idx, "bf16x2")
+            sf_hi_bf2 = _extract_e4m3_broadcast(sf_hi, b_idx, "bf16x2")
+            b0 = bfloat2_mul(
+                _cvt_e2m1x2_to_bf16x2_sm120(ld_shared_u8_offset(data_base_lo, off0)),
+                sf_lo_bf2,
             )
-            frag_S[mq, mma_kv, 0] = d0
-            frag_S[mq, mma_kv, 1] = d1
-            frag_S[mq, mma_kv, 2] = d2
-            frag_S[mq, mma_kv, 3] = d3
-            frag_S[mq, mma_kv, 4] = d4
-            frag_S[mq, mma_kv, 5] = d5
-            frag_S[mq, mma_kv, 6] = d6
-            frag_S[mq, mma_kv, 7] = d7
+            b1 = bfloat2_mul(
+                _cvt_e2m1x2_to_bf16x2_sm120(ld_shared_u8_offset(data_base_lo, off4)),
+                sf_lo_bf2,
+            )
+            b2 = bfloat2_mul(
+                _cvt_e2m1x2_to_bf16x2_sm120(ld_shared_u8_offset(data_base_hi, off0)),
+                sf_hi_bf2,
+            )
+            b3 = bfloat2_mul(
+                _cvt_e2m1x2_to_bf16x2_sm120(ld_shared_u8_offset(data_base_hi, off4)),
+                sf_hi_bf2,
+            )
+            for mq in cutlass.range_constexpr(num_mma_q):
+                d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
+                    frag_S[mq, mma_kv, 0],
+                    frag_S[mq, mma_kv, 1],
+                    frag_S[mq, mma_kv, 2],
+                    frag_S[mq, mma_kv, 3],
+                    frag_S[mq, mma_kv, 4],
+                    frag_S[mq, mma_kv, 5],
+                    frag_S[mq, mma_kv, 6],
+                    frag_S[mq, mma_kv, 7],
+                    q_regs[s_idx, mq, 0],
+                    q_regs[s_idx, mq, 1],
+                    q_regs[s_idx, mq, 2],
+                    q_regs[s_idx, mq, 3],
+                    b0,
+                    b1,
+                    b2,
+                    b3,
+                )
+                frag_S[mq, mma_kv, 0] = d0
+                frag_S[mq, mma_kv, 1] = d1
+                frag_S[mq, mma_kv, 2] = d2
+                frag_S[mq, mma_kv, 3] = d3
+                frag_S[mq, mma_kv, 4] = d4
+                frag_S[mq, mma_kv, 5] = d5
+                frag_S[mq, mma_kv, 6] = d6
+                frag_S[mq, mma_kv, 7] = d7
 
 
 @cute.jit
@@ -400,8 +568,13 @@ def pv_nvfp4_into_ofrag(
     mma_kv: cutlass.Constexpr = 0,
     num_mma_q: cutlass.Constexpr = 1,
     skip_mask: cutlass.Constexpr = False,
+    head_dim_vo: cutlass.Constexpr = 128,
 ):
-    """O[num_mma_q*16, 128] += P @ V_nvfp4->bf16 using SM120 BF16 m16n16k16 MMA (D=128)."""
+    """O[num_mma_q*16, head_dim_vo] += P @ V_nvfp4->bf16 using SM120 BF16 m16n16k16 MMA."""
+    scale_row_bytes: cutlass.Constexpr = head_dim_vo // 16
+    data_row_bytes: cutlass.Constexpr = head_dim_vo // 2
+    num_scale_words: cutlass.Constexpr = scale_row_bytes // 4
+
     g = lane // Int32(4)
     t = lane % Int32(4)
     k0 = key_base + Int32(2) * t
@@ -409,82 +582,82 @@ def pv_nvfp4_into_ofrag(
     g_byte = g // Int32(2)
     nib_shift = Uint32((g & Int32(1)) * Int32(4))
 
-    sf0_w0, sf0_w1 = ld_shared_v2_u32(sV_scale_addr + k0 * Int32(8))
-    sf1_w0, sf1_w1 = ld_shared_v2_u32(sV_scale_addr + k1 * Int32(8))
-    sf8_w0, sf8_w1 = ld_shared_v2_u32(sV_scale_addr + k8 * Int32(8))
-    sf9_w0, sf9_w1 = ld_shared_v2_u32(sV_scale_addr + k9 * Int32(8))
-    d0_base = sV_data_addr + k0 * Int32(64) + g_byte
-    d1_base = sV_data_addr + k1 * Int32(64) + g_byte
-    d8_base = sV_data_addr + k8 * Int32(64) + g_byte
-    d9_base = sV_data_addr + k9 * Int32(64) + g_byte
+    s0_base = sV_scale_addr + k0 * Int32(scale_row_bytes)
+    s1_base = sV_scale_addr + k1 * Int32(scale_row_bytes)
+    s8_base = sV_scale_addr + k8 * Int32(scale_row_bytes)
+    s9_base = sV_scale_addr + k9 * Int32(scale_row_bytes)
+    d0_base = sV_data_addr + k0 * Int32(data_row_bytes) + g_byte
+    d1_base = sV_data_addr + k1 * Int32(data_row_bytes) + g_byte
+    d8_base = sV_data_addr + k8 * Int32(data_row_bytes) + g_byte
+    d9_base = sV_data_addr + k9 * Int32(data_row_bytes) + g_byte
 
-    for mma_d in cutlass.range_constexpr(8):
-        off_lo: cutlass.Constexpr = mma_d * 8
-        off_hi: cutlass.Constexpr = off_lo + 4
-        hi_w: cutlass.Constexpr = mma_d >= 4
-        b_idx: cutlass.Constexpr = mma_d & 3
-        fac01 = _combine_e4m3_pair(
-            sf0_w1 if hi_w else sf0_w0, sf1_w1 if hi_w else sf1_w0, b_idx, "bf16x2"
-        )
-        fac89 = _combine_e4m3_pair(
-            sf8_w1 if hi_w else sf8_w0, sf9_w1 if hi_w else sf9_w0, b_idx, "bf16x2"
-        )
+    for sw in cutlass.range_constexpr(num_scale_words):
+        sf0_w = _ld_shared_u32(s0_base + Int32(sw * 4))
+        sf1_w = _ld_shared_u32(s1_base + Int32(sw * 4))
+        sf8_w = _ld_shared_u32(s8_base + Int32(sw * 4))
+        sf9_w = _ld_shared_u32(s9_base + Int32(sw * 4))
+        for b_idx in cutlass.range_constexpr(4):
+            mma_d: cutlass.Constexpr = sw * 4 + b_idx
+            off_lo: cutlass.Constexpr = mma_d * 8
+            off_hi: cutlass.Constexpr = off_lo + 4
+            fac01 = _combine_e4m3_pair(sf0_w, sf1_w, b_idx, "bf16x2")
+            fac89 = _combine_e4m3_pair(sf8_w, sf9_w, b_idx, "bf16x2")
 
-        b0 = _pv_dequant_pair_sm120(
-            ld_shared_u8_offset(d0_base, off_lo),
-            ld_shared_u8_offset(d1_base, off_lo),
-            nib_shift,
-            fac01,
-        )
-        b1 = _pv_dequant_pair_sm120(
-            ld_shared_u8_offset(d8_base, off_lo),
-            ld_shared_u8_offset(d9_base, off_lo),
-            nib_shift,
-            fac89,
-        )
-        b2 = _pv_dequant_pair_sm120(
-            ld_shared_u8_offset(d0_base, off_hi),
-            ld_shared_u8_offset(d1_base, off_hi),
-            nib_shift,
-            fac01,
-        )
-        b3 = _pv_dequant_pair_sm120(
-            ld_shared_u8_offset(d8_base, off_hi),
-            ld_shared_u8_offset(d9_base, off_hi),
-            nib_shift,
-            fac89,
-        )
-
-        if const_expr(not skip_mask):
-            b0 = _mask_pv_bf16_pair_windowed(b0, k0, valid_rows, window_lo)
-            b1 = _mask_pv_bf16_pair_windowed(b1, k8, valid_rows, window_lo)
-            b2 = _mask_pv_bf16_pair_windowed(b2, k0, valid_rows, window_lo)
-            b3 = _mask_pv_bf16_pair_windowed(b3, k8, valid_rows, window_lo)
-
-        for mq in cutlass.range_constexpr(num_mma_q):
-            d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
-                o_frag[mq, mma_d, 0],
-                o_frag[mq, mma_d, 1],
-                o_frag[mq, mma_d, 2],
-                o_frag[mq, mma_d, 3],
-                o_frag[mq, mma_d, 4],
-                o_frag[mq, mma_d, 5],
-                o_frag[mq, mma_d, 6],
-                o_frag[mq, mma_d, 7],
-                p_frag[mq, mma_kv, 0],
-                p_frag[mq, mma_kv, 1],
-                p_frag[mq, mma_kv, 2],
-                p_frag[mq, mma_kv, 3],
-                b0,
-                b1,
-                b2,
-                b3,
+            b0 = _pv_dequant_pair_sm120(
+                ld_shared_u8_offset(d0_base, off_lo),
+                ld_shared_u8_offset(d1_base, off_lo),
+                nib_shift,
+                fac01,
             )
-            o_frag[mq, mma_d, 0] = d0
-            o_frag[mq, mma_d, 1] = d1
-            o_frag[mq, mma_d, 2] = d2
-            o_frag[mq, mma_d, 3] = d3
-            o_frag[mq, mma_d, 4] = d4
-            o_frag[mq, mma_d, 5] = d5
-            o_frag[mq, mma_d, 6] = d6
-            o_frag[mq, mma_d, 7] = d7
+            b1 = _pv_dequant_pair_sm120(
+                ld_shared_u8_offset(d8_base, off_lo),
+                ld_shared_u8_offset(d9_base, off_lo),
+                nib_shift,
+                fac89,
+            )
+            b2 = _pv_dequant_pair_sm120(
+                ld_shared_u8_offset(d0_base, off_hi),
+                ld_shared_u8_offset(d1_base, off_hi),
+                nib_shift,
+                fac01,
+            )
+            b3 = _pv_dequant_pair_sm120(
+                ld_shared_u8_offset(d8_base, off_hi),
+                ld_shared_u8_offset(d9_base, off_hi),
+                nib_shift,
+                fac89,
+            )
+
+            if const_expr(not skip_mask):
+                b0 = _mask_pv_bf16_pair_windowed(b0, k0, valid_rows, window_lo)
+                b1 = _mask_pv_bf16_pair_windowed(b1, k8, valid_rows, window_lo)
+                b2 = _mask_pv_bf16_pair_windowed(b2, k0, valid_rows, window_lo)
+                b3 = _mask_pv_bf16_pair_windowed(b3, k8, valid_rows, window_lo)
+
+            for mq in cutlass.range_constexpr(num_mma_q):
+                d0, d1, d2, d3, d4, d5, d6, d7 = bf16_mma_m16n16k16_f32(
+                    o_frag[mq, mma_d, 0],
+                    o_frag[mq, mma_d, 1],
+                    o_frag[mq, mma_d, 2],
+                    o_frag[mq, mma_d, 3],
+                    o_frag[mq, mma_d, 4],
+                    o_frag[mq, mma_d, 5],
+                    o_frag[mq, mma_d, 6],
+                    o_frag[mq, mma_d, 7],
+                    p_frag[mq, mma_kv, 0],
+                    p_frag[mq, mma_kv, 1],
+                    p_frag[mq, mma_kv, 2],
+                    p_frag[mq, mma_kv, 3],
+                    b0,
+                    b1,
+                    b2,
+                    b3,
+                )
+                o_frag[mq, mma_d, 0] = d0
+                o_frag[mq, mma_d, 1] = d1
+                o_frag[mq, mma_d, 2] = d2
+                o_frag[mq, mma_d, 3] = d3
+                o_frag[mq, mma_d, 4] = d4
+                o_frag[mq, mma_d, 5] = d5
+                o_frag[mq, mma_d, 6] = d6
+                o_frag[mq, mma_d, 7] = d7

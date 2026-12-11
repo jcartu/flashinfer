@@ -21,16 +21,18 @@ from b12x._lib.utils.device import current_cuda_stream
 from b12x.attention._shared._relative_prep import make_dummy_part
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
+from .._shared.nvfp4 import is_nvfp4_kv_format
 from ._kv_write import compile_paged_kv_write, kv_write_operands
 from ._tuning import TUNING, PagedDecodeConfig, PagedDecodeQuery, _consumer_warps
 
 _FORWARD_ID = "attention.paged_decode.forward"
 _MERGE_ID = "attention.paged_decode.merge"
-_COMPILE_VERSION = 7
+_COMPILE_VERSION = 8
 _KV_CUTE_DTYPE = {
     "bfloat16": cutlass.BFloat16,
     "float8_e4m3fn": cutlass.Uint8,
     "nvfp4_4o6k": cutlass.Uint8,
+    "nvfp4_4o6kv": cutlass.Uint8,
 }
 
 # (name, rank, cutlass dtype or marker, assumed alignment or marker) in launch order.
@@ -45,11 +47,13 @@ _FORWARD_OPERANDS = (
     ("o_part", 4, cutlass.Float32, 16),
     ("lse_part", 3, cutlass.Float32, 4),
     ("sinks", "sinks", cutlass.Float32, 4),
-    ("k_descale", "descale", "descale", "descale"),
-    ("v_descale", "descale", "descale", "descale"),
+    ("k_descale", "descale", "descale", "k_scale"),
+    ("v_descale", "descale", "descale", "v_scale"),
     ("relative_bias", 3, cutlass.BFloat16, 2),
     ("tail_k_cache", 4, "kv", 16),
     ("tail_v_cache", 4, "kv", 16),
+    ("tail_k_scales", "descale", "descale", "k_scale"),
+    ("tail_v_scales", "descale", "descale", "v_scale"),
 )
 _MERGE_OPERANDS = (
     ("o_part", 4, cutlass.Float32, 16),
@@ -65,13 +69,13 @@ def _operand_dtype(dtype, query: PagedDecodeQuery):
     if dtype == "kv":
         return _KV_CUTE_DTYPE[query.kv_dtype]
     if dtype == "descale":
-        return cutlass.Uint8 if query.kv_dtype == "nvfp4_4o6k" else cutlass.Float32
+        return cutlass.Uint8 if is_nvfp4_kv_format(query.kv_dtype) else cutlass.Float32
     return dtype
 
 
 def _operand_rank(rank, query: PagedDecodeQuery) -> int:
     if rank == "descale":
-        if query.kv_dtype == "nvfp4_4o6k":
+        if is_nvfp4_kv_format(query.kv_dtype):
             return 4
         return 2 if query.descale_layout == "head" else 1
     if rank == "sinks":
@@ -79,9 +83,23 @@ def _operand_rank(rank, query: PagedDecodeQuery) -> int:
     return rank
 
 
+def _nvfp4_scale_align(head_dim: int) -> int:
+    return 8 if (head_dim // 16) % 8 == 0 else 4
+
+
 def _operand_align(align, query: PagedDecodeQuery) -> int:
-    if align == "descale":
-        return 8 if query.kv_dtype == "nvfp4_4o6k" else 4
+    if align == "k_scale":
+        return (
+            _nvfp4_scale_align(query.head_dim_qk)
+            if is_nvfp4_kv_format(query.kv_dtype)
+            else 4
+        )
+    if align == "v_scale":
+        return (
+            _nvfp4_scale_align(query.head_dim_vo)
+            if is_nvfp4_kv_format(query.kv_dtype)
+            else 4
+        )
     return align
 
 
@@ -282,6 +300,8 @@ class Binding:
     relative_bias: torch.Tensor
     tail_k_cache: torch.Tensor
     tail_v_cache: torch.Tensor
+    tail_k_scales: torch.Tensor
+    tail_v_scales: torch.Tensor
     softmax_scale: float
 
 
@@ -315,12 +335,14 @@ class PreparedPagedDecode:
         relative_attention_bias: torch.Tensor | None = None,
         tail_k_cache: torch.Tensor | None = None,
         tail_v_cache: torch.Tensor | None = None,
+        tail_k_scales: torch.Tensor | None = None,
+        tail_v_scales: torch.Tensor | None = None,
         softmax_scale: float | None = None,
     ) -> Binding:
         """Validate caller tensors against the prepared contract (no allocation,
         so binding inside CUDA graph capture is safe)."""
         query, cfg = self.query, self.config
-        nvfp4 = query.kv_dtype == "nvfp4_4o6k"
+        nvfp4 = is_nvfp4_kv_format(query.kv_dtype)
         tensors = {
             "q": q,
             "k_cache": k_cache,
@@ -369,8 +391,16 @@ class PreparedPagedDecode:
         if output.dtype != torch.bfloat16 or output.stride(-1) != 1:
             raise ValueError("output must be BF16 with a unit inner stride")
         for name, cache, dim in (
-            ("k_cache", k_cache, query.head_dim_qk // 2 if nvfp4 else query.head_dim_qk),
-            ("v_cache", v_cache, query.head_dim_vo // 2 if nvfp4 else query.head_dim_vo),
+            (
+                "k_cache",
+                k_cache,
+                query.head_dim_qk // 2 if nvfp4 else query.head_dim_qk,
+            ),
+            (
+                "v_cache",
+                v_cache,
+                query.head_dim_vo // 2 if nvfp4 else query.head_dim_vo,
+            ),
         ):
             if cache.ndim != 4 or tuple(cache.shape[1:]) != (
                 query.page_size,
@@ -396,8 +426,16 @@ class PreparedPagedDecode:
                 )
         if query.tail_pages_per_request:
             for name, tail, dim in (
-                ("tail_k_cache", tail_k_cache, query.head_dim_qk),
-                ("tail_v_cache", tail_v_cache, query.head_dim_vo),
+                (
+                    "tail_k_cache",
+                    tail_k_cache,
+                    query.head_dim_qk // 2 if nvfp4 else query.head_dim_qk,
+                ),
+                (
+                    "tail_v_cache",
+                    tail_v_cache,
+                    query.head_dim_vo // 2 if nvfp4 else query.head_dim_vo,
+                ),
             ):
                 if tail is None:
                     raise ValueError(f"{name} is required by the private-tail plan")
@@ -409,6 +447,11 @@ class PreparedPagedDecode:
                     align=16,
                     aligned_strides=True,
                 )
+                allowed_tail = (
+                    (kv_dtype, torch.uint8)
+                    if query.kv_dtype == "float8_e4m3fn"
+                    else (kv_dtype,)
+                )
                 if (
                     tuple(tail.shape)
                     != (
@@ -417,14 +460,21 @@ class PreparedPagedDecode:
                         query.num_kv_heads,
                         dim,
                     )
-                    or tail.dtype != kv_dtype
+                    or tail.dtype not in allowed_tail
                     or any(s <= 0 for s in tail.stride()[:-1])
-                    or tail.stride(0) % (cfg.stage_rows * tail.stride(1))
+                    or (
+                        not nvfp4 and tail.stride(0) % (cfg.stage_rows * tail.stride(1))
+                    )
                 ):
                     raise ValueError(
                         f"{name} must match the private page capacity, dtype and head geometry"
                     )
-        elif tail_k_cache is not None or tail_v_cache is not None:
+        elif (
+            tail_k_cache is not None
+            or tail_v_cache is not None
+            or tail_k_scales is not None
+            or tail_v_scales is not None
+        ):
             raise ValueError("the plan was declared without private tail pages")
         else:
             tail_k_cache, tail_v_cache = k_cache, v_cache
@@ -460,15 +510,16 @@ class PreparedPagedDecode:
         if nvfp4:
             if k_descale is not None or v_descale is not None:
                 raise ValueError(
-                    "nvfp4_4o6k KV uses k_scales/v_scales, not FP8 k_descale/v_descale"
+                    "NVFP4 KV uses k_scales/v_scales, not FP8 k_descale/v_descale"
                 )
             if k_scales is None or v_scales is None:
-                raise ValueError("nvfp4_4o6k KV requires k_scales and v_scales")
+                raise ValueError("NVFP4 KV requires k_scales and v_scales")
             scales_u8 = []
-            for name, scale, dim in (
-                ("k_scales", k_scales, query.head_dim_qk // 16),
-                ("v_scales", v_scales, query.head_dim_vo // 16),
+            for name, scale, head_dim in (
+                ("k_scales", k_scales, query.head_dim_qk),
+                ("v_scales", v_scales, query.head_dim_vo),
             ):
+                dim = head_dim // 16
                 if scale.dtype not in (torch.uint8, torch.float8_e4m3fn):
                     raise ValueError(
                         f"{name} dtype must be torch.uint8 or torch.float8_e4m3fn, got {scale.dtype}"
@@ -481,7 +532,7 @@ class PreparedPagedDecode:
                     scale_u8,
                     device=self.device,
                     rank=4,
-                    align=8,
+                    align=_nvfp4_scale_align(head_dim),
                     aligned_strides=True,
                 )
                 if scale_u8.shape[0] != k_cache.shape[0]:
@@ -492,15 +543,59 @@ class PreparedPagedDecode:
                     query.page_size,
                     query.num_kv_heads,
                     dim,
-                ):
+                ) or any(s <= 0 for s in scale_u8.stride()[:-1]):
                     raise ValueError(
-                        f"{name} must be [pages, {query.page_size}, {query.num_kv_heads}, {dim}]"
+                        f"{name} must be [pages, {query.page_size}, {query.num_kv_heads}, {dim}] with positive outer strides"
                     )
                 scales_u8.append(scale_u8)
             k_descale, v_descale = scales_u8
+            if query.tail_pages_per_request:
+                if tail_k_scales is None or tail_v_scales is None:
+                    raise ValueError(
+                        "NVFP4 private-tail plans require tail_k_scales and tail_v_scales"
+                    )
+                tail_scales_u8 = []
+                for name, scale, head_dim in (
+                    ("tail_k_scales", tail_k_scales, query.head_dim_qk),
+                    ("tail_v_scales", tail_v_scales, query.head_dim_vo),
+                ):
+                    dim = head_dim // 16
+                    if scale.dtype not in (torch.uint8, torch.float8_e4m3fn):
+                        raise ValueError(
+                            f"{name} dtype must be torch.uint8 or torch.float8_e4m3fn, got {scale.dtype}"
+                        )
+                    scale_u8 = (
+                        scale if scale.dtype == torch.uint8 else scale.view(torch.uint8)
+                    )
+                    _validate_operand(
+                        name,
+                        scale_u8,
+                        device=self.device,
+                        rank=4,
+                        align=_nvfp4_scale_align(head_dim),
+                        aligned_strides=True,
+                    )
+                    if tuple(scale_u8.shape) != (
+                        batch * query.tail_pages_per_request,
+                        query.page_size,
+                        query.num_kv_heads,
+                        dim,
+                    ) or any(s <= 0 for s in scale_u8.stride()[:-1]):
+                        raise ValueError(
+                            f"{name} must match the private page capacity and scale geometry"
+                        )
+                    tail_scales_u8.append(scale_u8)
+                tail_k_scales_bound, tail_v_scales_bound = tail_scales_u8
+            else:
+                tail_k_scales_bound, tail_v_scales_bound = k_descale, v_descale
         elif query.kv_dtype == "float8_e4m3fn":
-            if k_scales is not None or v_scales is not None:
-                raise ValueError("k_scales/v_scales are only valid for nvfp4_4o6k KV")
+            if (
+                k_scales is not None
+                or v_scales is not None
+                or tail_k_scales is not None
+                or tail_v_scales is not None
+            ):
+                raise ValueError("k_scales/v_scales are only valid for NVFP4 KV")
             k_cache, v_cache = k_cache.view(torch.uint8), v_cache.view(torch.uint8)
             tail_k_cache, tail_v_cache = (
                 tail_k_cache.view(torch.uint8),
@@ -534,12 +629,19 @@ class PreparedPagedDecode:
                     )
                 scales.append(scale)
             k_descale, v_descale = scales
+            tail_k_scales_bound, tail_v_scales_bound = k_descale, v_descale
         else:
-            if k_scales is not None or v_scales is not None:
-                raise ValueError("k_scales/v_scales are only valid for nvfp4_4o6k KV")
+            if (
+                k_scales is not None
+                or v_scales is not None
+                or tail_k_scales is not None
+                or tail_v_scales is not None
+            ):
+                raise ValueError("k_scales/v_scales are only valid for NVFP4 KV")
             k_descale = v_descale = (
                 self.dummy_descale if placeholders is None else placeholders[3]
             )
+            tail_k_scales_bound, tail_v_scales_bound = k_descale, v_descale
         if query.has_sinks:
             per_row = query.sink_layout == "row"
             if (
@@ -643,6 +745,8 @@ class PreparedPagedDecode:
             relative_bias=bias,
             tail_k_cache=tail_k_cache,
             tail_v_cache=tail_v_cache,
+            tail_k_scales=tail_k_scales_bound,
+            tail_v_scales=tail_v_scales_bound,
             softmax_scale=scale,
         )
 
@@ -663,7 +767,7 @@ class PreparedPagedDecode:
         """Append each token's K/V rows to its cache slot (capture-safe)."""
         query = self.query
         fp8 = query.kv_dtype == "float8_e4m3fn"
-        nvfp4 = query.kv_dtype == "nvfp4_4o6k"
+        nvfp4 = is_nvfp4_kv_format(query.kv_dtype)
         ops = kv_write_operands(query.kv_dtype)
         tensors = {
             "key": key,
@@ -701,8 +805,16 @@ class PreparedPagedDecode:
             if int(rows.shape[0]) < num_tokens:
                 raise ValueError(f"{name} has fewer rows than slot_mapping")
         for name, cache, dim in (
-            ("k_cache", k_cache, query.head_dim_qk // 2 if nvfp4 else query.head_dim_qk),
-            ("v_cache", v_cache, query.head_dim_vo // 2 if nvfp4 else query.head_dim_vo),
+            (
+                "k_cache",
+                k_cache,
+                query.head_dim_qk // 2 if nvfp4 else query.head_dim_qk,
+            ),
+            (
+                "v_cache",
+                v_cache,
+                query.head_dim_vo // 2 if nvfp4 else query.head_dim_vo,
+            ),
         ):
             if cache.ndim != 4 or tuple(cache.shape[1:]) != (
                 query.page_size,
@@ -725,10 +837,12 @@ class PreparedPagedDecode:
         if nvfp4:
             if k_scale is not None or v_scale is not None:
                 raise ValueError(
-                    "nvfp4_4o6k KV write uses k_scales/v_scales, not FP8 k_scale/v_scale"
+                    f"{query.kv_dtype} KV write uses k_scales/v_scales, not FP8 k_scale/v_scale"
                 )
             if k_scales is None or v_scales is None:
-                raise ValueError("nvfp4_4o6k KV write requires k_scales and v_scales")
+                raise ValueError(
+                    f"{query.kv_dtype} KV write requires k_scales and v_scales"
+                )
             for name, scale, dim in (
                 ("k_scales", k_scales, query.head_dim_qk // 16),
                 ("v_scales", v_scales, query.head_dim_vo // 16),
@@ -758,7 +872,7 @@ class PreparedPagedDecode:
                 tensors[name] = scale_u8
         elif fp8:
             if k_scales is not None or v_scales is not None:
-                raise ValueError("k_scales/v_scales are only valid for nvfp4_4o6k KV")
+                raise ValueError("k_scales/v_scales are only valid for NVFP4 KV")
             if k_scale is None or v_scale is None:
                 raise ValueError("FP8 KV requires k_scale and v_scale")
             k_scale, v_scale = k_scale.reshape(1), v_scale.reshape(1)
@@ -772,7 +886,7 @@ class PreparedPagedDecode:
             tensors["v_scale"] = v_scale
         else:
             if k_scales is not None or v_scales is not None:
-                raise ValueError("k_scales/v_scales are only valid for nvfp4_4o6k KV")
+                raise ValueError("k_scales/v_scales are only valid for NVFP4 KV")
             unused = self.dummy_descale if dummy_scale is None else dummy_scale
             if unused is None or unused.dtype != torch.float32 or unused.numel() < 1:
                 raise ValueError(
@@ -815,6 +929,8 @@ class PreparedPagedDecode:
             "relative_bias": binding.relative_bias,
             "tail_k_cache": binding.tail_k_cache,
             "tail_v_cache": binding.tail_v_cache,
+            "tail_k_scales": binding.tail_k_scales,
+            "tail_v_scales": binding.tail_v_scales,
         }
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()

@@ -79,6 +79,8 @@ def bind(
     relative_attention_bias: torch.Tensor | None = None,
     tail_k_cache: torch.Tensor | None = None,
     tail_v_cache: torch.Tensor | None = None,
+    tail_k_scales: torch.Tensor | None = None,
+    tail_v_scales: torch.Tensor | None = None,
     softmax_scale: float | None = None,
 ) -> Binding:
     """Bind caller tensors to a prepared plan (capture-safe: no allocation).
@@ -87,7 +89,9 @@ def bind(
     ``k_cache [pages, page_size, Hkv, Dqk]`` and ``v_cache [pages, page_size,
     Hkv, Dvo]`` views (or packed uint8 ``[..., Dqk // 2]`` / ``[..., Dvo // 2]``
     paired with ``k_scales``/``v_scales`` ``[..., Dqk // 16]`` / ``[..., Dvo // 16]``
-    uint8/float8_e4m3fn for ``kv_dtype="nvfp4_4o6k"``), ``page_table [B, W]``,
+    uint8/float8_e4m3fn for ``kv_dtype`` in ``("nvfp4_4o6k", "nvfp4_4o6kv")`` with
+    4-byte scale alignment for ``Dqk=192`` and 8-byte scale alignment for
+    ``D in (128, 256)``), ``page_table [B, W]``,
     ``cache_seqlens [B]`` (KV length including the new rows), ``cu_seqlens_q
     [B + 1]``; FP8 caches take float32 ``k_descale``/``v_descale`` of shape
     ``[1]``, ``[B]`` or ``[B, Hkv]`` per ``Caps.descale_layout``.  ``scratch`` is the
@@ -107,8 +111,10 @@ def bind(
     output and a ``-inf`` sink the sink-free output, with or without split-KV.
 
     With ``tail_pages_per_request=P``, the tail K and V caches have shapes
-    ``[B*P, page_size, Hkv, Dqk]`` and ``[B*P, page_size, Hkv, Dvo]`` and the
-    persistent caches' dtype. The page
+    ``[B*P, page_size, Hkv, Dqk]`` and ``[B*P, page_size, Hkv, Dvo]`` (or packed
+    uint8 ``[B*P, page_size, Hkv, Dqk // 2]`` / ``Dvo // 2`` paired with
+    ``tail_k_scales``/``tail_v_scales`` of shape ``[B*P, page_size, Hkv, Dqk // 16]``
+    and ``[..., Dvo // 16]`` for NVFP4 KV) and the persistent caches' dtype. The page
     containing position ``cache_seqlen - q_len`` and every following page come
     from the request's private tail pages. Earlier pages use ``page_table``.
     The caller stages the committed partial page and all query K/V in the tail;
@@ -116,7 +122,8 @@ def bind(
 
     All tensors must be on the plan's device with unit inner strides.  Q and
     cache addresses and outer strides must be 16-byte aligned (NVFP4 scale
-    tensors require 8-byte alignment).  Cache outer strides must be positive,
+    tensors require 4-byte alignment for ``Dqk=192`` and 8-byte alignment for
+    ``D in (128, 256)``).  Cache outer strides must be positive,
     and for BF16/FP8 each page stride must be divisible by the selected
     stage-row count times ``cache.stride(1)``.  Both caches must have the same
     page count.  Split scratch must be contiguous; output and the FP32 output
@@ -141,6 +148,8 @@ def bind(
         relative_attention_bias=relative_attention_bias,
         tail_k_cache=tail_k_cache,
         tail_v_cache=tail_v_cache,
+        tail_k_scales=tail_k_scales,
+        tail_v_scales=tail_v_scales,
         softmax_scale=softmax_scale,
     )
 
@@ -173,8 +182,9 @@ def write_kv(
     ``slot_mapping [T]`` is int64 ``page * page_size + offset`` with negative
     entries skipped (padded rows).  FP8 caches store ``e4m3(x / scale)`` with
     float32 ``k_scale``/``v_scale`` of one element.  ``kv_dtype="nvfp4_4o6k"``
-    caches store block-16 NVFP4 (4-or-6 MAE K, max/6 V) into ``k_cache``/
-    ``v_cache`` and E4M3 scales into ``k_scales``/``v_scales``.  Capture-safe.
+    (4-or-6 MAE K, max/6 V) and ``kv_dtype="nvfp4_4o6kv"`` (4-or-6 MAE K and V)
+    caches store block-16 NVFP4 into ``k_cache``/``v_cache`` and E4M3 scales
+    into ``k_scales``/``v_scales``.  Capture-safe.
     """
     require_prepared(plan, _COMPONENT, key.device).write_kv(
         key=key,

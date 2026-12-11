@@ -74,6 +74,7 @@ from b12x.attention.paged.forward_paged import (
     _paged_kv_tma_plane_stage_layout,
 )
 from .._shared.nvfp4 import (
+    is_nvfp4_kv_format,
     kv_stage_sizes,
     pv_nvfp4_into_ofrag,
     qk_nvfp4_into_sfrag,
@@ -83,7 +84,7 @@ from .._shared.nvfp4 import (
 LOG2_E = 1.4426950408889634
 PLANE_DIM = 64
 SMEM_LIMIT = 99 * 1024
-_KV_FORMATS = ("bfloat16", "float8_e4m3fn", "nvfp4_4o6k")
+_KV_FORMATS = ("bfloat16", "float8_e4m3fn", "nvfp4_4o6k", "nvfp4_4o6kv")
 
 
 @cute.jit
@@ -382,13 +383,13 @@ class PagedDecodeKernel:
             raise ValueError(
                 "decode kernel supports QK256/V256, QK192/V128, QK128/V128 and QK64/V64"
             )
-        if kv_format == "nvfp4_4o6k":
-            if (head_dim_qk, head_dim_vo) != (128, 128):
-                raise ValueError("nvfp4_4o6k decode supports 128/128 head dims")
+        if is_nvfp4_kv_format(kv_format):
+            if (head_dim_qk, head_dim_vo) not in ((128, 128), (192, 128), (256, 256)):
+                raise ValueError(
+                    "NVFP4 decode supports (128, 128), (192, 128), and (256, 256) head dims"
+                )
             if not causal:
-                raise ValueError("nvfp4_4o6k decode supports causal=True only")
-            if self.tail_pages_per_request != 0:
-                raise ValueError("nvfp4_4o6k decode does not support private tail pages")
+                raise ValueError("NVFP4 decode supports causal=True only")
         if stage_rows not in (16, 32) or page_size % stage_rows != 0:
             raise ValueError(f"unsupported stage rows {stage_rows}")
         # The grid's z index also selects one of ``head_splits`` slices of the
@@ -413,7 +414,7 @@ class PagedDecodeKernel:
         self.causal = bool(causal)
         self.kv_format = kv_format
         self.kv_fp8 = kv_format == "float8_e4m3fn"
-        self.kv_nvfp4 = kv_format == "nvfp4_4o6k"
+        self.kv_nvfp4 = is_nvfp4_kv_format(kv_format)
         if descale_layout not in ("tensor", "request", "head"):
             raise ValueError(f"unsupported descale layout {descale_layout!r}")
         self.descale_layout = descale_layout
@@ -490,9 +491,7 @@ class PagedDecodeKernel:
                 "full_K": cute.struct.MemRange[cutlass.Int64, self.num_stages],
                 "empty": cute.struct.MemRange[cutlass.Int64, self.num_stages],
                 "payload": cute.struct.Align[
-                    cute.struct.MemRange[
-                        cutlass.Uint8, int(self.shared_storage_bytes)
-                    ],
+                    cute.struct.MemRange[cutlass.Uint8, int(self.shared_storage_bytes)],
                     16,
                 ],
             }
@@ -502,9 +501,7 @@ class PagedDecodeKernel:
                 "full_V": cute.struct.MemRange[cutlass.Int64, self.num_stages],
                 "empty": cute.struct.MemRange[cutlass.Int64, self.num_stages],
                 "payload": cute.struct.Align[
-                    cute.struct.MemRange[
-                        cutlass.Uint8, int(self.shared_storage_bytes)
-                    ],
+                    cute.struct.MemRange[cutlass.Uint8, int(self.shared_storage_bytes)],
                     1024,
                 ],
             }
@@ -528,16 +525,20 @@ class PagedDecodeKernel:
         mRelBias: cute.Tensor,
         mTailK: cute.Tensor,
         mTailV: cute.Tensor,
+        mTailKScales: cute.Tensor,
+        mTailVScales: cute.Tensor,
         sm_scale: Float32,
         stream: cuda.CUstream,
     ):
         """FP8 caches arrive as uint8 views with fp32 dequant scales: one value
         (``[1]``), per request (``[B]``) or per request and KV head
         (``[B, Hkv]``); the K scale joins the softmax scale and the V scale
-        multiplies the output.  NVFP4 (``nvfp4_4o6k``) caches arrive as packed
-        uint8 ``[pages, P, Hkv, 64]`` with E4M3 block-16 scales in
-        ``mKDescale``/``mVDescale`` (``[pages, P, Hkv, 8]`` uint8).  BF16
-        caches ignore both scale tensors.
+        multiplies the output.  NVFP4 (``nvfp4_4o6k`` and ``nvfp4_4o6kv``)
+        caches arrive as packed uint8
+        ``[pages, P, Hkv, D // 2]`` with E4M3 block-16 scales in
+        ``mKDescale``/``mVDescale`` (``[pages, P, Hkv, D // 16]`` uint8,
+        4-byte aligned for ``Dqk=192`` and 8-byte aligned for ``D in (128, 256)``).
+        BF16 caches ignore both scale tensors.
 
         ``mRelBias`` is BF16 ``[rows, Hq, extent]``, indexed by the same row
         as ``mQ``; kernels built without the relative bias never read it."""
@@ -547,7 +548,7 @@ class PagedDecodeKernel:
         tma_atom_K, tma_atom_V = None, None
         tma_tensor_K, tma_tensor_V = mKCache, mVCache
         tail_atom_K, tail_atom_V = None, None
-        tail_tensor_K, tail_tensor_V = mKCache, mVCache
+        tail_tensor_K, tail_tensor_V = mTailK, mTailV
         k_tiles_per_entry, v_tiles_per_entry = Int32(1), Int32(1)
         tail_k_tiles_per_entry, tail_v_tiles_per_entry = Int32(1), Int32(1)
         if const_expr(not self.kv_nvfp4):
@@ -620,6 +621,8 @@ class PagedDecodeKernel:
             mRelBias,
             tail_tensor_K,
             tail_tensor_V,
+            mTailKScales,
+            mTailVScales,
             tail_atom_K,
             tail_atom_V,
             tail_k_tiles_per_entry,
@@ -650,6 +653,8 @@ class PagedDecodeKernel:
         mRelBias: cute.Tensor,
         mTailK: cute.Tensor,
         mTailV: cute.Tensor,
+        mTailKScales: cute.Tensor,
+        mTailVScales: cute.Tensor,
         tail_atom_K: Optional[cute.CopyAtom],
         tail_atom_V: Optional[cute.CopyAtom],
         tail_k_tiles_per_entry: Int32,
@@ -794,6 +799,7 @@ class PagedDecodeKernel:
 
         if is_producer:
             if const_expr(self.kv_nvfp4):
+                tail_start_page = context_len // Int32(self.page_size)
                 run_kv_producer_loop(
                     lane,
                     mKCacheT,
@@ -814,6 +820,12 @@ class PagedDecodeKernel:
                     STAGE,
                     self.head_dim_qk,
                     self.head_dim_vo,
+                    mTailK=mTailK,
+                    mTailKScales=mTailKScales,
+                    mTailV=mTailV,
+                    mTailVScales=mTailVScales,
+                    tail_start_page=tail_start_page,
+                    tail_pages_per_request=self.tail_pages_per_request,
                 )
             else:
                 load_K0, load_K1, load_K2, load_K3 = _kv_stage_loads(
@@ -1223,6 +1235,7 @@ class PagedDecodeKernel:
                                 sK_scale,
                                 lane,
                                 Int32(sub * 16),
+                                head_dim_qk=self.head_dim_qk,
                             )
                         elif const_expr(self.kv_fp8):
                             _qk_fp8_into_sfrag(
@@ -1310,6 +1323,7 @@ class PagedDecodeKernel:
                                     tile_tokens,
                                     warp_window_lo - tile_base,
                                     skip_mask=True,
+                                    head_dim_vo=self.head_dim_vo,
                                 )
                             else:
                                 pv_nvfp4_into_ofrag(
@@ -1322,6 +1336,7 @@ class PagedDecodeKernel:
                                     tile_tokens,
                                     warp_window_lo - tile_base,
                                     skip_mask=False,
+                                    head_dim_vo=self.head_dim_vo,
                                 )
                         elif const_expr(self.kv_fp8):
                             if interior:

@@ -3,8 +3,10 @@
 GQA decode and speculative-verify attention over paged K/V: one CTA streams a
 request's K/V once for all of its query rows (rows = query tokens x GQA group,
 up to 128), with a TMA producer warp and consumer warps split into row and key
-groups.  Covers asymmetric Q/K and V head dims (192/128) and 128/128, BF16 or
-FP8-E4M3 KV (widened exactly to BF16 in registers), attention sinks,
+groups.  Covers head dims (128/128), (192/128), and (256/256), page sizes
+64 and 128, BF16, FP8-E4M3, and NVFP4 (``nvfp4_4o6k`` and ``nvfp4_4o6kv``) KV
+(widened
+to BF16 in registers), private speculative tail pages, attention sinks,
 sliding windows, a per-row, per-head relative-distance logit bias, causal or
 non-causal masking, and ragged batches (any mix of
 per-request query lengths up to ``max_q_per_req``).  Split-KV partitions are
@@ -53,7 +55,7 @@ META = OpMeta(
         "supports",
         "write_kv",
     ),
-    dtypes=("bf16", "fp8_e4m3", "nvfp4_4o6k"),
+    dtypes=("bf16", "fp8_e4m3", "nvfp4_4o6k", "nvfp4_4o6kv"),
     provenance=Provenance(
         repo="https://github.com/local-inference-lab/b12x",
         commit="8a99d639",
@@ -63,8 +65,9 @@ META = OpMeta(
     since="1.3.0",
     notes=(
         "Built from b12x.attention.paged's TMA and MMA primitives; tested against "
-        "paged.reference for 192/128 GQA16/GQA8, windows, sinks, FP8 and "
-        "NVFP4 (4-or-6 MAE K) KV, non-causal windows, ragged verify and "
+        "paged.reference for (128, 128), (192, 128), and (256, 256), page_size in "
+        "(64, 128), private tail pages, windows, sinks, FP8 and NVFP4 "
+        "(nvfp4_4o6k and nvfp4_4o6kv) KV, non-causal windows, ragged verify and "
         "CUDA-graph replay."
     ),
 )

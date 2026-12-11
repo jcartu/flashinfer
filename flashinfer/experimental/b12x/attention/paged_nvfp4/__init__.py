@@ -3,13 +3,16 @@
 
 """SM120 FP8-MMA chunked prefill attention over paged block-16 NVFP4 caches.
 
-Provides ``PagedNVFP4PrefillKernel``: a warp-specialized 4-producer/8-consumer
-``ldmatrix`` FP8-MMA chunked prefill kernel with producer-side NVFP4->E4M3
-register dequantization into XOR-swizzled E4M3 shared memory, row/head sinks,
-sliding windows, and factored relative bias.
+Provides ``PagedNVFP4PrefillKernel``: a warp-specialized FP8-MMA chunked
+prefill kernel (4-producer/8-consumer for ``D=128``, 4-producer/4-consumer with
+``stage_rows=16`` for ``D=256``) with producer-side NVFP4->E4M3 register
+dequantization into XOR-swizzled E4M3 shared memory, ``page_size in (64, 128)``,
+``kv_format in ("nvfp4_4o6k", "nvfp4_4o6kv")``, row/head sinks, sliding windows,
+and factored relative bias.
 
-Paged NVFP4 KV cache writes (``kv_dtype="nvfp4_4o6k"``) and split-KV
-decode/verify live in :mod:`b12x.attention.paged_kv_write` and
+Paged NVFP4 KV cache writes (``nvfp4_4o6k`` and ``nvfp4_4o6kv``) and split-KV
+decode/verify
+live in :mod:`b12x.attention.paged_kv_write` and
 :mod:`b12x.attention.paged_decode`, sharing the same 4-tensor token-major cache
 layout (``[pages, page_size, Hkv, D // 2]`` uint8 +
 ``[pages, page_size, Hkv, D // 16]`` E4M3 scales). See
@@ -39,7 +42,7 @@ META = OpMeta(
         "run",
         "supports",
     ),
-    dtypes=("nvfp4_4o6k",),
+    dtypes=("nvfp4_4o6k", "nvfp4_4o6kv"),
     provenance=Provenance(
         repo="https://github.com/local-inference-lab/flashinfer",
         commit="local",
@@ -48,8 +51,9 @@ META = OpMeta(
     test_path="tests/experimental/b12x/attention/test_paged_nvfp4.py",
     since="1.4.0",
     notes=(
-        "SM120 CuTe-DSL 4-producer/8-consumer FP8-MMA chunked prefill attention "
-        "over paged block-16 NVFP4 (4-or-6 MAE K) caches with row/head sinks "
+        "SM120 CuTe-DSL warp-specialized FP8-MMA chunked prefill attention "
+        "(D=128 4P/8C, D=256 4P/4C, page_size in (64, 128)) over paged block-16 "
+        "NVFP4 (nvfp4_4o6k and nvfp4_4o6kv) caches with row/head sinks "
         "and factored relative bias."
     ),
 )
