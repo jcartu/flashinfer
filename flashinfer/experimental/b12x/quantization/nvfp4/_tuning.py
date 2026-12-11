@@ -55,7 +55,7 @@ def _default_config(
 ) -> Nvfp4QuantizationConfig:
     return Nvfp4QuantizationConfig(
         backend="cutedsl",
-        liveness_strategy="retain" if query.rows == 128 else "packed",
+        liveness_strategy="packed",
     )
 
 
@@ -104,7 +104,7 @@ TUNING = TuningContract(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(
             name="liveness_strategy",
-            values=("retain", "packed"),
+            values=("packed",),
             binding=ParameterBinding.COMPILE,
         ),
     ),

@@ -11,24 +11,24 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.hopper_helpers as sm90_utils
 import cuda.bindings.driver as cuda
-from cutlass.cutlass_dsl import Int32, Uint8, Uint32, Uint64, Float32, T, dsl_user_op
+from cutlass.cutlass_dsl import (
+    Int32,
+    Int64,
+    Uint8,
+    Uint32,
+    Uint64,
+    Float32,
+    T,
+    dsl_user_op,
+)
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync
-
-
-@dsl_user_op
-def fabs_f32(a, *, loc=None, ip=None):
-    return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Float32(a).ir_value(loc=loc, ip=ip)],
-            "abs.f32 $0, $1;",
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-        )
-    )
+from b12x._lib.intrinsics.memory import (
+    get_ptr_as_int64,
+    ld_global_v4_u32,
+    st_global_u32,
+    u32_as_f32,
+)
 
 
 @dsl_user_op
@@ -88,46 +88,6 @@ def rcp_rn_f32(a, *, loc=None, ip=None):
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
         )
-    )
-
-
-@dsl_user_op
-def ld_global_bf16x2(tensor, coord, *, loc=None, ip=None):
-    """Load two adjacent BF16 values as one raw 32-bit register."""
-    elem_ptr = tensor.iterator + cute.crd2idx(coord, tensor.layout, loc=loc, ip=ip)
-    address = llvm.ptrtoint(T.i64(), elem_ptr.llvm_ptr, loc=loc, ip=ip)
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [address],
-            "ld.global.b32 $0, [$1];",
-            "=r,l",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def cvt_bf16x2_to_f32x2(packed, *, loc=None, ip=None):
-    result = llvm.inline_asm(
-        llvm.StructType.get_literal([T.f32(), T.f32()]),
-        [Uint32(packed).ir_value(loc=loc, ip=ip)],
-        "{ .reg .b16 lo, hi; mov.b32 {lo, hi}, $2; "
-        "cvt.f32.bf16 $0, lo; cvt.f32.bf16 $1, hi; }",
-        "=f,=f,r",
-        has_side_effects=False,
-        is_align_stack=False,
-        asm_dialect=llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return (
-        Float32(llvm.extractvalue(T.f32(), result, [0], loc=loc, ip=ip)),
-        Float32(llvm.extractvalue(T.f32(), result, [1], loc=loc, ip=ip)),
     )
 
 
@@ -356,62 +316,88 @@ class Bf16ToFp4TmaKernel:
             ),
         )
 
+        sScale_u32 = cute.recast_tensor(sScale, cutlass.Uint32)
+        block_global_scale = global_scale[Int32(0)].to(cutlass.Float32)
         if tidx == Int32(0):
-            cta_global_scale = global_scale[Int32(0)].to(cutlass.Float32)
             global_scale_recip = cutlass.Float32(0.0)
-            if cta_global_scale != cutlass.Float32(0.0):
-                global_scale_recip = rcp_rn_f32(cta_global_scale)
+            if block_global_scale != cutlass.Float32(0.0):
+                global_scale_recip = rcp_rn_f32(block_global_scale)
             sGlobalScaleRecip[Int32(0)] = global_scale_recip
             cpasync.prefetch_descriptor(tma_store_a)
         cute.arch.sync_threads()
+        global_scale_recip = sGlobalScaleRecip[Int32(0)]
 
         tile_idx = Int32(bidx)
 
         while tile_idx < total_tiles:
             mt = tile_idx // k_tiles
             kt = tile_idx % k_tiles
-            scale_tile_base = mt * (K * Int32(8)) + kt * Int32(1024)
+            scale_tile_base = Int64(mt) * (Int64(K) * Int64(8)) + Int64(kt) * Int64(
+                1024
+            )
 
             blk = Int32(tidx)
             while blk < Int32(128 * 8):
                 row = blk // Int32(8)
                 sf_col = blk % Int32(8)
                 col0 = sf_col * Int32(16)
-                bmax = cutlass.Float32(0.0)
-                packed_bf16x2 = Uint32(0)
-                if cutlass.const_expr(self.liveness_strategy == "packed"):
-                    # Keep the final adjacent pair in its lossless packed
-                    # representation across the exact scale division.  This
-                    # shortens two FP32 live ranges without adding loads.
-                    for e in cutlass.range_constexpr(14):
-                        coord = (
-                            mt * Int32(128) + row,
-                            kt * Int32(128) + col0 + Int32(e),
-                        )
-                        v = cutlass.Float32(mInput[coord])
-                        bmax = fmax_f32(bmax, fabs_f32(v))
-                    packed_bf16x2 = ld_global_bf16x2(
-                        mInput,
-                        (
-                            mt * Int32(128) + row,
-                            kt * Int32(128) + col0 + Int32(14),
-                        ),
-                    )
-                    pair0, pair1 = cvt_bf16x2_to_f32x2(packed_bf16x2)
-                    bmax = fmax_f32(bmax, fabs_f32(pair0))
-                    bmax = fmax_f32(bmax, fabs_f32(pair1))
-                else:
-                    # The 4.6 compiler already improves M == 128 codegen, so
-                    # retain its original instruction schedule unchanged.
-                    for e in cutlass.range_constexpr(16):
-                        coord = (
-                            mt * Int32(128) + row,
-                            kt * Int32(128) + col0 + Int32(e),
-                        )
-                        v = cutlass.Float32(mInput[coord])
-                        bmax = fmax_f32(bmax, fabs_f32(v))
-                block_global_scale = global_scale[Int32(0)].to(cutlass.Float32)
-                global_scale_recip = sGlobalScaleRecip[Int32(0)]
+                # Single-pass 2x 128-bit loads retain all 16 BF16 elements in 8
+                # packed uint32 registers, avoiding a second global memory read.
+                in_elem_base = (
+                    (Int64(mt) * Int64(128) + Int64(row)) * Int64(K)
+                    + Int64(kt) * Int64(128)
+                    + Int64(col0)
+                )
+                w0, w1, w2, w3 = ld_global_v4_u32(
+                    get_ptr_as_int64(mInput, in_elem_base)
+                )
+                w4, w5, w6, w7 = ld_global_v4_u32(
+                    get_ptr_as_int64(mInput, in_elem_base + Int64(8))
+                )
+                bmax0 = fmax_f32(
+                    fmax_f32(
+                        u32_as_f32((w0 << Uint32(16)) & Uint32(0x7FFF0000)),
+                        u32_as_f32(w0 & Uint32(0x7FFF0000)),
+                    ),
+                    fmax_f32(
+                        u32_as_f32((w1 << Uint32(16)) & Uint32(0x7FFF0000)),
+                        u32_as_f32(w1 & Uint32(0x7FFF0000)),
+                    ),
+                )
+                bmax1 = fmax_f32(
+                    fmax_f32(
+                        u32_as_f32((w2 << Uint32(16)) & Uint32(0x7FFF0000)),
+                        u32_as_f32(w2 & Uint32(0x7FFF0000)),
+                    ),
+                    fmax_f32(
+                        u32_as_f32((w3 << Uint32(16)) & Uint32(0x7FFF0000)),
+                        u32_as_f32(w3 & Uint32(0x7FFF0000)),
+                    ),
+                )
+                bmax2 = fmax_f32(
+                    fmax_f32(
+                        u32_as_f32((w4 << Uint32(16)) & Uint32(0x7FFF0000)),
+                        u32_as_f32(w4 & Uint32(0x7FFF0000)),
+                    ),
+                    fmax_f32(
+                        u32_as_f32((w5 << Uint32(16)) & Uint32(0x7FFF0000)),
+                        u32_as_f32(w5 & Uint32(0x7FFF0000)),
+                    ),
+                )
+                bmax3 = fmax_f32(
+                    fmax_f32(
+                        u32_as_f32((w6 << Uint32(16)) & Uint32(0x7FFF0000)),
+                        u32_as_f32(w6 & Uint32(0x7FFF0000)),
+                    ),
+                    fmax_f32(
+                        u32_as_f32((w7 << Uint32(16)) & Uint32(0x7FFF0000)),
+                        u32_as_f32(w7 & Uint32(0x7FFF0000)),
+                    ),
+                )
+                bmax = fmax_f32(
+                    Float32(0.0),
+                    fmax_f32(fmax_f32(bmax0, bmax1), fmax_f32(bmax2, bmax3)),
+                )
                 effective_recip, sbyte = quantize_scale_fp4_fast(
                     bmax,
                     block_global_scale,
@@ -419,66 +405,19 @@ class Bf16ToFp4TmaKernel:
                 )
                 p64 = Uint64(0)
                 if effective_recip != Float32(0.0):
-                    q = cute.make_rmem_tensor((8,), Float32)
-                    for e in cutlass.range_constexpr(8):
-                        q[e] = (
-                            cutlass.Float32(
-                                mInput[
-                                    mt * Int32(128) + row,
-                                    kt * Int32(128) + col0 + Int32(e),
-                                ]
-                            )
-                            * effective_recip
-                        )
+                    q0, q1 = cvt_bf16x2_to_f32x2_scaled(w0, effective_recip)
+                    q2, q3 = cvt_bf16x2_to_f32x2_scaled(w1, effective_recip)
+                    q4, q5 = cvt_bf16x2_to_f32x2_scaled(w2, effective_recip)
+                    q6, q7 = cvt_bf16x2_to_f32x2_scaled(w3, effective_recip)
                     packed_lo = canonicalize_fp4_zero_signs(
-                        cvt_e2m1x8_f32(
-                            q[0],
-                            q[1],
-                            q[2],
-                            q[3],
-                            q[4],
-                            q[5],
-                            q[6],
-                            q[7],
-                        )
+                        cvt_e2m1x8_f32(q0, q1, q2, q3, q4, q5, q6, q7)
                     )
-                    if cutlass.const_expr(self.liveness_strategy == "packed"):
-                        for e in cutlass.range_constexpr(6):
-                            q[e] = (
-                                cutlass.Float32(
-                                    mInput[
-                                        mt * Int32(128) + row,
-                                        kt * Int32(128) + col0 + Int32(8 + e),
-                                    ]
-                                )
-                                * effective_recip
-                            )
-                        q[6], q[7] = cvt_bf16x2_to_f32x2_scaled(
-                            packed_bf16x2,
-                            effective_recip,
-                        )
-                    else:
-                        for e in cutlass.range_constexpr(8):
-                            q[e] = (
-                                cutlass.Float32(
-                                    mInput[
-                                        mt * Int32(128) + row,
-                                        kt * Int32(128) + col0 + Int32(8 + e),
-                                    ]
-                                )
-                                * effective_recip
-                            )
+                    q8, q9 = cvt_bf16x2_to_f32x2_scaled(w4, effective_recip)
+                    q10, q11 = cvt_bf16x2_to_f32x2_scaled(w5, effective_recip)
+                    q12, q13 = cvt_bf16x2_to_f32x2_scaled(w6, effective_recip)
+                    q14, q15 = cvt_bf16x2_to_f32x2_scaled(w7, effective_recip)
                     packed_hi = canonicalize_fp4_zero_signs(
-                        cvt_e2m1x8_f32(
-                            q[0],
-                            q[1],
-                            q[2],
-                            q[3],
-                            q[4],
-                            q[5],
-                            q[6],
-                            q[7],
-                        )
+                        cvt_e2m1x8_f32(q8, q9, q10, q11, q12, q13, q14, q15)
                     )
                     p64 = (Uint64(packed_hi) << Uint64(32)) | Uint64(packed_lo)
                 om = row % Int32(32)
@@ -489,7 +428,7 @@ class Bf16ToFp4TmaKernel:
                 if sf_off < Int32(1020):
                     sScale[sf_off] = sbyte
                 else:
-                    scale_storage[scale_tile_base + sf_off] = sbyte
+                    scale_storage[scale_tile_base + Int64(sf_off)] = sbyte
                 pb = sf_col << Int32(3)
                 dpc = row & Int32(63)
                 xor = ((dpc >> Int32(1)) & Int32(0x3)) << Int32(4)
@@ -509,10 +448,16 @@ class Bf16ToFp4TmaKernel:
                 )
                 store_pipeline.producer_commit()
                 store_pipeline.producer_acquire()
-            scale_copy = Int32(tidx)
-            while scale_copy < Int32(1020):
-                scale_storage[scale_tile_base + scale_copy] = sScale[scale_copy]
-                scale_copy += Int32(self.num_mma_warps * 32)
+            scale_word = Int32(tidx)
+            while scale_word < Int32(255):
+                st_global_u32(
+                    get_ptr_as_int64(
+                        scale_storage,
+                        scale_tile_base + Int64(scale_word) * Int64(4),
+                    ),
+                    sScale_u32[scale_word],
+                )
+                scale_word += Int32(self.num_mma_warps * 32)
             self.epilog_sync_barrier.arrive_and_wait()
 
             tile_idx += Int32(gdim)

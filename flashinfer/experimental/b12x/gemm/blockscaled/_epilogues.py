@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields, replace as _dc_replace
 from types import MappingProxyType
@@ -26,7 +25,7 @@ from b12x._lib.quant.mxfp8_rows import (
     swiglu_mxfp8_rows_quant_launch_options,
 )
 from b12x._lib.scratch import scratch_buffer_spec
-from b12x._lib.utils.device import get_num_sm
+from b12x._lib.utils.device import cuda_stream_to_int, get_num_sm
 from b12x._lib.utils.dtypes import get_cutlass_dtype
 from b12x.preparation import (
     BackendConfig,
@@ -39,8 +38,8 @@ from b12x.preparation import (
 )
 from b12x.preparation.types import custom_plan, require_prepared
 
+from ._a16 import _stream_context as _cuda_stream_context
 from ._mxfp8_tc_gemv import compile_mxfp8_tc_gemv_rope
-from ._preparation import _pad_activation_scale_rows
 
 SUPPORTS_DENSE_RESIDUAL_EPILOGUE = True
 SUPPORTS_DENSE_ROPE_EPILOGUE = True
@@ -70,26 +69,62 @@ def should_pack_unpadded_k64(in_features: int, device) -> bool:
     return cc in ((12, 0), (12, 1))
 
 
-def _cuda_stream_context(stream, device: torch.device):
-    if stream is None:
-        return contextlib.nullcontext()
-    if isinstance(stream, torch.cuda.Stream):
-        return torch.cuda.stream(stream)
-    if isinstance(stream, int) and device.type == "cuda":
-        return torch.cuda.stream(torch.cuda.ExternalStream(stream, device=device))
-    return contextlib.nullcontext()
-
-
 def _stream_to_int(stream) -> int | None:
-    if stream is None:
-        return None
-    if hasattr(stream, "cuda_stream"):
-        return int(stream.cuda_stream)
-    return int(stream)
+    return cuda_stream_to_int(stream)
+
+
+def _validate_quantized_epilogue_inputs(
+    state,
+    source: torch.Tensor,
+    workspace: torch.Tensor,
+    *live_operands: torch.Tensor,
+) -> bool:
+    q = state.query
+    rows = int(source.shape[0])
+    src_align = 16 if q.source_aligned else 2
+    if (
+        state.config.mode != "quantized"
+        or state.config.fuse_swiglu
+        or q.recipe != "mxfp8"
+        or state.offsets is None
+        or "quantize" not in state.programs
+        or rows <= 0
+        or rows > q.num_tokens
+        or source.shape[1] != q.in_features
+        or source.data_ptr() % src_align != 0
+        or workspace.device != source.device
+        or workspace.dtype != torch.uint8
+        or workspace.ndim != 1
+        or not workspace.is_contiguous()
+        or workspace.data_ptr() % 16 != 0
+        or workspace.numel() < state.required_workspace
+        or _tensors_overlap(workspace, source)
+    ):
+        return False
+    return not any(_tensors_overlap(workspace, operand) for operand in live_operands)
 
 
 def _scale_mma_view_from_physical(scale_mma_base: torch.Tensor) -> torch.Tensor:
     return scale_mma_base.view(torch.float8_e8m0fnu).permute(3, 4, 1, 5, 2, 0)
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.device != b.device or not a.numel() or not b.numel():
+        return False
+    a_ptr = a.data_ptr()
+    a_elem = a.element_size()
+    a_min = sum((d - 1) * s for d, s in zip(a.shape, a.stride()) if s < 0)
+    a_max = sum((d - 1) * s for d, s in zip(a.shape, a.stride()) if s > 0)
+    a_lo = a_ptr + a_min * a_elem
+    a_hi = a_ptr + (a_max + 1) * a_elem
+
+    b_ptr = b.data_ptr()
+    b_elem = b.element_size()
+    b_min = sum((d - 1) * s for d, s in zip(b.shape, b.stride()) if s < 0)
+    b_max = sum((d - 1) * s for d, s in zip(b.shape, b.stride()) if s > 0)
+    b_lo = b_ptr + b_min * b_elem
+    b_hi = b_ptr + (b_max + 1) * b_elem
+    return a_lo < b_hi and b_lo < a_hi
 
 
 def _angles_valid_for_dense_rope(
@@ -316,16 +351,11 @@ def run_quantized_dense_rope(
     ):
         return False
     state = require_prepared(plan, "gemm.blockscaled_precision", source.device)
-    q = state.query
-    if (
-        state.config.mode != "quantized"
-        or q.recipe != "mxfp8"
-        or state.offsets is None
-        or "quantize" not in state.programs
-        or rows > q.num_tokens
-        or workspace.numel() < state.required_workspace
+    if not _validate_quantized_epilogue_inputs(
+        state, source, workspace, weight_values, weight_scales, output, angles
     ):
         return False
+    q = state.query
     import triton
 
     sf_start, alpha_start, _, _ = state.offsets
@@ -334,9 +364,15 @@ def run_quantized_dense_rope(
     scale_size = triton.cdiv(rows, 128) * triton.cdiv(stored_k // 32, 4) * 512
     packed_scales = workspace[sf_start : sf_start + scale_size]
     alpha = workspace[alpha_start : alpha_start + 4].view(torch.float32)
-    grid = (rows, triton.cdiv(stored_k // 32, 16), 1)
-    with _cuda_stream_context(stream, source.device):
-        state.programs["quantize"][grid](
+    sfa = as_grouped_scale_view_mx(packed_scales.view(1, -1), rows, stored_k)
+    sfb = (
+        as_grouped_scale_view_mx(weight_scales.view(1, -1), q.out_features, stored_k)
+        if weight_scales.ndim != 6
+        else weight_scales.view(torch.float8_e8m0fnu)
+    )
+    stream_int = _stream_to_int(stream)
+    with torch.cuda.device(source.device), _cuda_stream_context(stream, source.device):
+        state.programs["quantize"](
             source,
             packed_values,
             packed_scales,
@@ -344,33 +380,17 @@ def run_quantized_dense_rope(
             alpha,
             alpha,
             rows,
-            q.in_features,
-            stored_k,
-            False,
-            False,
-            32,
-            16,
-            state.config.fuse_swiglu,
-            _pad_activation_scale_rows(q, rope_runner.lowering),
-            q.swiglu_limit,
-            q.round_silu,
         )
-    sfa = as_grouped_scale_view_mx(packed_scales.view(1, -1), rows, stored_k)
-    sfb = (
-        as_grouped_scale_view_mx(weight_scales.view(1, -1), q.out_features, stored_k)
-        if weight_scales.ndim != 6
-        else weight_scales.view(torch.float8_e8m0fnu)
-    )
-    rope_runner.runner(
-        a_tensor_gpu=packed_values.view(rows, stored_k, 1),
-        b_tensor_gpu=weight_values.view(q.out_features, stored_k, 1),
-        sfa_tensor_gpu=sfa,
-        sfb_tensor_gpu=sfb,
-        c_tensor_gpu=output.view(rows, q.out_features, 1),
-        alpha_tensor_gpu=rope_runner.alpha_one,
-        stream_int=_stream_to_int(stream),
-        rope_cos_sin_gpu=angles,
-    )
+        rope_runner.runner(
+            a_tensor_gpu=packed_values.view(rows, stored_k, 1),
+            b_tensor_gpu=weight_values.view(q.out_features, stored_k, 1),
+            sfa_tensor_gpu=sfa,
+            sfb_tensor_gpu=sfb,
+            c_tensor_gpu=output.view(rows, q.out_features, 1),
+            alpha_tensor_gpu=rope_runner.alpha_one,
+            stream_int=stream_int,
+            rope_cos_sin_gpu=angles,
+        )
     return True
 
 
@@ -444,16 +464,11 @@ def run_quantized_dense_residual(
     ):
         return False
     state = require_prepared(plan, "gemm.blockscaled_precision", source.device)
-    q = state.query
-    if (
-        state.config.mode != "quantized"
-        or q.recipe != "mxfp8"
-        or state.offsets is None
-        or "quantize" not in state.programs
-        or rows > q.num_tokens
-        or workspace.numel() < state.required_workspace
+    if not _validate_quantized_epilogue_inputs(
+        state, source, workspace, weight_values, weight_scales, output, residual
     ):
         return False
+    q = state.query
     import triton
 
     sf_start, alpha_start, _, _ = state.offsets
@@ -462,9 +477,15 @@ def run_quantized_dense_residual(
     scale_size = triton.cdiv(rows, 128) * triton.cdiv(stored_k // 32, 4) * 512
     packed_scales = workspace[sf_start : sf_start + scale_size]
     alpha = workspace[alpha_start : alpha_start + 4].view(torch.float32)
-    grid = (rows, triton.cdiv(stored_k // 32, 16), 1)
-    with _cuda_stream_context(stream, source.device):
-        state.programs["quantize"][grid](
+    sfa = as_grouped_scale_view_mx(packed_scales.view(1, -1), rows, stored_k)
+    sfb = (
+        as_grouped_scale_view_mx(weight_scales.view(1, -1), q.out_features, stored_k)
+        if weight_scales.ndim != 6
+        else weight_scales.view(torch.float8_e8m0fnu)
+    )
+    stream_int = _stream_to_int(stream)
+    with torch.cuda.device(source.device), _cuda_stream_context(stream, source.device):
+        state.programs["quantize"](
             source,
             packed_values,
             packed_scales,
@@ -472,33 +493,17 @@ def run_quantized_dense_residual(
             alpha,
             alpha,
             rows,
-            q.in_features,
-            stored_k,
-            False,
-            False,
-            32,
-            16,
-            state.config.fuse_swiglu,
-            _pad_activation_scale_rows(q, residual_runner.lowering),
-            q.swiglu_limit,
-            q.round_silu,
         )
-    sfa = as_grouped_scale_view_mx(packed_scales.view(1, -1), rows, stored_k)
-    sfb = (
-        as_grouped_scale_view_mx(weight_scales.view(1, -1), q.out_features, stored_k)
-        if weight_scales.ndim != 6
-        else weight_scales.view(torch.float8_e8m0fnu)
-    )
-    residual_runner.runner(
-        a_tensor_gpu=packed_values.view(rows, stored_k, 1),
-        b_tensor_gpu=weight_values.view(q.out_features, stored_k, 1),
-        sfa_tensor_gpu=sfa,
-        sfb_tensor_gpu=sfb,
-        c_tensor_gpu=output.view(rows, q.out_features, 1),
-        alpha_tensor_gpu=residual_runner.alpha_one,
-        stream_int=_stream_to_int(stream),
-        residual_gpu=residual.view(rows, q.out_features, 1),
-    )
+        residual_runner.runner(
+            a_tensor_gpu=packed_values.view(rows, stored_k, 1),
+            b_tensor_gpu=weight_values.view(q.out_features, stored_k, 1),
+            sfa_tensor_gpu=sfa,
+            sfb_tensor_gpu=sfb,
+            c_tensor_gpu=output.view(rows, q.out_features, 1),
+            alpha_tensor_gpu=residual_runner.alpha_one,
+            stream_int=stream_int,
+            residual_gpu=residual.view(rows, q.out_features, 1),
+        )
     return True
 
 

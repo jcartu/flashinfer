@@ -130,6 +130,17 @@ for level in (1, 2):
     }
 
 # Compile and execute a quantization kernel in each fresh process.
+import b12x.quantization.nvfp4._impl as quantization_impl
+
+seen_specs = []
+orig_compile = quantization_impl.b12x_compile
+
+def _wrapped_compile(*args, **kwargs):
+    seen_specs.append((kwargs.get("compile_spec"), kwargs.get("dsl_compile_options")))
+    return orig_compile(*args, **kwargs)
+
+quantization_impl.b12x_compile = _wrapped_compile
+
 device = torch.device("cuda")
 source = torch.ones((128, 128), dtype=torch.bfloat16, device=device)
 global_scale = torch.ones((1,), dtype=torch.float32, device=device)
@@ -147,20 +158,15 @@ result["gpu_execution"] = {
 }
 assert result["gpu_execution"]["packed_nonzero"] > 0
 assert result["gpu_execution"]["scale_nonzero"] > 0
+assert len(seen_specs) == 1
+spec, dsl_opts = seen_specs[0]
+assert spec.kernel_id == "quantization.bf16_to_fp4_tma"
+assert spec.version == 4
+assert isinstance(dsl_opts, OptLevel) and dsl_opts.value == 1
 
-manifests = [
-    json.loads(path.read_text())
-    for path in sorted(Path(sys.argv[1]).glob("*/*.json"))
-    if json.loads(path.read_text()).get("kernel_id")
-    == "quantization.bf16_to_fp4_tma"
-]
-assert len(manifests) == 1
-manifest = manifests[0]
-assert "compile_environment" not in manifest
-assert "compile_environment" not in manifest["semantic_payload"]
-assert "source_fingerprint" in manifest
-assert "RDC=False" in manifest["compile_options"]
-assert manifest["semantic_payload"]["compile_options"] == manifest["compile_options"]
+obj_keys = sorted(path.stem for path in Path(sys.argv[1]).glob("*/*.o"))
+assert len(obj_keys) == 1
+result["disk_cache_keys"] = obj_keys
 print(json.dumps(result, sort_keys=True))
 """
     repo_root = Path(__file__).resolve().parents[4]
@@ -218,48 +224,58 @@ from b12x.quantization.nvfp4._tuning import TUNING, Nvfp4QuantizationQuery
 
 clear_compile_cache()
 quantization._KERNEL_CACHE.clear()
+seen_specs = []
+orig_compile = quantization.b12x_compile
+
+def _wrapped_compile(*args, **kwargs):
+    seen_specs.append(kwargs["compile_spec"])
+    return orig_compile(*args, **kwargs)
+
+quantization.b12x_compile = _wrapped_compile
 records = []
-for M, K, mac, expected_strategy in (
-    (128, 128, 188, "retain"),
-    (512, 4096, 187, "packed"),
+for M, K, mac in (
+    (128, 128, 188),
+    (512, 4096, 187),
 ):
     quantization.get_max_active_clusters = lambda _cluster, mac=mac: mac
     quantization.get_num_sm = lambda _device, mac=mac: mac
     source = torch.ones((M, K), dtype=torch.bfloat16, device="cuda")
     global_scale = torch.ones((1,), dtype=torch.float32, device="cuda")
     outputs = quantization.allocate_bf16_to_fp4_tma_outputs(M, K)
-    launch = quantization.compile_bf16_to_fp4_tma(M, K, liveness_strategy=TUNING.default_config(
-        Nvfp4QuantizationQuery(dtype="bfloat16", rows=M, columns=K), None,
-    ).liveness_strategy)
-    launch(source, global_scale, outputs.packed_a_flat, outputs.scale_flat)
+    launch_retain = quantization.compile_bf16_to_fp4_tma(
+        M, K, liveness_strategy="retain"
+    )
+    launch_packed = quantization.compile_bf16_to_fp4_tma(
+        M, K, liveness_strategy="packed"
+    )
+    assert launch_retain is launch_packed
+    launch_packed(source, global_scale, outputs.packed_a_flat, outputs.scale_flat)
     torch.cuda.synchronize()
     assert int(torch.count_nonzero(outputs.packed_a_flat).item()) > 0
     assert int(torch.count_nonzero(outputs.scale_flat).item()) > 0
-    records.append((M, K, expected_strategy, mac))
+    records.append((M, K, mac))
 
-manifests = []
-for path in sorted(Path(sys.argv[1]).glob("*/*.json")):
-    manifest = json.loads(path.read_text())
-    if manifest.get("kernel_id") == "quantization.bf16_to_fp4_tma":
-        manifests.append(manifest)
-assert len(manifests) == 2
-assert len({manifest["cache_key"] for manifest in manifests}) == 2
-assert len({manifest["semantic_key"] for manifest in manifests}) == 2
+obj_keys = sorted(path.stem for path in Path(sys.argv[1]).glob("*/*.o"))
+assert len(obj_keys) == 2
+assert len(set(obj_keys)) == 2
+assert len(seen_specs) == 2
+assert {spec.kernel_id for spec in seen_specs} == {"quantization.bf16_to_fp4_tma"}
+assert {spec.version for spec in seen_specs} == {4}
+assert len({spec.hash_key for spec in seen_specs}) == 2
 actual_facts = {
-    tuple(tuple(item) for item in json.loads(manifest["compile_spec_json"])["facts"])
-    for manifest in manifests
+    tuple(tuple(item) for item in json.loads(spec.json_key)["facts"])
+    for spec in seen_specs
 }
 expected_facts = {
-    (("M", M), ("K", K), ("liveness_strategy", strategy), ("mac", mac))
-    for M, K, strategy, mac in records
+    (("M", M), ("K", K), ("mac", mac))
+    for M, K, mac in records
 }
 assert actual_facts == expected_facts
-assert {manifest["compile_spec_version"] for manifest in manifests} == {2}
 info = compile_cache_info()
 assert info["compile_misses"] == 2
 print(json.dumps({
-    "cache_keys": sorted(manifest["cache_key"] for manifest in manifests),
-    "semantic_keys": sorted(manifest["semantic_key"] for manifest in manifests),
+    "cache_keys": obj_keys,
+    "semantic_keys": sorted(spec.hash_key for spec in seen_specs),
     "facts": sorted([list(facts) for facts in actual_facts]),
     "gpu_launches": len(records),
 }, sort_keys=True))
@@ -267,7 +283,7 @@ print(json.dumps({
     completed = subprocess.run(
         [sys.executable, "-c", script, str(cache_dir)],
         check=True,
-        cwd=Path(__file__).resolve().parents[1],
+        cwd=Path(__file__).resolve().parents[4],
         capture_output=True,
         text=True,
         env=os.environ.copy(),
@@ -657,3 +673,56 @@ def test_bf16_to_fp4_tma_rejects_invalid_capacity_and_aliasing() -> None:
         outputs.packed_a_storage,
         outputs.scale_flat,
     )
+
+
+def test_bf16_to_fp4_tma_rejects_misaligned_operands() -> None:
+    device = require_b12x()
+    m, k = 128, 128
+    gs = torch.ones((1,), dtype=torch.float32, device=device)
+    outputs = allocate_bf16_to_fp4_tma_outputs(m, k, device=device)
+    launch = compile_bf16_to_fp4_tma(m, k, liveness_strategy="retain")
+
+    bad_bf16 = torch.ones((m * k + 1,), dtype=torch.bfloat16, device=device)[1:].view(
+        m, k
+    )
+    assert bad_bf16.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        launch(bad_bf16, gs, outputs.packed_a_flat, outputs.scale_flat)
+
+    good_bf16 = torch.ones((m, k), dtype=torch.bfloat16, device=device)
+    bad_packed = torch.empty((m * k // 2 + 8,), dtype=torch.uint8, device=device)[8:]
+    assert bad_packed.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="packed_a_flat must be 16-byte aligned"):
+        launch(good_bf16, gs, bad_packed, outputs.scale_flat)
+
+    bad_scale = torch.empty((m * k // 16 + 4,), dtype=torch.uint8, device=device)[4:]
+    assert bad_scale.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="scale_flat must be 16-byte aligned"):
+        launch(good_bf16, gs, outputs.packed_a_flat, bad_scale)
+
+
+def test_bf16_to_fp4_tma_all_nan_and_mixed_nan_blocks() -> None:
+    device = require_b12x()
+    m, k = 128, 128
+    source = torch.zeros((m, k), dtype=torch.bfloat16, device=device)
+    # Block (0, 0): all-NaN must preserve zero scale (seeded bmax = 0.0).
+    source[0, :16] = float("nan")
+    # Block (0, 1): mixed NaN + finite must take the finite magnitude (3.0).
+    source[0, 16:32] = float("nan")
+    source[0, 16] = 3.0
+    gs = torch.tensor([2.0], dtype=torch.float32, device=device)
+    outputs = allocate_bf16_to_fp4_tma_outputs(m, k, device=device)
+    launch = compile_bf16_to_fp4_tma(m, k, liveness_strategy="retain")
+    launch(source, gs, outputs.packed_a_flat, outputs.scale_flat)
+    torch.cuda.synchronize(device)
+    # Row 0, sf_col 0 -> offset 0; sf_col 1 -> offset 1.
+    assert int(outputs.scale_flat[0].item()) == 0
+    assert int(torch.count_nonzero(outputs.packed_a_storage[0, 0, :8]).item()) == 0
+    expected_mixed_scale = int(
+        (
+            torch.tensor([2.0 * (3.0 / 6.0)], dtype=torch.float32)
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        ).item()
+    )
+    assert int(outputs.scale_flat[1].item()) == expected_mixed_scale

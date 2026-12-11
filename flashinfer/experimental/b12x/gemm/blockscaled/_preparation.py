@@ -152,7 +152,7 @@ def compile_packed(
     capability,
 ):
     import cutlass
-    from . import _quantize, _reduce
+    from . import _quantize_cute, _reduce
 
     query = _decode_query(query_payload)
     config = BlockscaledConfig.from_config(FrozenMapping(config_payload))
@@ -325,37 +325,42 @@ def compile_packed(
                 sm_count=sm_count,
             )
         else:
-            programs["quantize"] = _quantize._quantize.warmup(
-                torch.bfloat16,
-                torch.uint8 if fp4 else torch.float8_e4m3fn,
-                torch.uint8,
-                torch.float32,
-                torch.float32,
-                torch.float32,
-                query.num_tokens,
-                INPUT_K=query.in_features,
-                K=query.padded_in_features,
-                FP4=fp4,
-                RECIPROCAL=query.global_scale_kind == "reciprocal",
-                GROUP=group,
-                CHUNKS=16,
-                SWIGLU=config.fuse_swiglu,
-                PAD_SCALE_ROWS=_pad_activation_scale_rows(
-                    query,
-                    _module__lib_dense_gemm_preparation._DenseLowering.from_dict(
-                        dense_payload
-                    ),
-                ),
-                SWIGLU_LIMIT=query.swiglu_limit,
-                ROUND_SILU=query.round_silu,
-                grid=(
-                    query.num_tokens,
-                    triton.cdiv(query.padded_in_features // group, 16),
-                    1,
-                ),
-                num_warps=4,
-                num_stages=1,
-                enable_fp_fusion=False,
+            dense_lowering = (
+                _module__lib_dense_gemm_preparation._DenseLowering.from_dict(
+                    dense_payload
+                )
+            )
+            short_lowering = (
+                None
+                if short_dense_payload is None
+                else _module__lib_dense_gemm_preparation._DenseLowering.from_dict(
+                    short_dense_payload
+                )
+            )
+            release_dependents = bool(dense_lowering.programmatic_serialization) or (
+                short_lowering is not None
+                and bool(short_lowering.programmatic_serialization)
+            )
+            # Pad scale rows if any compiled lowering requires it. For mxfp8
+            # (including dense RoPE epilogue callers), _pad_activation_scale_rows
+            # is unconditionally True.
+            pad_scale_rows = _pad_activation_scale_rows(query, dense_lowering) or (
+                short_lowering is not None
+                and _pad_activation_scale_rows(query, short_lowering)
+            )
+            programs["quantize"] = _quantize_cute.compile_blockscaled_quantize(
+                query.in_features,
+                query.padded_in_features,
+                fp4,
+                query.global_scale_kind == "reciprocal",
+                group,
+                config.fuse_swiglu,
+                pad_scale_rows,
+                query.source_aligned,
+                release_dependents,
+                ordinal,
+                swiglu_limit=query.swiglu_limit,
+                round_silu=query.round_silu,
             )
         return programs
 
@@ -846,20 +851,7 @@ class _PackedExecutionState:
             packed_scales = workspace[sf_start : sf_start + scale_size]
             alpha = workspace[alpha_start : alpha_start + 4].view(torch.float32)
             partials = workspace[partial_start:needed].view(torch.float32)
-            constants = (
-                q.in_features,
-                q.padded_in_features,
-                fp4,
-                q.global_scale_kind == "reciprocal",
-                group,
-                16,
-                config.fuse_swiglu,
-                _pad_activation_scale_rows(q, core.lowering),
-                q.swiglu_limit,
-                q.round_silu,
-            )
-            grid = (m, triton.cdiv(q.padded_in_features // group, 16), 1)
-            self.programs["quantize"][grid](
+            self.programs["quantize"](
                 source,
                 packed_values,
                 packed_scales,
@@ -867,7 +859,6 @@ class _PackedExecutionState:
                 global_scale if nvfp4 else alpha,
                 alpha,
                 m,
-                *constants,
             )
             from b12x._lib.intrinsics.reference import (
                 as_grouped_scale_view,

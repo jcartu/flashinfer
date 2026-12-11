@@ -150,12 +150,12 @@ def compile_bf16_to_fp4_tma(
         raise ValueError(
             f"liveness_strategy must be 'retain' or 'packed', got {liveness_strategy!r}"
         )
-    cache_key = (M, K, liveness_strategy, mac)
+    cache_key = (M, K, mac)
     cached = _KERNEL_CACHE.get(cache_key)
     if cached is not None:
         return cached
 
-    kernel = Bf16ToFp4TmaKernel(liveness_strategy)
+    kernel = Bf16ToFp4TmaKernel("packed")
     raise_if_kernel_resolution_frozen(
         "cute.compile", target=kernel, cache_key=cache_key
     )
@@ -171,9 +171,9 @@ def compile_bf16_to_fp4_tma(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "quantization.bf16_to_fp4_tma",
-            2,
+            4,
             cache_key,
-            labels=("M", "K", "liveness_strategy", "mac"),
+            labels=("M", "K", "mac"),
         ),
         dsl_compile_options=OptLevel(1),
     )
@@ -208,6 +208,14 @@ def compile_bf16_to_fp4_tma(
             shape=(M * K // _SF_VEC_SIZE,),
             device=device,
         )
+        if bf16_input.data_ptr() % 16 != 0:
+            raise ValueError("bf16_input must be 16-byte aligned")
+        if global_scale.data_ptr() % 4 != 0:
+            raise ValueError("global_scale must be 4-byte aligned")
+        if packed_a_flat.data_ptr() % 16 != 0:
+            raise ValueError("packed_a_flat must be 16-byte aligned")
+        if scale_flat.data_ptr() % 16 != 0:
+            raise ValueError("scale_flat must be 16-byte aligned")
         if _overlaps(packed_a_flat, scale_flat):
             raise ValueError("packed_a_flat and scale_flat must not overlap")
         if _overlaps(bf16_input, packed_a_flat) or _overlaps(bf16_input, scale_flat):
