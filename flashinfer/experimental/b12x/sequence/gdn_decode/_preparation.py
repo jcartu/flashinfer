@@ -222,9 +222,17 @@ def _metadata_binding(query, layout):
     return cls(_state=layout, scratch=scratch, **data)
 
 
-@program_cache(scope="preparation")
+def _gdn_decode_pdl_context_key(query_payload, config_payload, ordinal):
+    del query_payload, config_payload
+    from ._cute_kernels import _pdl_enabled
+
+    return _pdl_enabled(ordinal)
+
+
+@program_cache(scope="preparation", context_key=_gdn_decode_pdl_context_key)
 def compile_decode(query_payload, config_payload, ordinal):
     from . import _kernels as kernels
+    from ._cute_kernels import _pdl_enabled
 
     query = GdnQuery(**dict(query_payload))
     config = GdnConfig.from_config(config_payload)
@@ -232,6 +240,7 @@ def compile_decode(query_payload, config_payload, ordinal):
     b = _metadata_binding(query, layout)
     caps = layout.caps
     kda = caps.key_heads == caps.value_heads
+    use_pdl = _pdl_enabled(ordinal)
     with torch.cuda.device(ordinal):
         commit = None
         if query.recover_speculative_state:
@@ -284,9 +293,24 @@ def compile_decode(query_payload, config_payload, ordinal):
                 grid=(triton.cdiv(128, config.recurrent_block_v), n * caps.value_heads),
             )
         else:
-            from ._cute_kernels import _compile
+            from ._cute_kernels import _compile, _compile_norm_tensors
 
-            recurrent = _compile(b)[1]
+            recurrent = _compile(b, use_pdl=use_pdl)[1]
+            norm = _compile_norm_tensors(
+                device_index=ordinal,
+                max_tokens=caps.max_tokens,
+                value_heads=caps.value_heads,
+                gate_activation=caps.gate_activation,
+                norm_weight_dtype=b.norm_weight.dtype,
+                norm_fp32=False,
+                use_pdl=use_pdl,
+            )[1]
+            return {
+                "recurrent": recurrent,
+                "norm": norm,
+                "commit": commit,
+                "norm_is_cute": True,
+            }
         norm = kernels._gated_rmsnorm_kernel.warmup(
             b.output,
             b.z,
@@ -307,7 +331,12 @@ def compile_decode(query_payload, config_payload, ordinal):
             num_stages=1,
             grid=(b.output.shape[0] * caps.value_heads,),
         )
-        return {"recurrent": recurrent, "norm": norm, "commit": commit}
+        return {
+            "recurrent": recurrent,
+            "norm": norm,
+            "commit": commit,
+            "norm_is_cute": False,
+        }
 
 
 def _binding_tensors(binding):
@@ -337,6 +366,7 @@ class _GdnState:
     recurrent: object
     norm: object
     commit: object = None
+    norm_is_cute: bool = False
     _kda: bool = field(init=False)
     _has_null: bool = field(init=False)
     _null: int = field(init=False)
@@ -553,6 +583,9 @@ class _GdnState:
         self._run_norm(output, z, norm_weight, num_tokens, eps)
 
     def _run_norm(self, output, z, norm_weight, num_tokens, eps):
+        if self.norm_is_cute:
+            self.norm(output, z, norm_weight, num_tokens, float(eps))
+            return
         q, m, kda = self.query, output.shape[0], self._kda
         self.norm[(m * q.value_heads, 1, 1)](
             output,

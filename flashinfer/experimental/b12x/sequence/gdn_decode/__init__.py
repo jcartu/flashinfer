@@ -101,11 +101,11 @@ META = OpMeta(
     test_path="tests/experimental/b12x/sequence/test_gdn_decode.py",
     since="1.3.0",
     notes=(
-        "Qwen3.8 Flash Next uses the CuTeDSL recurrence for any planned "
-        "capacity with three value heads per Q/K head. BF16 and FP32 recurrent "
-        "state and int32 or int64 state indices are supported. Triton is used "
-        "only for the gated RMSNorm auxiliary. The separately named GLM/KDA "
-        "API uses Triton for full-checkpoint recurrence and CuTe for "
+        "Qwen3.8 Flash Next uses CuTeDSL for both recurrence and gated RMSNorm "
+        "for any planned capacity with three value heads per Q/K head. BF16 "
+        "and FP32 recurrent state and int32 or int64 state indices are "
+        "supported. The separately named GLM/KDA API uses Triton for "
+        "full-checkpoint recurrence and gated RMSNorm, and CuTe for "
         "speculative-state recovery, with equal 128-wide Q/K/V head counts."
     ),
 )

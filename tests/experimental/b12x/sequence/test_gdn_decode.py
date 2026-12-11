@@ -267,11 +267,9 @@ def test_live_strided_views_are_correct_and_graph_replay_safe() -> None:
 
 @pytest.mark.parametrize("max_seqs", (4, 16))
 def test_bounded_views_reuse_planned_kernels(
-    monkeypatch,
     max_seqs: int,
 ) -> None:
     from b12x._lib.runtime_control import kernel_resolution_guard
-    from b12x.sequence.gdn_decode import _kernels
 
     device = require_sm120()
     full_binding, tensors = _make_case(
@@ -279,14 +277,6 @@ def test_bounded_views_reuse_planned_kernels(
     )
     initial_state = full_binding.recurrent_state.clone()
     gdn.run(full_binding)
-
-    def reject_resolution(*args, **kwargs):
-        pytest.fail("Bound capacities must reuse warmed planned kernels")
-
-    monkeypatch.setattr(
-        _kernels._gated_rmsnorm_kernel, "_do_compile", reject_resolution
-    )
-
     with kernel_resolution_guard("Qwen GDN bounded-view replay qualification"):
         for rows, requests, columns in ((1, 1, 1), (4, 1, 4), (8, 2, 4), (2, 1, 2)):
             live = dict(tensors)

@@ -67,10 +67,30 @@ QWEN38_GDN_CASES = (
 )
 
 
+SM120_PERF_CASES = (
+    BenchmarkCase("qk8-v24-spec4-bs16-bf16", (4,) * 16, 8, 24, torch.bfloat16),
+    BenchmarkCase("qk8-v24-decode-bs16-bf16", (1,) * 16, 8, 24, torch.bfloat16),
+    BenchmarkCase("qk8-v24-decode-bs32-bf16", (1,) * 32, 8, 24, torch.bfloat16),
+    BenchmarkCase("qk8-v24-decode-bs64-bf16", (1,) * 64, 8, 24, torch.bfloat16),
+    BenchmarkCase("qk8-v24-decode-bs4-bf16", (1,) * 4, 8, 24, torch.bfloat16),
+    BenchmarkCase("qk16-v48-decode-bs16-bf16", (1,) * 16, 16, 48, torch.bfloat16),
+    BenchmarkCase("qk8-v24-spec4-bs4-bf16", (4,) * 4, 8, 24, torch.bfloat16),
+    BenchmarkCase("qk8-v24-decode-bs16-fp32", (1,) * 16, 8, 24, torch.float32),
+    BenchmarkCase("qk16-v48-decode-bs16-fp32", (1,) * 16, 16, 48, torch.float32),
+    BenchmarkCase("qk8-v24-decode-bs32-fp32", (1,) * 32, 8, 24, torch.float32),
+    BenchmarkCase("qk8-v24-decode-bs4-fp32", (1,) * 4, 8, 24, torch.float32),
+    BenchmarkCase("qk8-v24-decode-bs1-fp32", (1,), 8, 24, torch.float32),
+    BenchmarkCase("qk8-v24-spec4-bs4-fp32", (4,) * 4, 8, 24, torch.float32),
+    BenchmarkCase("qk16-v48-decode-bs1-fp32", (1,), 16, 48, torch.float32),
+    BenchmarkCase("qk8-v24-decode-bs1-bf16", (1,), 8, 24, torch.bfloat16),
+)
+
+
 @dataclass
 class CaseBuffers:
     binding: gdn.Binding
     initial_state: torch.Tensor
+    caps: gdn.Caps
 
 
 def resolve_capacity(
@@ -170,7 +190,7 @@ def build_case(
         gate_activation="sigmoid",
         qk_l2norm=True,
     )
-    planned = gdn.plan(caps)
+    planned = gdn.plan(caps, invocation={"dt_bias_dtype": "float32"})
     (scratch_spec,) = planned.scratch_specs()
     query_start_loc = torch.full(
         (max_seqs + 1,), live_tokens, dtype=torch.int32, device=device
@@ -238,12 +258,14 @@ def build_case(
         ),
     }
     binding = gdn.bind(planned, **tensors)
-    return CaseBuffers(binding=binding, initial_state=binding.recurrent_state.clone())
+    return CaseBuffers(
+        binding=binding, initial_state=binding.recurrent_state.clone(), caps=caps
+    )
 
 
 def _reference(buffers: CaseBuffers) -> tuple[torch.Tensor, torch.Tensor]:
     binding = buffers.binding
-    caps = binding.plan.caps
+    caps = buffers.caps
     state = buffers.initial_state.clone()
     output = gdn.reference.decode(
         binding.mixed_qkv,
@@ -356,6 +378,7 @@ def _bench_graph(
     warmup: int,
     iterations: int,
     l2_flush,
+    graph_batch_replays: int = 1,
 ) -> tuple[Timing, Correctness, bool, int]:
     binding = buffers.binding
     expected_output, expected_state = _reference(buffers)
@@ -384,11 +407,24 @@ def _bench_graph(
         expected_output,
         expected_state,
     )
+    timed_graph = graph
+    if graph_batch_replays > 1:
+
+        def batched_launch() -> None:
+            for _ in range(graph_batch_replays):
+                gdn.run(binding)
+
+        timed_graph = capture_cuda_graph(batched_launch, warmup=warmup, prepare=restore)
     stats = bench_cuda_graph(
-        graph,
+        timed_graph,
         replays=iterations,
         prepare=restore,
         l2_flush=l2_flush,
+    )
+    replay_us = (
+        [sample / graph_batch_replays for sample in stats["replay_us"]]
+        if graph_batch_replays > 1
+        else stats["replay_us"]
     )
     stable = addresses == (
         binding.recurrent_state.data_ptr(),
@@ -396,7 +432,7 @@ def _bench_graph(
         binding.scratch.data_ptr(),
     )
     return (
-        _timing(stats["replay_us"], stats["metadata_us"]),
+        _timing(replay_us, stats["metadata_us"]),
         replay_correctness,
         stable,
         allocated_after - allocated_before,
@@ -414,6 +450,7 @@ def benchmark_case(
     l2_flush,
     capacity_seqs: int | None = None,
     capacity_columns: int | None = None,
+    graph_batch_replays: int = 1,
 ) -> CaseReport:
     buffers = build_case(
         case,
@@ -443,6 +480,7 @@ def benchmark_case(
             warmup=warmup,
             iterations=iterations,
             l2_flush=l2_flush,
+            graph_batch_replays=graph_batch_replays,
         )
         if not stable_addresses:
             raise RuntimeError("GDN graph replay changed a bound tensor address")
@@ -463,10 +501,13 @@ def benchmark_case(
 
 
 def select_cases(raw: str) -> tuple[BenchmarkCase, ...]:
-    if raw.strip().lower() in ("", "all"):
+    normalized = raw.strip().lower()
+    if normalized in ("", "all"):
         return QWEN38_GDN_CASES
+    if normalized == "sm120-perf":
+        return SM120_PERF_CASES
     requested = tuple(part.strip() for part in raw.split(",") if part.strip())
-    by_name = {case.name: case for case in QWEN38_GDN_CASES}
+    by_name = {case.name: case for case in (*QWEN38_GDN_CASES, *SM120_PERF_CASES)}
     missing = [name for name in requested if name not in by_name]
     if missing:
         raise ValueError(f"unknown cases {missing}; choices are {sorted(by_name)}")
@@ -544,6 +585,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument(
+        "--graph-batch-replays",
+        type=int,
+        default=1,
+        help="number of consecutive gdn.run calls captured per timed graph replay",
+    )
+    parser.add_argument(
         "--profile-replays",
         type=int,
         default=0,
@@ -566,6 +613,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.warmup < 1 or args.iterations < 1:
         parser.error("--warmup and --iterations must be positive")
+    if args.graph_batch_replays < 1:
+        parser.error("--graph-batch-replays must be positive")
     if args.profile_replays < 0:
         parser.error("--profile-replays must be nonnegative")
     if args.capacity_tokens is not None and args.capacity_tokens < 1:
@@ -595,6 +644,8 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as error:
         parser.error(str(error))
 
+    from b12x.sequence.gdn_decode._cute_kernels import _pdl_enabled
+
     device = require_sm120()
     l2_flush = make_l2_flush_fn(args.l2_flush, args.l2_flush_bytes)
     command_argv = list(sys.argv[1:] if argv is None else argv)
@@ -613,12 +664,15 @@ def main(argv: list[str] | None = None) -> int:
         "torch_cuda_version": torch.version.cuda,
         "timed_path": "b12x.sequence.gdn_decode public Qwen decode transaction",
         "recurrence_backend": "cutedsl",
-        "triton_role": "gated_rmsnorm_auxiliary",
+        "norm_backend": "cutedsl",
+        "triton_role": "none",
+        "pdl_enabled": bool(_pdl_enabled(device.index)),
         "reference_timed": False,
         "metric_direction": "lower_is_better",
         "mode": args.mode,
         "warmup": args.warmup,
         "iterations": args.iterations,
+        "graph_batch_replays": int(args.graph_batch_replays),
         "l2_flush": bool(args.l2_flush),
         "capacity_policy": {
             "requested_max_seqs": args.capacity_seqs,
@@ -640,6 +694,7 @@ def main(argv: list[str] | None = None) -> int:
             l2_flush=l2_flush,
             capacity_seqs=args.capacity_seqs,
             capacity_columns=args.capacity_columns,
+            graph_batch_replays=args.graph_batch_replays,
         )
         reports.append(report)
         print(
