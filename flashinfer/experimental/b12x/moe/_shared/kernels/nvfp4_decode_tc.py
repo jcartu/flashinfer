@@ -11,8 +11,9 @@ B[8, 64]) across a 4-kernel SM120 PDL chain:
 1. ``Nvfp4DecodeRouteGroupAndZero``: parallel SMEM route grouping into <=8-token
    expert chunks (supporting up to 256 routed rows) and BF16 output zeroing.
 2. ``Nvfp4DecodeQuantA``: per-group FP4 E2M1 + UE4M3 activation quantization.
-3. ``Nvfp4DecodeTcFc1``: fused gate+up FC1 with SiLU activation and inline
-   16-element NVFP4 intermediate quantization.
+3. ``Nvfp4DecodeTcFc1``: FC1 with fused SiLU, SwiGLUOAI (alpha/beta/limit),
+   or ungated ReLU2 activation and inline 16-element NVFP4 intermediate
+   quantization.
 4. ``Nvfp4DecodeTcFc2``: zero-split-K FC2 with early weight prefetch before PDL
    wait and BF16x2 atomic scatter-add into the token output buffer.
 
@@ -24,6 +25,7 @@ same FC1 and FC2 kernels without cooperative grid barriers.
 from __future__ import annotations
 
 from contextlib import nullcontext
+import math
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -60,10 +62,21 @@ from b12x._lib.utils.device import current_cuda_stream
 from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.utils.pointers import make_ptr
 from b12x.gemm.blockscaled._mxfp8_tc_gemv import _ld_global_nc_evict_v8_u32
+from b12x.moe._shared.kernels.activations import (
+    SWIGLUOAI_UNINTERLEAVE,
+    is_gated_moe_activation,
+    moe_activation_w1_rows,
+    normalize_swiglu_alpha_for_activation,
+    normalize_swiglu_beta_for_activation,
+    normalize_swiglu_limit_for_activation,
+)
 
 _LANES = 32
 NVFP4_DECODE_TC_MAX_ROUTED_ROWS = 256
 NVFP4_DECODE_TC_MAX_K = 16384
+NVFP4_DECODE_TC_SUPPORTED_ACTIVATIONS = frozenset(
+    {"silu", SWIGLUOAI_UNINTERLEAVE, "relu2"}
+)
 
 
 @dsl_user_op
@@ -472,13 +485,73 @@ def _select_fc1_warps(k: int) -> int:
     return 1
 
 
-def _nvfp4_decode_tc_geometry_supported(*, k: int, inter: int, w13_layout: str) -> bool:
+def _normalize_nvfp4_decode_tc_activation_params(
+    *,
+    activation: str = "silu",
+    swiglu_limit: object = None,
+    swiglu_clamp_after_silu: bool = False,
+    swiglu_alpha: object = None,
+    swiglu_beta: object = None,
+) -> tuple[str, float | None, float, float]:
+    act = str(activation)
+    if act not in NVFP4_DECODE_TC_SUPPORTED_ACTIVATIONS:
+        raise ValueError(
+            "NVFP4 decode TC supports activations "
+            f"{sorted(NVFP4_DECODE_TC_SUPPORTED_ACTIVATIONS)}, got {activation!r}"
+        )
+    if type(swiglu_clamp_after_silu) is not bool:
+        raise TypeError("swiglu_clamp_after_silu must be a boolean")
+    if swiglu_clamp_after_silu and act != "silu":
+        raise ValueError("post-SiLU clamping requires SiLU activation")
+    raw_limit: float | None
+    if swiglu_limit is None:
+        raw_limit = None
+    else:
+        if isinstance(swiglu_limit, bool) or not isinstance(swiglu_limit, (int, float)):
+            raise ValueError(
+                f"swiglu_limit must be a positive finite float or None, got {swiglu_limit!r}"
+            )
+        lim_f = float(swiglu_limit)
+        if not math.isfinite(lim_f):
+            raise ValueError(
+                f"swiglu_limit must be a positive finite float or None, got {swiglu_limit!r}"
+            )
+        # Preserve explicit finite SwiGLUOAI limits (including >= 1e30) so callers
+        # requesting an effectively unclamped SwiGLUOAI activation do not silently
+        # fall back to SWIGLUOAI_DEFAULT_LIMIT; keep the legacy >= 1e30 sentinel
+        # for SiLU callers.
+        raw_limit = None if (act == "silu" and lim_f >= 1.0e30) else lim_f
+    if swiglu_alpha is not None and (
+        isinstance(swiglu_alpha, bool) or not isinstance(swiglu_alpha, (int, float))
+    ):
+        raise ValueError(
+            f"swiglu_alpha must be a finite float or None, got {swiglu_alpha!r}"
+        )
+    if swiglu_beta is not None and (
+        isinstance(swiglu_beta, bool) or not isinstance(swiglu_beta, (int, float))
+    ):
+        raise ValueError(
+            f"swiglu_beta must be a finite float or None, got {swiglu_beta!r}"
+        )
+    norm_limit = normalize_swiglu_limit_for_activation(act, raw_limit)
+    norm_alpha = normalize_swiglu_alpha_for_activation(act, swiglu_alpha)
+    norm_beta = normalize_swiglu_beta_for_activation(act, swiglu_beta)
+    return act, norm_limit, norm_alpha, norm_beta
+
+
+def _nvfp4_decode_tc_geometry_supported(
+    *, k: int, inter: int, w13_layout: str, activation: str = "silu"
+) -> bool:
+    act = str(activation)
+    if act not in NVFP4_DECODE_TC_SUPPORTED_ACTIVATIONS:
+        return False
+    valid_layouts = ("w13", "w31") if is_gated_moe_activation(act) else ("w13",)
     return (
         256 <= int(k) <= NVFP4_DECODE_TC_MAX_K
         and int(k) % 256 == 0
         and int(inter) >= 128
         and int(inter) % 128 == 0
-        and str(w13_layout) in ("w13", "w31")
+        and str(w13_layout) in valid_layouts
     )
 
 
@@ -498,16 +571,27 @@ def nvfp4_decode_tc_supported(
     split_fc1_scales: bool = False,
     output_layout: str = "token",
     deterministic_output: bool = False,
+    swiglu_limit: object = None,
+    swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: object = None,
     swiglu_beta: object = None,
 ) -> bool:
     del csf_inline_scales
+    try:
+        norm_act, _, _, _ = _normalize_nvfp4_decode_tc_activation_params(
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+        )
+    except (TypeError, ValueError):
+        return False
     routed_rows = int(m) * int(top_k)
-    alpha_ok = swiglu_alpha is None or float(swiglu_alpha) == 1.0
-    beta_ok = swiglu_beta is None or float(swiglu_beta) == 0.0
     return bool(
-        activation == "silu"
-        and _nvfp4_decode_tc_geometry_supported(k=k, inter=inter, w13_layout=w13_layout)
+        _nvfp4_decode_tc_geometry_supported(
+            k=k, inter=inter, w13_layout=w13_layout, activation=norm_act
+        )
         and io_dtype == "bfloat16"
         and int(m) >= 1
         and int(top_k) >= 1
@@ -517,8 +601,6 @@ def nvfp4_decode_tc_supported(
         and not split_fc1_scales
         and output_layout == "token"
         and not deterministic_output
-        and alpha_ok
-        and beta_ok
     )
 
 
@@ -893,7 +975,7 @@ class Nvfp4DecodeQuantA:
 
 
 class Nvfp4DecodeTcFc1:
-    """FC1 gate+up NVFP4 Tensor-Core GEMM with fused SiLU + 16-elem FP4 requant."""
+    """FC1 NVFP4 Tensor-Core GEMM with fused SiLU/SwiGLUOAI/ReLU2 + FP4 requant."""
 
     def __init__(
         self,
@@ -902,16 +984,32 @@ class Nvfp4DecodeTcFc1:
         r_max: int,
         *,
         num_experts: int = 1,
+        activation: str = "silu",
         w13_layout: str = "w13",
         per_expert_a2: bool = True,
         swiglu_limit: float | None = None,
         swiglu_clamp_after_silu: bool = False,
+        swiglu_alpha: float | None = None,
+        swiglu_beta: float | None = None,
         fast_math: bool = False,
         use_pdl: bool = True,
         csf_inline_scales: bool = False,
     ):
+        norm_act, norm_limit, norm_alpha, norm_beta = (
+            _normalize_nvfp4_decode_tc_activation_params(
+                activation=activation,
+                swiglu_limit=swiglu_limit,
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+            )
+        )
         self.k = int(k)
         self.inter = int(inter)
+        self.activation = norm_act
+        self.is_gated = is_gated_moe_activation(norm_act)
+        self.is_swigluoai = norm_act == SWIGLUOAI_UNINTERLEAVE
+        self.w13_rows = moe_activation_w1_rows(norm_act, self.inter)
         self.warps = _select_fc1_warps(self.k)
         self.k64 = self.k // 64
         self.k_steps_per_warp = (self.k // 256) // self.warps
@@ -919,12 +1017,19 @@ class Nvfp4DecodeTcFc1:
         self.r_max = int(r_max)
         self.threads = self.warps * _LANES
         self.w13_layout = str(w13_layout)
-        self.up_row_offset = 0 if self.w13_layout == "w13" else self.inter
-        self.gt_row_offset = self.inter if self.w13_layout == "w13" else 0
+        self.up_row_offset = (
+            0 if (not self.is_gated or self.w13_layout == "w13") else self.inter
+        )
+        self.gt_row_offset = (
+            0 if not self.is_gated else (self.inter if self.w13_layout == "w13" else 0)
+        )
         self.per_expert_a2 = bool(per_expert_a2)
-        self.has_limit = swiglu_limit is not None and float(swiglu_limit) < 1.0e30
-        self.limit_val = float(swiglu_limit) if self.has_limit else 0.0
+        self.has_limit = norm_limit is not None
+        self.limit_val = float(norm_limit) if self.has_limit else 0.0
+        self.swiglu_alpha = float(norm_alpha)
+        self.swiglu_beta = float(norm_beta)
         self.clamp_after_silu = bool(swiglu_clamp_after_silu)
+        self.red_stride = 256 if self.is_gated else 128
         self.fast_math = bool(fast_math)
         self.use_pdl = bool(use_pdl)
         self.csf_inline_scales = bool(csf_inline_scales)
@@ -932,7 +1037,7 @@ class Nvfp4DecodeTcFc1:
         self.sfb13_atom_bytes = self.k64 * 512
         if self.csf_inline_scales:
             csf13 = BlockStorageLayout(
-                2 * self.inter,
+                self.w13_rows,
                 self.k // 16,
                 int(num_experts),
                 "nvfp4",
@@ -966,10 +1071,39 @@ class Nvfp4DecodeTcFc1:
 
         S.__annotations__ = {
             "red": cute.struct.Align[
-                cute.struct.MemRange[Float32, self.warps * 256], 16
+                cute.struct.MemRange[Float32, self.warps * self.red_stride], 16
             ],
         }
         return cute.struct(S)
+
+    @cute.jit
+    def _apply_activation(
+        self, alpha: Float32, up_v: Float32, gt_v: Float32
+    ) -> Float32:
+        if cutlass.const_expr(not self.is_gated):
+            val_a = alpha * up_v
+            relu_v = cutlass.max(val_a, Float32(0.0))
+            return Float32(BFloat16(relu_v * relu_v))
+        gt_a = alpha * gt_v
+        up_a = alpha * up_v
+        if cutlass.const_expr(self.has_limit and not self.clamp_after_silu):
+            lim = Float32(self.limit_val)
+            gt_a = cutlass.min(gt_a, lim)
+            up_a = cutlass.max(-lim, cutlass.min(up_a, lim))
+        sigmoid_arg = gt_a
+        up_term = up_a
+        if cutlass.const_expr(self.is_swigluoai):
+            sigmoid_arg = Float32(self.swiglu_alpha) * gt_a
+            up_term = up_a + Float32(self.swiglu_beta)
+        sig = cute.arch.rcp_approx(
+            Float32(1.0) + cute.math.exp(-sigmoid_arg, fastmath=False)
+        )
+        silu_gt = gt_a * sig
+        if cutlass.const_expr(self.has_limit and self.clamp_after_silu):
+            lim = Float32(self.limit_val)
+            silu_gt = cutlass.min(silu_gt, lim)
+            up_term = cutlass.max(-lim, cutlass.min(up_term, lim))
+        return Float32(BFloat16(silu_gt * up_term))
 
     @cute.jit
     def __call__(
@@ -1072,35 +1206,36 @@ class Nvfp4DecodeTcFc1:
                 ch_base = n_tile * Int32(16)
                 up_r0 = Int32(self.up_row_offset) + ch_base + q
                 up_r1 = up_r0 + Int32(8)
-                gt_r0 = Int32(self.gt_row_offset) + ch_base + q
-                gt_r1 = gt_r0 + Int32(8)
                 sf_up_n = (
                     Int32(self.up_row_offset) + ch_base + q + Int32(8) * (c & Int32(1))
                 )
-                sf_gt_n = (
-                    Int32(self.gt_row_offset) + ch_base + q + Int32(8) * (c & Int32(1))
-                )
+                if cutlass.const_expr(self.is_gated):
+                    gt_r0 = Int32(self.gt_row_offset) + ch_base + q
+                    gt_r1 = gt_r0 + Int32(8)
+                    sf_gt_n = (
+                        Int32(self.gt_row_offset)
+                        + ch_base
+                        + q
+                        + Int32(8) * (c & Int32(1))
+                    )
                 csf_val_off = Int64(0)
                 csf_up_rg = Int32(0)
-                csf_gt_rg = Int32(0)
                 csf_up_sub = Int32(0)
-                csf_gt_sub = Int32(0)
                 csf_tile_in_128 = Int32(0)
                 csf_up_base_u32 = Uint32(0)
-                csf_gt_base_u32 = Uint32(0)
                 csf_up_code_row = Int64(0)
-                csf_gt_code_row = Int64(0)
+                if cutlass.const_expr(self.is_gated):
+                    csf_gt_rg = Int32(0)
+                    csf_gt_sub = Int32(0)
+                    csf_gt_base_u32 = Uint32(0)
+                    csf_gt_code_row = Int64(0)
                 if cutlass.const_expr(self.csf_inline_scales):
                     csf_val_off = ld_global_nc_u64(sfb_base).to(Int64)
                     csf_up_rg = sf_up_n >> Int32(7)
-                    csf_gt_rg = sf_gt_n >> Int32(7)
                     csf_up_sub = sf_up_n & Int32(127)
-                    csf_gt_sub = sf_gt_n & Int32(127)
                     csf_tile_in_128 = (ch_base & Int32(127)) >> Int32(4)
                     up_lane32 = csf_up_sub & Int32(31)
                     up_quarter = csf_up_sub >> Int32(5)
-                    gt_lane32 = csf_gt_sub & Int32(31)
-                    gt_quarter = csf_gt_sub >> Int32(5)
                     eid_bases_base = (
                         sfb_base
                         + Int64(self.csf13_bases)
@@ -1110,12 +1245,6 @@ class Nvfp4DecodeTcFc1:
                         eid_bases_base
                         + Int64(
                             csf_up_rg * Int32(128) + up_lane32 * Int32(4) + up_quarter
-                        )
-                    ).to(Uint32) * Uint32(0x01010101)
-                    csf_gt_base_u32 = ld_global_nc_u8(
-                        eid_bases_base
-                        + Int64(
-                            csf_gt_rg * Int32(128) + gt_lane32 * Int32(4) + gt_quarter
                         )
                     ).to(Uint32) * Uint32(0x01010101)
                     eid_codes_base = (
@@ -1128,11 +1257,25 @@ class Nvfp4DecodeTcFc1:
                         + Int64(csf_up_rg * Int32(self.csf13_col_groups)) * Int64(256)
                         + Int64(up_lane32 * Int32(8) + up_quarter * Int32(2))
                     )
-                    csf_gt_code_row = (
-                        eid_codes_base
-                        + Int64(csf_gt_rg * Int32(self.csf13_col_groups)) * Int64(256)
-                        + Int64(gt_lane32 * Int32(8) + gt_quarter * Int32(2))
-                    )
+                    if cutlass.const_expr(self.is_gated):
+                        csf_gt_rg = sf_gt_n >> Int32(7)
+                        csf_gt_sub = sf_gt_n & Int32(127)
+                        gt_lane32 = csf_gt_sub & Int32(31)
+                        gt_quarter = csf_gt_sub >> Int32(5)
+                        csf_gt_base_u32 = ld_global_nc_u8(
+                            eid_bases_base
+                            + Int64(
+                                csf_gt_rg * Int32(128)
+                                + gt_lane32 * Int32(4)
+                                + gt_quarter
+                            )
+                        ).to(Uint32) * Uint32(0x01010101)
+                        csf_gt_code_row = (
+                            eid_codes_base
+                            + Int64(csf_gt_rg * Int32(self.csf13_col_groups))
+                            * Int64(256)
+                            + Int64(gt_lane32 * Int32(8) + gt_quarter * Int32(2))
+                        )
 
                 # Prefetch step-0 cold W13 weights before waiting for QuantA activations.
                 k64_pre = (warp * Int32(self.k_steps_per_warp)) * Int32(4)
@@ -1143,12 +1286,17 @@ class Nvfp4DecodeTcFc1:
                 wu1_pre = _ld_global_nc_evict_v8_u32(
                     w_slot_base + Int64(up_r1) * Int64(self.w13_row_bytes) + k_byte_pre
                 )
-                wg0_pre = _ld_global_nc_evict_v8_u32(
-                    w_slot_base + Int64(gt_r0) * Int64(self.w13_row_bytes) + k_byte_pre
-                )
-                wg1_pre = _ld_global_nc_evict_v8_u32(
-                    w_slot_base + Int64(gt_r1) * Int64(self.w13_row_bytes) + k_byte_pre
-                )
+                if cutlass.const_expr(self.is_gated):
+                    wg0_pre = _ld_global_nc_evict_v8_u32(
+                        w_slot_base
+                        + Int64(gt_r0) * Int64(self.w13_row_bytes)
+                        + k_byte_pre
+                    )
+                    wg1_pre = _ld_global_nc_evict_v8_u32(
+                        w_slot_base
+                        + Int64(gt_r1) * Int64(self.w13_row_bytes)
+                        + k_byte_pre
+                    )
                 if cutlass.const_expr(self.use_pdl):
                     _pdl_wait()
 
@@ -1156,10 +1304,11 @@ class Nvfp4DecodeTcFc1:
                 u1 = Float32(0.0)
                 u2 = Float32(0.0)
                 u3 = Float32(0.0)
-                g0 = Float32(0.0)
-                g1 = Float32(0.0)
-                g2 = Float32(0.0)
-                g3 = Float32(0.0)
+                if cutlass.const_expr(self.is_gated):
+                    g0 = Float32(0.0)
+                    g1 = Float32(0.0)
+                    g2 = Float32(0.0)
+                    g3 = Float32(0.0)
 
                 for step in cutlass.range_constexpr(self.k_steps_per_warp):
                     k64_base = (
@@ -1167,7 +1316,9 @@ class Nvfp4DecodeTcFc1:
                     ) * Int32(4)
                     k_byte = Int64(k64_base * Int32(32) + c * Int32(32))
                     if cutlass.const_expr(step == 0):
-                        wu0, wu1, wg0, wg1 = wu0_pre, wu1_pre, wg0_pre, wg1_pre
+                        wu0, wu1 = wu0_pre, wu1_pre
+                        if cutlass.const_expr(self.is_gated):
+                            wg0, wg1 = wg0_pre, wg1_pre
                     else:
                         wu0 = _ld_global_nc_evict_v8_u32(
                             w_slot_base
@@ -1179,30 +1330,24 @@ class Nvfp4DecodeTcFc1:
                             + Int64(up_r1) * Int64(self.w13_row_bytes)
                             + k_byte
                         )
-                        wg0 = _ld_global_nc_evict_v8_u32(
-                            w_slot_base
-                            + Int64(gt_r0) * Int64(self.w13_row_bytes)
-                            + k_byte
-                        )
-                        wg1 = _ld_global_nc_evict_v8_u32(
-                            w_slot_base
-                            + Int64(gt_r1) * Int64(self.w13_row_bytes)
-                            + k_byte
-                        )
+                        if cutlass.const_expr(self.is_gated):
+                            wg0 = _ld_global_nc_evict_v8_u32(
+                                w_slot_base
+                                + Int64(gt_r0) * Int64(self.w13_row_bytes)
+                                + k_byte
+                            )
+                            wg1 = _ld_global_nc_evict_v8_u32(
+                                w_slot_base
+                                + Int64(gt_r1) * Int64(self.w13_row_bytes)
+                                + k_byte
+                            )
                     if cutlass.const_expr(self.csf_inline_scales):
                         up_code_step = csf_up_code_row + Int64(k64_base) * Int64(256)
-                        gt_code_step = csf_gt_code_row + Int64(k64_base) * Int64(256)
                         up_codes = (
                             ld_global_nc_u16(up_code_step).to(Uint32),
                             ld_global_nc_u16(up_code_step + Int64(256)).to(Uint32),
                             ld_global_nc_u16(up_code_step + Int64(512)).to(Uint32),
                             ld_global_nc_u16(up_code_step + Int64(768)).to(Uint32),
-                        )
-                        gt_codes = (
-                            ld_global_nc_u16(gt_code_step).to(Uint32),
-                            ld_global_nc_u16(gt_code_step + Int64(256)).to(Uint32),
-                            ld_global_nc_u16(gt_code_step + Int64(512)).to(Uint32),
-                            ld_global_nc_u16(gt_code_step + Int64(768)).to(Uint32),
                         )
                         up_bounds = _csf_quad_bounds_same_page_nc(
                             sfb_base,
@@ -1213,23 +1358,34 @@ class Nvfp4DecodeTcFc1:
                             pages=self.csf13_pages,
                             prefixes=self.csf13_prefixes,
                         )
-                        gt_bounds = _csf_quad_bounds_same_page_nc(
-                            sfb_base,
-                            eid,
-                            csf_gt_rg * Int32(self.csf13_col_groups) + k64_base,
-                            page_bases_off=self.csf13_page_bases,
-                            offsets_off=self.csf13_offsets,
-                            pages=self.csf13_pages,
-                            prefixes=self.csf13_prefixes,
-                        )
+                        if cutlass.const_expr(self.is_gated):
+                            gt_code_step = csf_gt_code_row + Int64(k64_base) * Int64(
+                                256
+                            )
+                            gt_codes = (
+                                ld_global_nc_u16(gt_code_step).to(Uint32),
+                                ld_global_nc_u16(gt_code_step + Int64(256)).to(Uint32),
+                                ld_global_nc_u16(gt_code_step + Int64(512)).to(Uint32),
+                                ld_global_nc_u16(gt_code_step + Int64(768)).to(Uint32),
+                            )
+                            gt_bounds = _csf_quad_bounds_same_page_nc(
+                                sfb_base,
+                                eid,
+                                csf_gt_rg * Int32(self.csf13_col_groups) + k64_base,
+                                page_bases_off=self.csf13_page_bases,
+                                offsets_off=self.csf13_offsets,
+                                pages=self.csf13_pages,
+                                prefixes=self.csf13_prefixes,
+                            )
                     ua0 = _transpose4x4_quad(wu0[0], wu0[1], wu0[2], wu0[3], c)
                     ua2 = _transpose4x4_quad(wu0[4], wu0[5], wu0[6], wu0[7], c)
                     ua1 = _transpose4x4_quad(wu1[0], wu1[1], wu1[2], wu1[3], c)
                     ua3 = _transpose4x4_quad(wu1[4], wu1[5], wu1[6], wu1[7], c)
-                    ga0 = _transpose4x4_quad(wg0[0], wg0[1], wg0[2], wg0[3], c)
-                    ga2 = _transpose4x4_quad(wg0[4], wg0[5], wg0[6], wg0[7], c)
-                    ga1 = _transpose4x4_quad(wg1[0], wg1[1], wg1[2], wg1[3], c)
-                    ga3 = _transpose4x4_quad(wg1[4], wg1[5], wg1[6], wg1[7], c)
+                    if cutlass.const_expr(self.is_gated):
+                        ga0 = _transpose4x4_quad(wg0[0], wg0[1], wg0[2], wg0[3], c)
+                        ga2 = _transpose4x4_quad(wg0[4], wg0[5], wg0[6], wg0[7], c)
+                        ga1 = _transpose4x4_quad(wg1[0], wg1[1], wg1[2], wg1[3], c)
+                        ga3 = _transpose4x4_quad(wg1[4], wg1[5], wg1[6], wg1[7], c)
                     for s in cutlass.range_constexpr(4):
                         ks = k64_base + Int32(s)
                         b0 = Uint32(0)
@@ -1253,18 +1409,19 @@ class Nvfp4DecodeTcFc1:
                                 lane,
                                 source_records_off=self.csf13_source_records,
                             )
-                            sfa_gt = _decode_csf_inline_sfa_bounded(
-                                sfb_base,
-                                gt_codes[s],
-                                csf_gt_base_u32,
-                                csf_val_off,
-                                gt_bounds[s],
-                                gt_bounds[s + 1],
-                                csf_gt_sub,
-                                csf_tile_in_128,
-                                lane,
-                                source_records_off=self.csf13_source_records,
-                            )
+                            if cutlass.const_expr(self.is_gated):
+                                sfa_gt = _decode_csf_inline_sfa_bounded(
+                                    sfb_base,
+                                    gt_codes[s],
+                                    csf_gt_base_u32,
+                                    csf_val_off,
+                                    gt_bounds[s],
+                                    gt_bounds[s + 1],
+                                    csf_gt_sub,
+                                    csf_tile_in_128,
+                                    lane,
+                                    source_records_off=self.csf13_source_records,
+                                )
                         else:
                             sfa_up = ld_global_nc_u32(
                                 _sfb_addr_f8_128x4(
@@ -1276,16 +1433,17 @@ class Nvfp4DecodeTcFc1:
                                     ks,
                                 )
                             )
-                            sfa_gt = ld_global_nc_u32(
-                                _sfb_addr_f8_128x4(
-                                    sfb_base,
-                                    slot,
-                                    sfb13_expert_stride,
-                                    sfb_atom,
-                                    sf_gt_n,
-                                    ks,
+                            if cutlass.const_expr(self.is_gated):
+                                sfa_gt = ld_global_nc_u32(
+                                    _sfb_addr_f8_128x4(
+                                        sfb_base,
+                                        slot,
+                                        sfb13_expert_stride,
+                                        sfb_atom,
+                                        sf_gt_n,
+                                        ks,
+                                    )
                                 )
-                            )
                         u0, u1, u2, u3 = nvfp4_mma_m16n8k64_f32_e2m1(
                             u0,
                             u1,
@@ -1300,43 +1458,47 @@ class Nvfp4DecodeTcFc1:
                             sfa_up,
                             sfb,
                         )
-                        g0, g1, g2, g3 = nvfp4_mma_m16n8k64_f32_e2m1(
-                            g0,
-                            g1,
-                            g2,
-                            g3,
-                            ga0[s],
-                            ga1[s],
-                            ga2[s],
-                            ga3[s],
-                            b0,
-                            b1,
-                            sfa_gt,
-                            sfb,
-                        )
+                        if cutlass.const_expr(self.is_gated):
+                            g0, g1, g2, g3 = nvfp4_mma_m16n8k64_f32_e2m1(
+                                g0,
+                                g1,
+                                g2,
+                                g3,
+                                ga0[s],
+                                ga1[s],
+                                ga2[s],
+                                ga3[s],
+                                b0,
+                                b1,
+                                sfa_gt,
+                                sfb,
+                            )
 
                 storage = cutlass.memory.SmemAllocator().allocate(self._smem_cls())
-                smem_red = storage.red.get_tensor(cute.make_layout((self.warps * 256,)))
+                smem_red = storage.red.get_tensor(
+                    cute.make_layout((self.warps * self.red_stride,))
+                )
                 m0 = c * Int32(2)
                 m1 = m0 + Int32(1)
-                wb = warp * Int32(256)
+                wb = warp * Int32(self.red_stride)
                 smem_red[wb + m0 * Int32(16) + q] = u0
                 smem_red[wb + m1 * Int32(16) + q] = u1
                 smem_red[wb + m0 * Int32(16) + q + Int32(8)] = u2
                 smem_red[wb + m1 * Int32(16) + q + Int32(8)] = u3
-                smem_red[wb + Int32(128) + m0 * Int32(16) + q] = g0
-                smem_red[wb + Int32(128) + m1 * Int32(16) + q] = g1
-                smem_red[wb + Int32(128) + m0 * Int32(16) + q + Int32(8)] = g2
-                smem_red[wb + Int32(128) + m1 * Int32(16) + q + Int32(8)] = g3
+                if cutlass.const_expr(self.is_gated):
+                    smem_red[wb + Int32(128) + m0 * Int32(16) + q] = g0
+                    smem_red[wb + Int32(128) + m1 * Int32(16) + q] = g1
+                    smem_red[wb + Int32(128) + m0 * Int32(16) + q + Int32(8)] = g2
+                    smem_red[wb + Int32(128) + m1 * Int32(16) + q + Int32(8)] = g3
                 if cutlass.const_expr(self.use_pdl):
-                    # Release Fc2 before the SiLU+FP4 epilogue so Fc2 cold W2 prefetch
-                    # overlaps epilogue reduction and quantization.
+                    # Release Fc2 before the activation+FP4 epilogue so Fc2 cold W2
+                    # prefetch overlaps epilogue reduction and quantization.
                     _pdl_launch()
                 cute.arch.sync_threads()
 
                 if cutlass.const_expr(self.threads >= 128):
                     # Parallel 16-thread-per-token (half-warp) epilogue: 1 thread per
-                    # output channel reduces across warps, computes SiLU in parallel,
+                    # output channel reduces across warps, computes activation in parallel,
                     # finds half-warp amax via masked shfl_xor, and packs 16 FP4 nibbles.
                     tok_idx = tid >> Int32(4)
                     ch_idx = tid & Int32(15)
@@ -1350,26 +1512,15 @@ class Nvfp4DecodeTcFc1:
                         up_v = Float32(0.0)
                         gt_v = Float32(0.0)
                         for ww in cutlass.range_constexpr(self.warps):
-                            off = Int32(ww * 256) + tok_idx * Int32(16) + ch_idx
+                            off = (
+                                Int32(ww * self.red_stride)
+                                + tok_idx * Int32(16)
+                                + ch_idx
+                            )
                             up_v += smem_red[off]
-                            gt_v += smem_red[off + Int32(128)]
-                        gt_a = alpha * gt_v
-                        up_a = alpha * up_v
-                        if cutlass.const_expr(
-                            self.has_limit and not self.clamp_after_silu
-                        ):
-                            lim = Float32(self.limit_val)
-                            gt_a = cutlass.min(gt_a, lim)
-                            up_a = cutlass.max(-lim, cutlass.min(up_a, lim))
-                        sig = cute.arch.rcp_approx(
-                            Float32(1.0) + cute.math.exp(-gt_a, fastmath=False)
-                        )
-                        silu_gt = gt_a * sig
-                        if cutlass.const_expr(self.has_limit and self.clamp_after_silu):
-                            lim = Float32(self.limit_val)
-                            silu_gt = cutlass.min(silu_gt, lim)
-                            up_a = cutlass.max(-lim, cutlass.min(up_a, lim))
-                        act = Float32(BFloat16(silu_gt * up_a))
+                            if cutlass.const_expr(self.is_gated):
+                                gt_v += smem_red[off + Int32(128)]
+                        act = self._apply_activation(alpha, up_v, gt_v)
                         amax = fabs_f32(act)
                         for shift in cutlass.range_constexpr(4):
                             other = _shfl_xor_f32_masked(amax, 8 >> shift, half_mask)
@@ -1408,28 +1559,15 @@ class Nvfp4DecodeTcFc1:
                             up_v = Float32(0.0)
                             gt_v = Float32(0.0)
                             for ww in cutlass.range_constexpr(self.warps):
-                                off = Int32(ww * 256) + tid * Int32(16) + Int32(ch)
+                                off = (
+                                    Int32(ww * self.red_stride)
+                                    + tid * Int32(16)
+                                    + Int32(ch)
+                                )
                                 up_v += smem_red[off]
-                                gt_v += smem_red[off + Int32(128)]
-                            gt_a = alpha * gt_v
-                            up_a = alpha * up_v
-                            if cutlass.const_expr(
-                                self.has_limit and not self.clamp_after_silu
-                            ):
-                                lim = Float32(self.limit_val)
-                                gt_a = cutlass.min(gt_a, lim)
-                                up_a = cutlass.max(-lim, cutlass.min(up_a, lim))
-                            sig = cute.arch.rcp_approx(
-                                Float32(1.0) + cute.math.exp(-gt_a, fastmath=False)
-                            )
-                            silu_gt = gt_a * sig
-                            if cutlass.const_expr(
-                                self.has_limit and self.clamp_after_silu
-                            ):
-                                lim = Float32(self.limit_val)
-                                silu_gt = cutlass.min(silu_gt, lim)
-                                up_a = cutlass.max(-lim, cutlass.min(up_a, lim))
-                            act = Float32(BFloat16(silu_gt * up_a))
+                                if cutlass.const_expr(self.is_gated):
+                                    gt_v += smem_red[off + Int32(128)]
+                            act = self._apply_activation(alpha, up_v, gt_v)
                             vals[ch] = act
                             av = fabs_f32(act)
                             if av > amax:
@@ -1959,14 +2097,29 @@ def _validate_nvfp4_decode_tc_expert_buffer(
 
 
 def _validate_nvfp4_decode_tc_geometry(
-    *, k: int, inter: int, num_experts: int, w13_layout: str
+    *,
+    k: int,
+    inter: int,
+    num_experts: int,
+    w13_layout: str,
+    activation: str = "silu",
 ) -> None:
-    if str(w13_layout) not in ("w13", "w31"):
+    act = str(activation)
+    if act not in NVFP4_DECODE_TC_SUPPORTED_ACTIVATIONS:
         raise ValueError(
-            f"NVFP4 decode TC requires w13_layout in ('w13', 'w31'), got {w13_layout!r}"
+            "NVFP4 decode TC supports activations "
+            f"{sorted(NVFP4_DECODE_TC_SUPPORTED_ACTIVATIONS)}, got {activation!r}"
+        )
+    valid_layouts = ("w13", "w31") if is_gated_moe_activation(act) else ("w13",)
+    if str(w13_layout) not in valid_layouts:
+        raise ValueError(
+            f"NVFP4 decode TC requires w13_layout in {valid_layouts!r} for "
+            f"activation={act!r}, got {w13_layout!r}"
         )
     if (
-        not _nvfp4_decode_tc_geometry_supported(k=k, inter=inter, w13_layout=w13_layout)
+        not _nvfp4_decode_tc_geometry_supported(
+            k=k, inter=inter, w13_layout=w13_layout, activation=act
+        )
         or int(num_experts) <= 0
     ):
         raise ValueError(
@@ -2135,6 +2288,7 @@ def validate_nvfp4_csf_inline_pair(
     inter: int,
     num_experts: int,
     device: torch.device,
+    activation: str = "silu",
     csf_scales_validated: bool = False,
     caller_name: str = "NVFP4 decode TC",
     w1s_name: str = "csf_w1s",
@@ -2153,9 +2307,10 @@ def validate_nvfp4_csf_inline_pair(
             f"{caller_name} inline CSF scales must be validated before CUDA graph capture"
         )
     check_hdr = not csf_scales_validated
+    w1_rows = moe_activation_w1_rows(activation, int(inter))
     validate_nvfp4_decode_tc_csf_storage(
         csf_w1s,
-        rows=2 * int(inter),
+        rows=w1_rows,
         columns=int(k) // 16,
         num_experts=int(num_experts),
         device=device,
@@ -2216,12 +2371,6 @@ def validate_nvfp4_decode_tc_csf_plane(
     return storage
 
 
-def _normalize_swiglu_limit(swiglu_limit: float | None) -> float | None:
-    if swiglu_limit is None or float(swiglu_limit) >= 1.0e30:
-        return None
-    return float(swiglu_limit)
-
-
 def _restore_nvfp4_decode_tc_bundle(
     kernels,
     max_m: int,
@@ -2240,6 +2389,9 @@ def _restore_nvfp4_decode_tc_bundle(
     use_slot_map: bool = False,
     csf_inline_scales: bool = False,
     device_ordinal: int | None = None,
+    activation: str = "silu",
+    swiglu_alpha: float | None = None,
+    swiglu_beta: float | None = None,
 ) -> "_Nvfp4DecodeTcBundle":
     return _Nvfp4DecodeTcBundle(
         kernels,
@@ -2250,11 +2402,14 @@ def _restore_nvfp4_decode_tc_bundle(
         num_experts=num_experts,
         ids_dtype=ids_dtype,
         weights_dtype=weights_dtype,
+        activation=activation,
         w13_layout=w13_layout,
         per_expert_a1=per_expert_a1,
         per_expert_a2=per_expert_a2,
         swiglu_limit=swiglu_limit,
         swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta,
         fast_math=fast_math,
         use_slot_map=use_slot_map,
         csf_inline_scales=csf_inline_scales,
@@ -2276,16 +2431,28 @@ class _Nvfp4DecodeTcBundle(tuple):
         num_experts: int = 1,
         ids_dtype: torch.dtype | None = None,
         weights_dtype: torch.dtype | None = None,
+        activation: str = "silu",
         w13_layout: str = "w13",
         per_expert_a1: bool = True,
         per_expert_a2: bool = True,
         swiglu_limit: float | None = None,
         swiglu_clamp_after_silu: bool = False,
+        swiglu_alpha: float | None = None,
+        swiglu_beta: float | None = None,
         fast_math: bool = False,
         use_slot_map: bool = False,
         csf_inline_scales: bool = False,
         device_ordinal: int | None = None,
     ):
+        norm_act, norm_limit, norm_alpha, norm_beta = (
+            _normalize_nvfp4_decode_tc_activation_params(
+                activation=activation,
+                swiglu_limit=swiglu_limit,
+                swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                swiglu_alpha=swiglu_alpha,
+                swiglu_beta=swiglu_beta,
+            )
+        )
         obj = super().__new__(cls, kernels)
         obj.max_m = int(max_m)
         obj.top_k = int(top_k)
@@ -2294,11 +2461,14 @@ class _Nvfp4DecodeTcBundle(tuple):
         obj.num_experts = int(num_experts)
         obj.ids_dtype = ids_dtype
         obj.weights_dtype = weights_dtype
+        obj.activation = norm_act
         obj.w13_layout = str(w13_layout)
         obj.per_expert_a1 = bool(per_expert_a1)
         obj.per_expert_a2 = bool(per_expert_a2)
-        obj.swiglu_limit = _normalize_swiglu_limit(swiglu_limit)
+        obj.swiglu_limit = norm_limit
         obj.swiglu_clamp_after_silu = bool(swiglu_clamp_after_silu)
+        obj.swiglu_alpha = norm_alpha
+        obj.swiglu_beta = norm_beta
         obj.fast_math = bool(fast_math)
         obj.use_slot_map = bool(use_slot_map)
         obj.csf_inline_scales = bool(csf_inline_scales)
@@ -2324,6 +2494,9 @@ class _Nvfp4DecodeTcBundle(tuple):
             self.use_slot_map,
             self.csf_inline_scales,
             self.device_ordinal,
+            self.activation,
+            self.swiglu_alpha,
+            self.swiglu_beta,
         )
 
 
@@ -2365,18 +2538,34 @@ def compile_nvfp4_decode_tc(
     num_experts: int,
     ids_dtype: torch.dtype = torch.int32,
     weights_dtype: torch.dtype = torch.float32,
+    activation: str = "silu",
     w13_layout: str = "w13",
     per_expert_a1: bool = True,
     per_expert_a2: bool = True,
     swiglu_limit: float | None = None,
     swiglu_clamp_after_silu: bool = False,
+    swiglu_alpha: float | None = None,
+    swiglu_beta: float | None = None,
     fast_math: bool = False,
     use_slot_map: bool = False,
     csf_inline_scales: bool = False,
     device_ordinal: int | None = None,
 ) -> _Nvfp4DecodeTcBundle:
+    norm_act, lim_key, norm_alpha, norm_beta = (
+        _normalize_nvfp4_decode_tc_activation_params(
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+        )
+    )
     _validate_nvfp4_decode_tc_geometry(
-        k=k, inter=inter, num_experts=num_experts, w13_layout=w13_layout
+        k=k,
+        inter=inter,
+        num_experts=num_experts,
+        w13_layout=w13_layout,
+        activation=norm_act,
     )
     if (
         int(m) < 1
@@ -2392,11 +2581,8 @@ def compile_nvfp4_decode_tc(
         torch.cuda.current_device() if device_ordinal is None else int(device_ordinal)
     )
     use_pdl = sm120_consumer_pdl_enabled(torch.device("cuda", dev_idx), default=True)
-    lim_key = (
-        None
-        if (swiglu_limit is None or float(swiglu_limit) >= 1.0e30)
-        else float(swiglu_limit)
-    )
+    w1_rows = moe_activation_w1_rows(norm_act, int(inter))
+    act_spec_tail = () if norm_act == "silu" else (norm_act, norm_alpha, norm_beta)
     spec_key = (
         int(m),
         int(k),
@@ -2414,6 +2600,7 @@ def compile_nvfp4_decode_tc(
         bool(use_slot_map),
         bool(use_pdl),
         *(("csf_inline_scales",) if csf_inline_scales else ()),
+        *act_spec_tail,
     )
     key = (dev_idx, *spec_key)
     cached = _COMPILED_CACHE.get(key)
@@ -2492,10 +2679,13 @@ def compile_nvfp4_decode_tc(
                 inter,
                 r_max,
                 num_experts=num_experts,
+                activation=norm_act,
                 w13_layout=w13_layout,
                 per_expert_a2=per_expert_a2,
                 swiglu_limit=lim_key,
                 swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                swiglu_alpha=norm_alpha,
+                swiglu_beta=norm_beta,
                 fast_math=fast_math,
                 use_pdl=use_pdl,
                 csf_inline_scales=csf_inline_scales,
@@ -2514,20 +2704,23 @@ def compile_nvfp4_decode_tc(
             p_u8,
             Int64(0),
             Int64(0),
-            Int64(2 * inter * (k // 2)),
-            Int64(2 * inter * (k // 16)),
+            Int64(w1_rows * (k // 2)),
+            Int64(w1_rows * (k // 16)),
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_decode_tc.fc1",
-                2,
+                3,
                 (
                     int(k),
                     int(inter),
                     r_max,
+                    norm_act,
                     str(w13_layout),
                     bool(per_expert_a2),
                     lim_key,
                     bool(swiglu_clamp_after_silu),
+                    norm_alpha,
+                    norm_beta,
                     bool(fast_math),
                     bool(use_pdl),
                     *(
@@ -2590,11 +2783,14 @@ def compile_nvfp4_decode_tc(
         num_experts=int(num_experts),
         ids_dtype=ids_dtype,
         weights_dtype=weights_dtype,
+        activation=norm_act,
         w13_layout=str(w13_layout),
         per_expert_a1=bool(per_expert_a1),
         per_expert_a2=bool(per_expert_a2),
         swiglu_limit=lim_key,
         swiglu_clamp_after_silu=bool(swiglu_clamp_after_silu),
+        swiglu_alpha=norm_alpha,
+        swiglu_beta=norm_beta,
         fast_math=bool(fast_math),
         use_slot_map=bool(use_slot_map),
         csf_inline_scales=bool(csf_inline_scales),
@@ -2621,9 +2817,12 @@ def launch_nvfp4_decode_tc(
     output: torch.Tensor,
     num_experts: int,
     inter: int,
+    activation: str = "silu",
     w13_layout: str = "w13",
     swiglu_limit: float | None = None,
     swiglu_clamp_after_silu: bool = False,
+    swiglu_alpha: float | None = None,
+    swiglu_beta: float | None = None,
     fast_math: bool = False,
     off_w1: int = 0,
     off_w1s: int = 0,
@@ -2672,8 +2871,21 @@ def launch_nvfp4_decode_tc(
             f"topk_ids={tuple(topk_ids.shape)}, topk_weights={tuple(topk_weights.shape)}, "
             f"output={tuple(output.shape)}"
         )
+    norm_act, norm_swiglu_limit, norm_swiglu_alpha, norm_swiglu_beta = (
+        _normalize_nvfp4_decode_tc_activation_params(
+            activation=activation,
+            swiglu_limit=swiglu_limit,
+            swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
+        )
+    )
     _validate_nvfp4_decode_tc_geometry(
-        k=k, inter=inter, num_experts=num_experts, w13_layout=w13_layout
+        k=k,
+        inter=inter,
+        num_experts=num_experts,
+        w13_layout=w13_layout,
+        activation=norm_act,
     )
     for scale_name, scale_t in (
         ("a1_gscale", a1_gscale),
@@ -2715,7 +2927,6 @@ def launch_nvfp4_decode_tc(
             f"got w1_alphas={int(w1_alphas.numel())}, w2_alphas={int(w2_alphas.numel())}"
         )
     use_slot_map = gather_src_slots is not None
-    norm_swiglu_limit = _normalize_swiglu_limit(swiglu_limit)
     if compiled is not None:
         if not isinstance(compiled, _Nvfp4DecodeTcBundle):
             raise TypeError(
@@ -2777,6 +2988,12 @@ def launch_nvfp4_decode_tc(
                     f"NVFP4 decode TC compiled bundle per_expert_a2={compiled.per_expert_a2} "
                     f"does not match a2_gscale numel={a2_numel}"
                 )
+        compiled_act = getattr(compiled, "activation", "silu")
+        if str(compiled_act) != norm_act:
+            raise ValueError(
+                f"NVFP4 decode TC compiled bundle activation={compiled_act!r} "
+                f"does not match invocation activation={norm_act!r}"
+            )
         if compiled.swiglu_limit != norm_swiglu_limit:
             raise ValueError(
                 f"NVFP4 decode TC compiled bundle swiglu_limit={compiled.swiglu_limit} "
@@ -2787,6 +3004,18 @@ def launch_nvfp4_decode_tc(
                 "NVFP4 decode TC compiled bundle "
                 f"swiglu_clamp_after_silu={compiled.swiglu_clamp_after_silu} "
                 f"does not match invocation swiglu_clamp_after_silu={bool(swiglu_clamp_after_silu)}"
+            )
+        compiled_alpha = float(getattr(compiled, "swiglu_alpha", 1.0))
+        if compiled_alpha != norm_swiglu_alpha:
+            raise ValueError(
+                f"NVFP4 decode TC compiled bundle swiglu_alpha={compiled_alpha} "
+                f"does not match invocation swiglu_alpha={norm_swiglu_alpha}"
+            )
+        compiled_beta = float(getattr(compiled, "swiglu_beta", 0.0))
+        if compiled_beta != norm_swiglu_beta:
+            raise ValueError(
+                f"NVFP4 decode TC compiled bundle swiglu_beta={compiled_beta} "
+                f"does not match invocation swiglu_beta={norm_swiglu_beta}"
             )
         if bool(compiled.fast_math) != bool(fast_math):
             raise ValueError(
@@ -2871,12 +3100,14 @@ def launch_nvfp4_decode_tc(
                 inter=int(inter),
                 num_experts=int(num_experts),
                 device=a.device,
+                activation=norm_act,
                 csf_scales_validated=bool(csf_scales_validated),
                 caller_name="NVFP4 decode TC",
                 w1s_name="w1s_base",
                 w2s_name="w2s_base",
             )
-        w1_expert_bytes = 2 * int(inter) * (k // 2)
+        w1_rows = moe_activation_w1_rows(norm_act, int(inter))
+        w1_expert_bytes = w1_rows * (k // 2)
         w2_expert_bytes = k * (int(inter) // 2)
         eff_w1_stride = (
             w1_expert_bytes if w1_expert_stride == 0 else int(w1_expert_stride)
@@ -2905,7 +3136,7 @@ def launch_nvfp4_decode_tc(
             align_bytes=32,
         )
         if not csf_inline_scales:
-            w1s_expert_bytes = 2 * int(inter) * (k // 16)
+            w1s_expert_bytes = w1_rows * (k // 16)
             w2s_expert_bytes = k * (int(inter) // 16)
             eff_w1s_stride = (
                 int(w1s_base.nbytes) // int(num_experts)
@@ -2987,11 +3218,14 @@ def launch_nvfp4_decode_tc(
                 num_experts=num_experts,
                 ids_dtype=topk_ids.dtype,
                 weights_dtype=topk_weights.dtype,
+                activation=norm_act,
                 w13_layout=w13_layout,
                 per_expert_a1=per_expert_a1,
                 per_expert_a2=per_expert_a2,
-                swiglu_limit=swiglu_limit,
+                swiglu_limit=norm_swiglu_limit,
                 swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+                swiglu_alpha=norm_swiglu_alpha,
+                swiglu_beta=norm_swiglu_beta,
                 fast_math=fast_math,
                 use_slot_map=use_slot_map,
                 csf_inline_scales=csf_inline_scales,
@@ -3051,7 +3285,7 @@ def launch_nvfp4_decode_tc(
         )
 
         if w1_expert_stride == 0:
-            w1_expert_stride = 2 * inter * (k // 2)
+            w1_expert_stride = w1_rows * (k // 2)
         if csf_inline_scales:
             w1s_expert_stride = 0
             w2s_expert_stride = 0
@@ -3177,6 +3411,9 @@ def nvfp4_decode_tc_direct_pool(
     csf_w1s: torch.Tensor | None = None,
     csf_w2s: torch.Tensor | None = None,
     csf_scales_validated: bool = False,
+    activation: str = "silu",
+    swiglu_alpha: float | None = None,
+    swiglu_beta: float | None = None,
 ) -> None:
     """Legacy un-planned direct-pool custom op (deprecated).
 
@@ -3191,7 +3428,15 @@ def nvfp4_decode_tc_direct_pool(
     before capture/hot decode may pass ``csf_scales_validated=True``.
     """
     use_csf = _validate_csf_tensor_pair(csf_w1s, csf_w2s)
-    lim = None if swiglu_limit >= 1.0e30 else float(swiglu_limit)
+    lim = (
+        None
+        if (
+            str(activation) != SWIGLUOAI_UNINTERLEAVE
+            and math.isfinite(float(swiglu_limit))
+            and float(swiglu_limit) >= 1.0e30
+        )
+        else float(swiglu_limit)
+    )
     launch_nvfp4_decode_tc(
         a=a,
         topk_ids=local_ids,
@@ -3208,9 +3453,12 @@ def nvfp4_decode_tc_direct_pool(
         output=output,
         num_experts=int(num_experts),
         inter=int(inter),
+        activation=activation,
         w13_layout=w13_layout,
         swiglu_limit=lim,
-        swiglu_clamp_after_silu=bool(swiglu_clamp_after_silu),
+        swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+        swiglu_alpha=swiglu_alpha,
+        swiglu_beta=swiglu_beta,
         fast_math=bool(fast_math),
         off_w1=int(off_w1),
         off_w1s=0 if use_csf else int(off_w1s),
@@ -3257,5 +3505,8 @@ def _fake_nvfp4_decode_tc_direct_pool(
     csf_w1s=None,
     csf_w2s=None,
     csf_scales_validated=False,
+    activation="silu",
+    swiglu_alpha=None,
+    swiglu_beta=None,
 ):
     pass

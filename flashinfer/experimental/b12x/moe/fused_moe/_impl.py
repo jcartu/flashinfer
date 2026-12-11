@@ -74,6 +74,8 @@ from b12x.moe._shared.kernels.activations import (
     normalize_swiglu_alpha_for_activation,
     normalize_swiglu_beta_for_activation,
     normalize_swiglu_limit_for_activation,
+    normalize_w13_layout as _normalize_w13_layout,
+    normalize_w13_layout_for_activation as _normalize_w13_layout_for_activation,
 )
 from b12x.moe._shared.kernels.micro.config import (
     _BLOCK_DIM as _DIRECT_MICRO_BLOCK_DIM,
@@ -168,15 +170,6 @@ _W4A16_SCALE_FORMATS = {
     "e4m3_k16": "e4m3_k16",
     "e4m3_k32": "e4m3_k32",
     "e8m0_k32": "e8m0_k32",
-}
-_W13_LAYOUTS = {
-    "w13": "w13",
-    "w31": "w31",
-    # Accept the physical FC1-half spellings as aliases; "up_gate" needs the
-    # in-place W13 row rotation ("w13"), "gate_up" is already kernel-native.
-    "up_gate": "w13",
-    "gate_up": "w31",
-    "trellis_t256_proj": "trellis_t256_proj",
 }
 
 _DEVICE_CAPABILITY_CACHE: dict[int, tuple[int, int]] = {}
@@ -465,6 +458,7 @@ class B12XFP4ExpertWeights:
     immutable_input_scales: bool = False
     nvfp4_csf: object | None = None
     a4_prefill_scales: bool = False
+    w13_normalized: bool = False
     _uniform_a1_scale: bool = field(default=False, init=False, repr=False)
     _a1_scale_version: int | None = field(default=None, init=False, repr=False)
     # TrellisMX small-M plans keyed by ``(top_k, max_tokens)``. A plan holds
@@ -1914,24 +1908,6 @@ def _normalize_w4a16_weight_layout(weight_layout: str) -> str:
             "weight_layout must be one of "
             f"{sorted(_W4A16_WEIGHT_LAYOUTS)}, got {weight_layout!r}"
         )
-    return layout
-
-
-def _normalize_w13_layout(w13_layout: str) -> str:
-    try:
-        return _W13_LAYOUTS[w13_layout.lower()]
-    except KeyError as exc:
-        raise ValueError(
-            "w13_layout must be one of 'w13'/'w31' (or the 'up_gate'/'gate_up' "
-            f"aliases), got {w13_layout!r}"
-        ) from exc
-
-
-def _normalize_w13_layout_for_activation(activation: str, w13_layout: str) -> str:
-    activation = normalize_moe_activation(activation)
-    layout = _normalize_w13_layout(w13_layout)
-    if activation == SWIGLUOAI_UNINTERLEAVE:
-        return "w31"
     return layout
 
 
@@ -3420,6 +3396,7 @@ def _heuristic_moe_decode_config(
     )
     if (
         capability == (12, 1)
+        and query.activation == "silu"
         and query.num_tokens <= 32
         and _get_micro_dynamic_cutover_pairs(query.quant_mode) != 0
         and query.controls.get("dynamic_tile_mn") is None
@@ -7008,6 +6985,7 @@ def _get_weight_views(
     activation_spec: _ActivationKernelSpec,
     quant_mode: str = "nvfp4",
     w13_layout: str = "w13",
+    w13_normalized: bool = False,
     scale_views=None,
     cache=None,
 ) -> _WeightViews:
@@ -7062,7 +7040,7 @@ def _get_weight_views(
         activation_spec.activation,
         w13_layout,
     )
-    if w13_layout == "w31" and activation_spec.is_gated:
+    if w13_layout == "w31" and activation_spec.is_gated and not w13_normalized:
         _ensure_w13_kernel_order_inplace(
             w1_fp4, w1_blockscale, n=n, k=k, quant_mode=quant_mode
         )
@@ -16767,6 +16745,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 activation_spec=activation_spec,
                 quant_mode=quant_mode,
                 w13_layout=w13_layout,
+                w13_normalized=experts.w13_normalized,
                 scale_views=None
                 if inline_scales is None
                 else tuple(p.storage for p in inline_scales),
@@ -16823,6 +16802,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
                 activation_spec=activation_spec,
                 quant_mode=quant_mode,
                 w13_layout=w13_layout,
+                w13_normalized=experts.w13_normalized,
                 scale_views=None
                 if inline_scales is None
                 else tuple(p.storage for p in inline_scales),
@@ -16941,7 +16921,7 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             else:
                 w1s_inline = validate_nvfp4_decode_tc_csf_plane(
                     inline_scales[0],
-                    rows=2 * n,
+                    rows=moe_activation_w1_rows(activation, n),
                     columns=k // 16,
                     num_experts=weight_E,
                     device=a.device,
@@ -16980,10 +16960,13 @@ def b12x_moe_fp4(*, binding: TPMoEFP4Binding) -> torch.Tensor:
             output=scatter_output,
             num_experts=weight_E,
             inter=n,
+            activation=activation,
             # `_get_weight_views` already flipped `w31` storage into `w13` order in place.
             w13_layout="w13",
             swiglu_limit=swiglu_limit,
             swiglu_clamp_after_silu=swiglu_clamp_after_silu,
+            swiglu_alpha=swiglu_alpha,
+            swiglu_beta=swiglu_beta,
             fast_math=bool(fast_math),
             csf_inline_scales=inline_scales is not None,
             csf_scales_validated=(

@@ -390,7 +390,15 @@ def plan_weights(
         raise ValueError("rotation_dtype is only valid for trellis weights")
     if constraints.scale_compression is not None and not (
         isinstance(source, PackedSource)
-        and is_gated_moe_activation(activation.nonlinearity)
+        and (
+            is_gated_moe_activation(activation.nonlinearity)
+            or (
+                activation.nonlinearity == "relu2"
+                and source.format.value == "modelopt_nvfp4"
+                and activation.mode is ActivationMode.A4
+                and not activation.a16_max_tokens
+            )
+        )
         and (
             (
                 source.format.value == "fp4_e8m0_k32"
@@ -411,7 +419,8 @@ def plan_weights(
         )
     ):
         raise ValueError(
-            "CSF scale compression requires gated native MXFP4 A8/A16 or NVFP4 A4/A16"
+            "CSF scale compression requires gated native MXFP4 A8/A16, gated NVFP4 A4/A16, "
+            "or ungated ReLU2 NVFP4 A4"
         )
 
     if isinstance(source, PackedSource):

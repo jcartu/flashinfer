@@ -88,3 +88,30 @@ def normalize_swiglu_beta_for_activation(
     if not math.isfinite(beta):
         raise ValueError(f"swiglu_beta must be finite, got {beta}")
     return beta
+
+
+_W13_LAYOUTS = {
+    "w13": "w13",
+    "w31": "w31",
+    "up_gate": "w13",
+    "gate_up": "w31",
+    "trellis_t256_proj": "trellis_t256_proj",
+}
+
+
+def normalize_w13_layout(w13_layout: str) -> str:
+    try:
+        return _W13_LAYOUTS[w13_layout.lower()]
+    except KeyError as exc:
+        raise ValueError(
+            "w13_layout must be one of 'w13'/'w31' (or the 'up_gate'/'gate_up' "
+            f"aliases), got {w13_layout!r}"
+        ) from exc
+
+
+def normalize_w13_layout_for_activation(activation: str, w13_layout: str) -> str:
+    activation = normalize_moe_activation(activation)
+    layout = normalize_w13_layout(w13_layout)
+    if activation == SWIGLUOAI_UNINTERLEAVE:
+        return "w31"
+    return layout

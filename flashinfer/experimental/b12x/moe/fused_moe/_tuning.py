@@ -710,6 +710,8 @@ def _nvfp4_decode_tc_query_supported(
         split_fc1_scales=query.split_fc1_scales,
         output_layout=query.output_layout,
         deterministic_output=bool(query.deterministic_output),
+        swiglu_limit=query.swiglu_limit,
+        swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
         swiglu_alpha=query.swiglu_alpha,
         swiglu_beta=query.swiglu_beta,
     )
@@ -874,7 +876,9 @@ def validate_moe_decode_config(
         and config.max_active_clusters is None
         and _nvfp4_decode_tc_query_supported(query, _device)
     ):
-        raise ValueError("nvfp4_decode_tc requires SM120+ NVFP4 SiLU micro execution")
+        raise ValueError(
+            "nvfp4_decode_tc requires SM120+ NVFP4 micro execution with a supported activation"
+        )
     if config.csf_inline_scales and not _csf_inline_eligible(query, config):
         raise ValueError(
             "Inline scales require prepared compressed planes and a compatible native FP4 kernel"
@@ -1609,11 +1613,14 @@ class MoeNvfp4DecodeTcDirectPoolQuery:
     num_experts: int
     ids_dtype: str = "int32"
     weights_dtype: str = "float32"
+    activation: str = "silu"
     w13_layout: str = "w13"
     per_expert_a1: bool = True
     per_expert_a2: bool = True
     swiglu_limit: float | None = None
     swiglu_clamp_after_silu: bool = False
+    swiglu_alpha: float | None = None
+    swiglu_beta: float | None = None
     fast_math: bool = True
     csf_inline_scales: bool = False
 
@@ -1705,22 +1712,36 @@ def _validate_nvfp4_decode_tc_direct_pool_query(
             )
     if type(query.csf_inline_scales) is not bool:
         raise TypeError("NVFP4 decode TC direct-pool csf_inline_scales must be boolean")
-    from b12x.moe._shared.kernels.nvfp4_decode_tc import nvfp4_decode_tc_supported
+    from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+        _normalize_nvfp4_decode_tc_activation_params,
+        nvfp4_decode_tc_supported,
+    )
 
+    _normalize_nvfp4_decode_tc_activation_params(
+        activation=query.activation,
+        swiglu_limit=query.swiglu_limit,
+        swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
+        swiglu_alpha=query.swiglu_alpha,
+        swiglu_beta=query.swiglu_beta,
+    )
     if not nvfp4_decode_tc_supported(
         k=query.hidden_size,
         inter=query.intermediate_size,
         m=query.max_tokens,
         top_k=query.top_k,
-        activation="silu",
+        activation=query.activation,
         w13_layout=query.w13_layout,
         csf_inline_scales=query.csf_inline_scales,
+        swiglu_limit=query.swiglu_limit,
+        swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
+        swiglu_alpha=query.swiglu_alpha,
+        swiglu_beta=query.swiglu_beta,
     ):
         raise ValueError(
             "unsupported NVFP4 decode TC direct-pool geometry "
             f"(max_tokens={query.max_tokens}, hidden_size={query.hidden_size}, "
             f"intermediate_size={query.intermediate_size}, top_k={query.top_k}, "
-            f"w13_layout={query.w13_layout!r})"
+            f"activation={query.activation!r}, w13_layout={query.w13_layout!r})"
         )
 
 
@@ -1798,7 +1819,7 @@ NVFP4_DECODE_TC_DIRECT_POOL_TUNING = make_fixed_contract(
 )
 NVFP4_DECODE_TC_DIRECT_POOL_TUNING = replace(
     NVFP4_DECODE_TC_DIRECT_POOL_TUNING,
-    query_schema_version=23,
+    query_schema_version=24,
     validate_query=_validate_nvfp4_decode_tc_direct_pool_query,
 )
 
@@ -1825,7 +1846,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=85,
+    candidate_contract_version=86,
     knobs=(
         Knob(
             name="backend",

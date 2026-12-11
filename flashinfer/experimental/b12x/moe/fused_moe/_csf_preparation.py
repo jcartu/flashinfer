@@ -12,7 +12,31 @@ from b12x._lib.quant._csf_prepare import (
 )
 from b12x._lib.quant.nvfp4_csf import Nvfp4CsfDecoder
 from b12x.loader._csf_source import CsfSource, upload_csf_planes
+from b12x.moe._shared.kernels.activations import (
+    is_gated_moe_activation,
+    moe_activation_w1_rows,
+    normalize_w13_layout_for_activation,
+)
 from .weights import CsfBlockPlanes, Mxfp4CsfWeights, Nvfp4CsfWeights, PackedWeights
+
+
+def _swap_w13_fp4_halves_inplace(w1_fp4: torch.Tensor, *, n: int) -> None:
+    if not w1_fp4.is_contiguous():
+        raise ValueError("w31 FC1 normalization requires contiguous w1 storage")
+    w1_u8 = w1_fp4.view(torch.uint8)
+    if w1_u8.dim() != 3 or int(w1_u8.shape[1]) != 2 * n:
+        raise ValueError(
+            f"w31 FC1 weights must be [E, 2n, K bytes]; got {tuple(w1_u8.shape)} "
+            f"for n={n}"
+        )
+    experts = int(w1_u8.shape[0])
+    per_expert = int(w1_u8.shape[1]) * int(w1_u8.shape[2])
+    chunk = max(1, min(experts, (32 << 20) // max(1, per_expert)))
+    for e0 in range(0, experts, chunk):
+        sl = w1_u8[e0 : e0 + chunk]
+        tmp = sl[:, :n].clone()
+        sl[:, :n] = sl[:, n:]
+        sl[:, n:] = tmp
 
 
 def prepare_csf_block_weights(plan, weights, *, allocate=None):
@@ -44,8 +68,9 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
         else source.to(device)
         for source in (weights.w13_scales, weights.w2_scales)
     )
+    w1_rows = moe_activation_w1_rows(plan.activation.nonlinearity, n)
     for source, rows, columns in zip(
-        sources, (2 * n, h), (h // group_size, n // group_size), strict=True
+        sources, (w1_rows, h), (h // group_size, n // group_size), strict=True
     ):
         if not isinstance(source, CsfSource) or (
             source.num_experts,
@@ -72,7 +97,7 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
             .reshape(-1)[: e * rows * columns]
             .reshape(e, rows, columns)
             for buffer, rows, columns in zip(
-                buffers, (2 * n, h), (h // 32, n // 32), strict=True
+                buffers, (w1_rows, h), (h // 32, n // 32), strict=True
             )
         )
         unit = (torch.empty if allocate is None else allocate)(
@@ -86,12 +111,18 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
             w13_global_scales=unit,
             w2_global_scales=unit,
         )
+    effective_layout = normalize_w13_layout_for_activation(
+        plan.activation.nonlinearity,
+        plan.source.w13_layout.value,
+    )
     rotation = (
         0
-        if plan.activation.outer_scale == "token"
+        if (
+            plan.activation.outer_scale == "token"
+            or not is_gated_moe_activation(plan.activation.nonlinearity)
+        )
         else n
-        if plan.source.w13_layout.value
-        == ("w13" if mode is ActivationMode.A16 else "w31")
+        if effective_layout == ("w13" if mode is ActivationMode.A16 else "w31")
         else 0
     )
     initial_planes = None
@@ -218,6 +249,22 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
         )
     )
     decoder = Nvfp4CsfDecoder.prepare(*planes, *outputs)
+    already_flipped = bool(
+        plan.activation.a16_max_tokens
+        and is_gated_moe_activation(plan._impl.activation)
+        and plan.source.w13_layout.value == "w31"
+        and plan._impl.w13_layout == "w13"
+    )
+    w13_normalized = False
+    if nvfp4 and mode is ActivationMode.A4 and rotation:
+        if not already_flipped:
+            # CSF planes[0] was built with rotation=n (kernel-native [up; gate]
+            # order). Normalize w1_fp4 once here so runtime _get_weight_views
+            # never double-rotates expanded scales, mutates scratch_s1, or
+            # flips w1_fp4 a second time after release_scale_templates / rebind.
+            _swap_w13_fp4_halves_inplace(prepared._impl.w1_fp4, n=n)
+            decoder.decode_all(*outputs)
+        w13_normalized = True
     impl_plan = replace(prepared._impl.plan, csf_inline_scales=True)
     return replace(
         prepared,
@@ -229,6 +276,7 @@ def prepare_csf_block_weights(plan, weights, *, allocate=None):
             w1_blockscale=outputs[0],
             w2_blockscale=outputs[1],
             nvfp4_csf=decoder,
+            w13_normalized=w13_normalized,
         ),
     )
 
@@ -272,9 +320,10 @@ def prepare_online_csf_weights(plan, weights, scale_scratch, *, allocate=None):
         for t in (weights.w13_global_scales, weights.w2_global_scales)
     ):
         raise ValueError("MXFP4-CSF requires unit global weight scales")
+    w1_rows = moe_activation_w1_rows(plan.activation.nonlinearity, n)
     sources = []
     for scales, rows, columns in zip(
-        native, (2 * n, h), (h // group, n // group), strict=True
+        native, (w1_rows, h), (h // group, n // group), strict=True
     ):
         logical = (
             _unswizzle_block_scale_bytes(scales, rows, columns)

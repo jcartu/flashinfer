@@ -3486,6 +3486,7 @@ def test_nvfp4_decode_tc_csf_validation_cache_lifecycle() -> None:
         n=inter,
         num_experts=num_experts,
         device=torch.device("cpu"),
+        w1_rows=2 * inter,
     )
     assert (cache[0].first == other_snap) is False
     assert (cache[0] == other_entry) is False

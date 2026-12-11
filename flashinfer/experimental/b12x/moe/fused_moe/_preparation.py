@@ -1157,12 +1157,15 @@ def _nvfp4_decode_tc_launches(plan, caps):
             num_experts=plan.weight_E,
             ids_dtype=dtype,
             weights_dtype=torch.float32,
+            activation=plan.activation,
             # `_get_weight_views` normalizes gate-first (`w31`) storage into kernel-native `w13` order in place.
             w13_layout="w13",
             per_expert_a1=True,
             per_expert_a2=True,
             swiglu_limit=plan.swiglu_limit,
             swiglu_clamp_after_silu=plan.swiglu_clamp_after_silu,
+            swiglu_alpha=plan.swiglu_alpha,
+            swiglu_beta=plan.swiglu_beta,
             fast_math=bool(caps.w4a16_fast_math),
             use_slot_map=False,
             csf_inline_scales=bool(
@@ -1761,6 +1764,7 @@ class _CsfValidationCacheEntry:
     n: int
     num_experts: int
     device: torch.device
+    w1_rows: int
 
     def matches(self, other: _CsfValidationCacheEntry) -> bool:
         return (
@@ -1770,6 +1774,7 @@ class _CsfValidationCacheEntry:
             and self.n == other.n
             and self.num_experts == other.num_experts
             and self.device == other.device
+            and self.w1_rows == other.w1_rows
         )
 
 
@@ -1810,6 +1815,7 @@ def _validate_or_reuse_csf_inline_planes(
     n: int,
     num_experts: int,
     device: torch.device,
+    activation: str = "silu",
 ) -> bool:
     """Validate or reuse cached version-tracked CSF inline scale planes.
 
@@ -1823,11 +1829,13 @@ def _validate_or_reuse_csf_inline_planes(
     treated as proof of immutability; it validates cleanly outside capture and
     fails closed if bound fresh during capture.
     """
+    from b12x.moe._shared.kernels.activations import moe_activation_w1_rows
     from b12x.moe._shared.kernels.nvfp4_decode_tc import (
         _is_cuda_stream_capturing,
         validate_nvfp4_decode_tc_csf_plane,
     )
 
+    w1_rows = moe_activation_w1_rows(activation, int(n))
     cur1 = _csf_plane_snapshot(first_plane)
     cur2 = _csf_plane_snapshot(second_plane)
     entry = (
@@ -1838,6 +1846,7 @@ def _validate_or_reuse_csf_inline_planes(
             n=int(n),
             num_experts=int(num_experts),
             device=device,
+            w1_rows=w1_rows,
         )
         if cur1 is not None and cur2 is not None
         else None
@@ -1848,7 +1857,7 @@ def _validate_or_reuse_csf_inline_planes(
         return False
     validate_nvfp4_decode_tc_csf_plane(
         first_plane,
-        rows=2 * int(n),
+        rows=w1_rows,
         columns=int(k) // 16,
         num_experts=int(num_experts),
         device=device,
@@ -2118,6 +2127,7 @@ class _FusedMoeState:
                 n=int(binding.n),
                 num_experts=int(binding.weight_E),
                 device=binding.device,
+                activation=binding.experts.activation,
             ):
                 binding = replace(binding, csf_inline_scales_validated=True)
         if (
@@ -2785,6 +2795,7 @@ def plan(
                     n=int(lp.n),
                     num_experts=int(lp.weight_E),
                     device=lp.device,
+                    activation=execution_experts.activation,
                 )
             return _FusedMoeState(
                 experts,
@@ -3303,19 +3314,28 @@ class Nvfp4DecodeTcDirectPoolInvocation:
     num_experts: int
     ids_dtype: torch.dtype | str = torch.int32
     weights_dtype: torch.dtype | str = torch.float32
+    activation: str = "silu"
     w13_layout: str = "w13"
     per_expert_a1: bool = True
     per_expert_a2: bool = True
     swiglu_limit: float | None = None
     swiglu_clamp_after_silu: bool = False
+    swiglu_alpha: float | None = None
+    swiglu_beta: float | None = None
     fast_math: bool = True
     csf_inline_scales: bool = False
 
     def query(self) -> MoeNvfp4DecodeTcDirectPoolQuery:
-        lim = (
-            None
-            if (self.swiglu_limit is None or float(self.swiglu_limit) >= 1.0e30)
-            else float(self.swiglu_limit)
+        from b12x.moe._shared.kernels.nvfp4_decode_tc import (
+            _normalize_nvfp4_decode_tc_activation_params,
+        )
+
+        act, lim, alpha, beta = _normalize_nvfp4_decode_tc_activation_params(
+            activation=self.activation,
+            swiglu_limit=self.swiglu_limit,
+            swiglu_clamp_after_silu=self.swiglu_clamp_after_silu,
+            swiglu_alpha=self.swiglu_alpha,
+            swiglu_beta=self.swiglu_beta,
         )
         return MoeNvfp4DecodeTcDirectPoolQuery(
             max_tokens=int(self.max_tokens),
@@ -3325,11 +3345,14 @@ class Nvfp4DecodeTcDirectPoolInvocation:
             num_experts=int(self.num_experts),
             ids_dtype=_normalize_dtype_name(self.ids_dtype),
             weights_dtype=_normalize_dtype_name(self.weights_dtype),
+            activation=act,
             w13_layout=str(self.w13_layout),
             per_expert_a1=bool(self.per_expert_a1),
             per_expert_a2=bool(self.per_expert_a2),
             swiglu_limit=lim,
             swiglu_clamp_after_silu=bool(self.swiglu_clamp_after_silu),
+            swiglu_alpha=alpha if act == "swigluoai_uninterleave" else None,
+            swiglu_beta=beta if act == "swigluoai_uninterleave" else None,
             fast_math=bool(self.fast_math),
             csf_inline_scales=bool(self.csf_inline_scales),
         )
@@ -3427,9 +3450,12 @@ class _Nvfp4DecodeTcDirectPoolState:
             output=output,
             num_experts=query.num_experts,
             inter=query.intermediate_size,
+            activation=query.activation,
             w13_layout=query.w13_layout,
             swiglu_limit=query.swiglu_limit,
             swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
+            swiglu_alpha=query.swiglu_alpha,
+            swiglu_beta=query.swiglu_beta,
             fast_math=query.fast_math,
             off_w1=int(off_w1),
             off_w1s=eff_off_w1s,
@@ -3464,11 +3490,14 @@ def compile_nvfp4_decode_tc_direct_pool(query_payload, ordinal):
         num_experts=query.num_experts,
         ids_dtype=getattr(torch, query.ids_dtype),
         weights_dtype=getattr(torch, query.weights_dtype),
+        activation=query.activation,
         w13_layout=query.w13_layout,
         per_expert_a1=query.per_expert_a1,
         per_expert_a2=query.per_expert_a2,
         swiglu_limit=query.swiglu_limit,
         swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
+        swiglu_alpha=query.swiglu_alpha,
+        swiglu_beta=query.swiglu_beta,
         fast_math=query.fast_math,
         use_slot_map=True,
         csf_inline_scales=query.csf_inline_scales,
