@@ -131,7 +131,7 @@ class _PackedMath:
         self._wait_nanosleep_ns = _validate_wait_nanosleep_ns(wait_nanosleep_ns)
 
     @cute.jit
-    def _publish_bf16_words(self, address: Int64, words) -> None:
+    def _encode_bf16_words(self, words):
         encoded = cute.make_rmem_tensor((4,), Uint32)
         for word in cutlass.range_constexpr(4):
             value = words[word]
@@ -140,9 +140,18 @@ class _PackedMath:
                 | (Uint32((value & Uint32(0xFFFF)) == Uint32(0)) << Uint32(15))
                 | (Uint32((value & Uint32(0xFFFF0000)) == Uint32(0)) << Uint32(31))
             )
+        return encoded
+
+    @cute.jit
+    def _store_encoded_bf16_words(self, address: Int64, encoded) -> None:
         st_relaxed_sys_global_v4_u32(
             address, encoded[0], encoded[1], encoded[2], encoded[3]
         )
+
+    @cute.jit
+    def _publish_bf16_words(self, address: Int64, words) -> None:
+        encoded = self._encode_bf16_words(words)
+        self._store_encoded_bf16_words(address, encoded)
 
     @cute.jit
     def _receive_bf16_sum(
@@ -211,14 +220,7 @@ class _PackedMath:
             if cutlass.const_expr(self._wait_nanosleep_ns > 0):
                 if waiting:
                     nanosleep_u32(Uint32(self._wait_nanosleep_ns))
-        encoded_self = cute.make_rmem_tensor((4,), Uint32)
-        for word in cutlass.range_constexpr(4):
-            value = self_words[word]
-            encoded_self[word] = (
-                value
-                | (Uint32((value & Uint32(0xFFFF)) == Uint32(0)) << Uint32(15))
-                | (Uint32((value & Uint32(0xFFFF0000)) == Uint32(0)) << Uint32(31))
-            )
+        encoded_self = self._encode_bf16_words(self_words)
         for source_rank in cutlass.range_constexpr(self._world_size):
             if cutlass.const_expr(source_rank == self._rank):
                 self._accumulate_words(
@@ -755,6 +757,7 @@ class _OneshotLaunch(_PackedMath):
                     words = self._load_pack(
                         input_base, addend_base, Int64(publish_index) * Int64(16)
                     )
+                    encoded = self._encode_bf16_words(words)
                     for peer_index in cutlass.range_constexpr(1, self._world_size):
                         target = (self._rank + peer_index) % self._world_size
                         address = (
@@ -766,7 +769,7 @@ class _OneshotLaunch(_PackedMath):
                             )
                             * Int64(16)
                         )
-                        self._publish_bf16_words(address, words)
+                        self._store_encoded_bf16_words(address, encoded)
                     publish_index += stride
 
                 reduce_index = index
@@ -798,109 +801,114 @@ class _OneshotLaunch(_PackedMath):
                 if cutlass.const_expr(self._pdl):
                     cute.arch.griddepcontrol_launch_dependents()
             else:
-                # Rotated reduce-scatter + all-gather without self-staging:
-                # `slot_pack = (index + rot) % size_packs` keeps all CTAs active
-                # across all remote shards without 3-to-1 PCIe RX incast, and preserves
-                # identical per-thread pack ownership between publish and gather for aliases.
-                part = size_packs // Int32(self._world_size)
-                rot = Int64(self._rank) * Int64(part)
+                # Dense rotated reduce-scatter + all-gather without self-staging:
+                # Phase 1 and Phase 3 iterate densely over only the remote packs
+                # [own_end, size) then [0, own_start) with identical per-thread
+                # ownership (alias-safe for output == input or output == addend),
+                # while Phase 2 iterates densely over only [own_start, own_end).
+                part = Int64(size_packs // Int32(self._world_size))
                 size64 = Int64(size_packs)
-                publish_index = index
-                while publish_index < size_packs:
-                    slot_pack = Int64(publish_index) + rot
+                own_start = Int64(self._rank) * part
+                if cutlass.const_expr(self._rank == self._world_size - 1):
+                    own_end = size64
+                else:
+                    own_end = own_start + part
+                own_len = own_end - own_start
+                remote_packs = size64 - own_len
+                stride64 = Int64(stride)
+
+                publish_idx = Int64(index)
+                while publish_idx < remote_packs:
+                    slot_pack = own_end + publish_idx
                     if slot_pack >= size64:
                         slot_pack -= size64
                     owner = self._pack_owner(Int32(slot_pack), size_packs)
-                    if owner != Int32(self._rank):
-                        words = self._load_pack(
-                            input_base, addend_base, slot_pack * Int64(16)
+                    words = self._load_pack(
+                        input_base, addend_base, slot_pack * Int64(16)
+                    )
+                    address = (
+                        Int64(slot_table[owner])
+                        + plain_region_packs * Int64(16)
+                        + (Int64(self._rank) * plain_capacity_packs + slot_pack)
+                        * Int64(16)
+                    )
+                    self._publish_bf16_words(address, words)
+                    publish_idx += stride64
+
+                reduce_idx = Int64(index)
+                while reduce_idx < own_len:
+                    pack_idx = own_start + reduce_idx
+                    self_words = self._load_pack(
+                        input_base, addend_base, pack_idx * Int64(16)
+                    )
+                    accumulator = cute.make_rmem_tensor((8,), Float32)
+                    self._receive_bf16_remote_sum(
+                        local_base,
+                        plain_capacity_packs,
+                        pack_idx,
+                        self_words,
+                        accumulator,
+                    )
+                    result = cute.make_rmem_tensor((4,), Uint32)
+                    for word in cutlass.range_constexpr(4):
+                        result[word] = pack_f32x2_to_bf16x2(
+                            accumulator[word * 2], accumulator[word * 2 + 1]
                         )
-                        address = (
-                            Int64(slot_table[owner])
+                    st_global_v4_u32(
+                        output_base + pack_idx * Int64(16),
+                        result[0],
+                        result[1],
+                        result[2],
+                        result[3],
+                    )
+                    encoded = self._encode_bf16_words(result)
+                    for peer_index in cutlass.range_constexpr(1, self._world_size):
+                        target = (self._rank + peer_index) % self._world_size
+                        destination = (
+                            Int64(slot_table[target])
                             + plain_region_packs * Int64(16)
-                            + (Int64(self._rank) * plain_capacity_packs + slot_pack)
+                            + (Int64(self._rank) * plain_capacity_packs + pack_idx)
                             * Int64(16)
                         )
-                        self._publish_bf16_words(address, words)
-                    publish_index += stride
+                        self._store_encoded_bf16_words(destination, encoded)
+                    reduce_idx += stride64
 
-                reduce_index = index
-                while reduce_index < size_packs:
-                    owner = self._pack_owner(reduce_index, size_packs)
-                    if owner == Int32(self._rank):
-                        self_words = self._load_pack(
-                            input_base, addend_base, Int64(reduce_index) * Int64(16)
-                        )
-                        accumulator = cute.make_rmem_tensor((8,), Float32)
-                        self._receive_bf16_remote_sum(
-                            local_base,
-                            plain_capacity_packs,
-                            Int64(reduce_index),
-                            self_words,
-                            accumulator,
-                        )
-                        result = cute.make_rmem_tensor((4,), Uint32)
-                        for word in cutlass.range_constexpr(4):
-                            result[word] = pack_f32x2_to_bf16x2(
-                                accumulator[word * 2], accumulator[word * 2 + 1]
-                            )
-                        st_global_v4_u32(
-                            output_base + Int64(reduce_index) * Int64(16),
-                            result[0],
-                            result[1],
-                            result[2],
-                            result[3],
-                        )
-                        for peer_index in cutlass.range_constexpr(1, self._world_size):
-                            target = (self._rank + peer_index) % self._world_size
-                            destination = (
-                                Int64(slot_table[target])
-                                + plain_region_packs * Int64(16)
-                                + (
-                                    Int64(self._rank) * plain_capacity_packs
-                                    + Int64(reduce_index)
-                                )
-                                * Int64(16)
-                            )
-                            self._publish_bf16_words(destination, result)
-                    reduce_index += stride
-
-                # Input publication and gather use the same rotated pack mapping for aliases.
-                while index < size_packs:
-                    slot_pack = Int64(index) + rot
+                # Input publication and gather use the same dense remote mapping for aliases.
+                gather_idx = Int64(index)
+                while gather_idx < remote_packs:
+                    slot_pack = own_end + gather_idx
                     if slot_pack >= size64:
                         slot_pack -= size64
                     owner = self._pack_owner(Int32(slot_pack), size_packs)
-                    if owner != Int32(self._rank):
-                        address = local_base + (
-                            Int64(owner) * plain_capacity_packs + slot_pack
-                        ) * Int64(16)
-                        gathered = cute.make_rmem_tensor((4,), Uint32)
-                        waiting = cutlass.Boolean(True)
-                        while waiting:
-                            words = ld_relaxed_sys_global_v4_u32(address)
-                            waiting = cutlass.Boolean(False)
-                            for word in cutlass.range_constexpr(4):
-                                gathered[word] = words[word]
-                                waiting = (
-                                    waiting
-                                    | ((words[word] & Uint32(0xFFFF)) == Uint32(0))
-                                    | ((words[word] & Uint32(0xFFFF0000)) == Uint32(0))
-                                )
-                            if cutlass.const_expr(self._wait_nanosleep_ns > 0):
-                                if waiting:
-                                    nanosleep_u32(Uint32(self._wait_nanosleep_ns))
-                        st_global_v4_u32(
-                            output_base + slot_pack * Int64(16),
-                            gathered[0],
-                            gathered[1],
-                            gathered[2],
-                            gathered[3],
-                        )
-                        st_relaxed_sys_global_v4_u32(
-                            address, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-                        )
-                    index += stride
+                    address = local_base + (
+                        Int64(owner) * plain_capacity_packs + slot_pack
+                    ) * Int64(16)
+                    gathered = cute.make_rmem_tensor((4,), Uint32)
+                    waiting = cutlass.Boolean(True)
+                    while waiting:
+                        words = ld_relaxed_sys_global_v4_u32(address)
+                        waiting = cutlass.Boolean(False)
+                        for word in cutlass.range_constexpr(4):
+                            gathered[word] = words[word]
+                            waiting = (
+                                waiting
+                                | ((words[word] & Uint32(0xFFFF)) == Uint32(0))
+                                | ((words[word] & Uint32(0xFFFF0000)) == Uint32(0))
+                            )
+                        if cutlass.const_expr(self._wait_nanosleep_ns > 0):
+                            if waiting:
+                                nanosleep_u32(Uint32(self._wait_nanosleep_ns))
+                    st_global_v4_u32(
+                        output_base + slot_pack * Int64(16),
+                        gathered[0],
+                        gathered[1],
+                        gathered[2],
+                        gathered[3],
+                    )
+                    st_relaxed_sys_global_v4_u32(
+                        address, Uint32(0), Uint32(0), Uint32(0), Uint32(0)
+                    )
+                    gather_idx += stride64
                 if cutlass.const_expr(self._pdl):
                     cute.arch.griddepcontrol_launch_dependents()
         elif cutlass.const_expr(
@@ -1648,65 +1656,73 @@ class _OneshotLaunch(_PackedMath):
                 source_bytes - Int64(_MAX_BLOCKS * 16) + Int64(bidx) * Int64(16)
             )
 
-            # Publish every owned pack to every receiver before an aliased output is written.
+            # Rotated 1-to-1 peer publish avoids (W-1)-to-1 PCIe RX incast while
+            # publishing every owned pack before an aliased output is written.
             publish_index = index
             while publish_index < size_packs:
                 words = self._load_pack(
                     input_base, addend_base, Int64(publish_index) * Int64(16)
                 )
-                for destination in cutlass.range_constexpr(self._world_size):
-                    if cutlass.const_expr(destination != self._rank):
-                        source_slot = self._rank - int(self._rank > destination)
-                        address = (
-                            Int64(slot_table[destination])
-                            + plain_region_packs * Int64(16)
-                            + Int64(source_slot) * source_bytes
+                for peer_index in cutlass.range_constexpr(1, self._world_size):
+                    destination = (self._rank + peer_index) % self._world_size
+                    source_slot = self._rank - int(self._rank > destination)
+                    address = (
+                        Int64(slot_table[destination])
+                        + plain_region_packs * Int64(16)
+                        + Int64(source_slot) * source_bytes
+                    )
+                    if cutlass.const_expr(self._transport == "remote_push_simple"):
+                        st_relaxed_sys_global_v4_u32(
+                            address + Int64(publish_index) * Int64(16),
+                            words[0],
+                            words[1],
+                            words[2],
+                            words[3],
                         )
-                        if cutlass.const_expr(self._transport == "remote_push_simple"):
+                    else:
+                        for half in cutlass.range_constexpr(2):
                             st_relaxed_sys_global_v4_u32(
-                                address + Int64(publish_index) * Int64(16),
-                                words[0],
-                                words[1],
-                                words[2],
-                                words[3],
+                                address
+                                + (publish_index * Int64(2) + Int64(half)) * Int64(16),
+                                words[half * 2],
+                                expected,
+                                words[half * 2 + 1],
+                                expected,
                             )
-                        else:
-                            for half in cutlass.range_constexpr(2):
-                                st_relaxed_sys_global_v4_u32(
-                                    address
-                                    + (publish_index * Int64(2) + Int64(half))
-                                    * Int64(16),
-                                    words[half * 2],
-                                    expected,
-                                    words[half * 2 + 1],
-                                    expected,
-                                )
                 publish_index += stride
 
             if cutlass.const_expr(self._transport == "remote_push_simple"):
                 _fence_acq_rel_sys()
                 cute.arch.sync_threads()
                 if tidx == Int32(0):
-                    for destination in cutlass.range_constexpr(self._world_size):
-                        if cutlass.const_expr(destination != self._rank):
-                            source_slot = self._rank - int(self._rank > destination)
-                            address = (
-                                Int64(slot_table[destination])
-                                + plain_region_packs * Int64(16)
-                                + Int64(source_slot) * source_bytes
-                                + flag_offset
-                            )
-                            st_release_sys_global_v4_u32(
-                                address, expected, expected, expected, expected
-                            )
-                    for source in cutlass.range_constexpr(self._world_size):
-                        if cutlass.const_expr(source != self._rank):
-                            source_slot = source - int(source > self._rank)
-                            address = (
-                                local_base
-                                + Int64(source_slot) * source_bytes
-                                + flag_offset
-                            )
+                    for peer_index in cutlass.range_constexpr(1, self._world_size):
+                        destination = (self._rank + peer_index) % self._world_size
+                        source_slot = self._rank - int(self._rank > destination)
+                        address = (
+                            Int64(slot_table[destination])
+                            + plain_region_packs * Int64(16)
+                            + Int64(source_slot) * source_bytes
+                            + flag_offset
+                        )
+                        st_release_sys_global_v4_u32(
+                            address, expected, expected, expected, expected
+                        )
+                    for peer_index in cutlass.range_constexpr(1, self._world_size):
+                        source = (self._rank - peer_index) % self._world_size
+                        source_slot = source - int(source > self._rank)
+                        address = (
+                            local_base + Int64(source_slot) * source_bytes + flag_offset
+                        )
+                        flag = ld_relaxed_sys_global_v4_u32(address)
+                        waiting = (
+                            (flag[0] ^ expected)
+                            | (flag[1] ^ expected)
+                            | (flag[2] ^ expected)
+                            | (flag[3] ^ expected)
+                        )
+                        while waiting != Uint32(0):
+                            if cutlass.const_expr(self._wait_nanosleep_ns > 0):
+                                nanosleep_u32(Uint32(self._wait_nanosleep_ns))
                             flag = ld_relaxed_sys_global_v4_u32(address)
                             waiting = (
                                 (flag[0] ^ expected)
@@ -1714,17 +1730,7 @@ class _OneshotLaunch(_PackedMath):
                                 | (flag[2] ^ expected)
                                 | (flag[3] ^ expected)
                             )
-                            while waiting != Uint32(0):
-                                if cutlass.const_expr(self._wait_nanosleep_ns > 0):
-                                    nanosleep_u32(Uint32(self._wait_nanosleep_ns))
-                                flag = ld_relaxed_sys_global_v4_u32(address)
-                                waiting = (
-                                    (flag[0] ^ expected)
-                                    | (flag[1] ^ expected)
-                                    | (flag[2] ^ expected)
-                                    | (flag[3] ^ expected)
-                                )
-                            ld_acquire_sys_global_v4_u32(address)
+                        ld_acquire_sys_global_v4_u32(address)
                 cute.arch.sync_threads()
                 _fence_acquire_sys()
 
@@ -4183,7 +4189,7 @@ def _get_oneshot_launcher_cached(
         1,
         1,
         current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 12, cache_key),
+        compile_spec=KernelCompileSpec.from_key("comm.pcie.oneshot", 13, cache_key),
     )
 
     def run(

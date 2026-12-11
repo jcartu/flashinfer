@@ -270,13 +270,26 @@ def reference(operands, rank, transport, submode=None):
             "pull": "pull",
         }[submode]
     bulk = transport in ("bulk_push", "bulk_pull")
-    if transport not in ("remote_push_rsag", "twoshot", "bulk_push", "bulk_pull"):
-        total = operands[rank].float()
+    if not bulk and transport != "twoshot":
+        # Payload delivery may rotate, but these transports sum in source-rank order.
+        first = (
+            0
+            if transport
+            in (
+                "pull",
+                "remote_push_full",
+                "remote_push_rsag",
+                "remote_push_simple",
+                "remote_push_ll",
+            )
+            else rank
+        )
+        total = operands[first].float()
         for peer in range(1, world):
-            total += operands[(rank + peer) % world].float()
+            total += operands[(first + peer) % world].float()
         return total.to(operands.dtype)
     packs = elements // 8
-    part = -(-packs // world) if transport == "twoshot" or bulk else packs // world
+    part = -(-packs // world)
     result = torch.empty(elements, dtype=operands.dtype)
     for owner in range(world):
         begin = min(elements, owner * part * 8)
@@ -398,7 +411,6 @@ def main():
     ):
         raise ValueError("explicit TP2 transports require two ranks")
     manager = PCIeAllReduce.from_exchange_group(
-        joint=any(arm.startswith("joint-") for arm in arms),
         exchange_group=dist.group.WORLD,
         device=device,
         single_channel=True,
