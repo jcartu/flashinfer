@@ -19,7 +19,9 @@ from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_u32,
+    ld_global_nc_v4_u32,
     st_shared_u8,
+    st_shared_v4_u32,
 )
 
 FP32_MAX = 3.4028234663852886e38
@@ -286,45 +288,46 @@ def ld_global_nc_l2evict_v4_u32(
 @dsl_user_op
 def shfl_xor_f32(val: Float32, mask: int, *, loc=None, ip=None) -> Float32:
     return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Float32(val).ir_value(loc=loc, ip=ip)],
-            f"shfl.sync.bfly.b32 $0, $1, {int(mask)}, 0x1f, 0xffffffff;",
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
+        cute.arch.shuffle_sync_bfly(Float32(val), offset=int(mask), loc=loc, ip=ip)
     )
 
 
 @dsl_user_op
 def shfl_idx_f32(val: Float32, src_lane: int, *, loc=None, ip=None) -> Float32:
     return Float32(
-        llvm.inline_asm(
-            T.f32(),
-            [Float32(val).ir_value(loc=loc, ip=ip)],
-            f"shfl.sync.idx.b32 $0, $1, {int(src_lane)}, 0x1f, 0xffffffff;",
-            "=f,f",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
+        cute.arch.shuffle_sync(Float32(val), offset=int(src_lane), loc=loc, ip=ip)
     )
 
 
 @dsl_user_op
 def shfl_up_i32(val: Int32, delta: int, *, loc=None, ip=None) -> Int32:
     return Int32(
+        cute.arch.shuffle_sync_up(Int32(val), offset=int(delta), loc=loc, ip=ip)
+    )
+
+
+@dsl_user_op
+def shfl_xor_u32(val: Uint32, mask: int, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        cute.arch.shuffle_sync_bfly(Uint32(val), offset=int(mask), loc=loc, ip=ip)
+    )
+
+
+@dsl_user_op
+def shfl_idx_u32(val: Uint32, src_lane: Int32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        cute.arch.shuffle_sync(Uint32(val), offset=Int32(src_lane), loc=loc, ip=ip)
+    )
+
+
+@dsl_user_op
+def f32_as_u32(val: Float32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
         llvm.inline_asm(
             T.i32(),
-            [Int32(val).ir_value(loc=loc, ip=ip)],
-            f"shfl.sync.up.b32 $0, $1, {int(delta)}, 0x0, 0xffffffff;",
-            "=r,r",
+            [Float32(val).ir_value(loc=loc, ip=ip)],
+            "mov.b32 $0, $1;",
+            "=r,f",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -377,20 +380,50 @@ def expand_csf_slab_to_smem(
     slab_idx = expert * Int32(slabs) + slab
     slab_base_ptr = get_ptr_as_int64(mFixed, Int64(slab_idx) * Int64(slab_bytes))
 
-    # Each thread unpacks ceil(total_pairs / threads) nibble pairs -> 2 u8 scales.
-    iters: cutlass.Constexpr = (total_pairs + threads - 1) // threads
-    for it in cutlass.range_constexpr(iters):
-        idx = tid + Int32(it * threads)
-        if idx < Int32(total_pairs):
-            local_row = idx // Int32(half_cols)
-            pair_col = idx - local_row * Int32(half_cols)
-            base_u8 = ld_global_nc_u8(slab_base_ptr + Int64(local_row))
-            packed = ld_global_nc_u8(slab_base_ptr + Int64(16 + idx))
-            lo = (base_u8 + (packed & Uint32(0xF))) & Uint32(0xFF)
-            hi = (base_u8 + ((packed >> Uint32(4)) & Uint32(0xF))) & Uint32(0xFF)
-            dst_off = local_row * Int32(cols) + pair_col * Int32(2)
-            st_shared_u8(smem_scales_addr + dst_off, lo.to(Uint8))
-            st_shared_u8(smem_scales_addr + dst_off + Int32(1), hi.to(Uint8))
+    if const_expr(half_cols % 4 == 0):
+        # Vectorized decode: 1 u32 load (4 packed bytes) -> 8 u8 scales -> 2 u32 SMEM stores.
+        words_per_row: cutlass.Constexpr = half_cols // 4
+        total_words: cutlass.Constexpr = 16 * words_per_row
+        iters: cutlass.Constexpr = (total_words + threads - 1) // threads
+        for it in cutlass.range_constexpr(iters):
+            idx = tid + Int32(it * threads)
+            if idx < Int32(total_words):
+                local_row = idx // Int32(words_per_row)
+                word_col = idx - local_row * Int32(words_per_row)
+                base_u8 = ld_global_nc_u8(slab_base_ptr + Int64(local_row))
+                p_word = ld_global_nc_u32(
+                    slab_base_ptr
+                    + Int64(16)
+                    + Int64(local_row * half_cols + word_col * Int32(4))
+                )
+                b0 = (base_u8 + (p_word & Uint32(0xF))) & Uint32(0xFF)
+                b1 = (base_u8 + ((p_word >> Uint32(4)) & Uint32(0xF))) & Uint32(0xFF)
+                b2 = (base_u8 + ((p_word >> Uint32(8)) & Uint32(0xF))) & Uint32(0xFF)
+                b3 = (base_u8 + ((p_word >> Uint32(12)) & Uint32(0xF))) & Uint32(0xFF)
+                b4 = (base_u8 + ((p_word >> Uint32(16)) & Uint32(0xF))) & Uint32(0xFF)
+                b5 = (base_u8 + ((p_word >> Uint32(20)) & Uint32(0xF))) & Uint32(0xFF)
+                b6 = (base_u8 + ((p_word >> Uint32(24)) & Uint32(0xF))) & Uint32(0xFF)
+                b7 = (base_u8 + ((p_word >> Uint32(28)) & Uint32(0xF))) & Uint32(0xFF)
+                w0 = b0 | (b1 << Uint32(8)) | (b2 << Uint32(16)) | (b3 << Uint32(24))
+                w1 = b4 | (b5 << Uint32(8)) | (b6 << Uint32(16)) | (b7 << Uint32(24))
+                dst_off = local_row * Int32(cols) + word_col * Int32(8)
+                st_shared_u32(smem_scales_addr + dst_off, w0)
+                st_shared_u32(smem_scales_addr + dst_off + Int32(4), w1)
+    else:
+        # Scalar fallback when half_cols is not a multiple of 4.
+        iters: cutlass.Constexpr = (total_pairs + threads - 1) // threads
+        for it in cutlass.range_constexpr(iters):
+            idx = tid + Int32(it * threads)
+            if idx < Int32(total_pairs):
+                local_row = idx // Int32(half_cols)
+                pair_col = idx - local_row * Int32(half_cols)
+                base_u8 = ld_global_nc_u8(slab_base_ptr + Int64(local_row))
+                packed = ld_global_nc_u8(slab_base_ptr + Int64(16 + idx))
+                lo = (base_u8 + (packed & Uint32(0xF))) & Uint32(0xFF)
+                hi = (base_u8 + ((packed >> Uint32(4)) & Uint32(0xF))) & Uint32(0xFF)
+                dst_off = local_row * Int32(cols) + pair_col * Int32(2)
+                st_shared_u8(smem_scales_addr + dst_off, lo.to(Uint8))
+                st_shared_u8(smem_scales_addr + dst_off + Int32(1), hi.to(Uint8))
 
     cute.arch.barrier()
 
@@ -425,15 +458,24 @@ def load_dense_slab_to_smem(
     cols: cutlass.Constexpr,
 ):
     """Cooperatively load 16 rows x ``cols`` bytes of dense scales into SMEM."""
-    total_words: cutlass.Constexpr = (16 * cols) // 4
     base_off = (Int64(expert) * Int64(rows) + Int64(slab) * Int64(16)) * Int64(cols)
     base_ptr = get_ptr_as_int64(mScales, base_off)
-    iters: cutlass.Constexpr = (total_words + threads - 1) // threads
-    for it in cutlass.range_constexpr(iters):
-        w = tid + Int32(it * threads)
-        if w < Int32(total_words):
-            word = ld_global_nc_u32(base_ptr + Int64(w) * Int64(4))
-            st_shared_u32(smem_scales_addr + w * Int32(4), word)
+    if const_expr(cols % 2 == 0):
+        total_vecs: cutlass.Constexpr = (16 * cols) // 16
+        iters: cutlass.Constexpr = (total_vecs + threads - 1) // threads
+        for it in cutlass.range_constexpr(iters):
+            v = tid + Int32(it * threads)
+            if v < Int32(total_vecs):
+                w0, w1, w2, w3 = ld_global_nc_v4_u32(base_ptr + Int64(v) * Int64(16))
+                st_shared_v4_u32(smem_scales_addr + v * Int32(16), w0, w1, w2, w3)
+    else:
+        total_words: cutlass.Constexpr = (16 * cols) // 4
+        iters: cutlass.Constexpr = (total_words + threads - 1) // threads
+        for it in cutlass.range_constexpr(iters):
+            w = tid + Int32(it * threads)
+            if w < Int32(total_words):
+                word = ld_global_nc_u32(base_ptr + Int64(w) * Int64(4))
+                st_shared_u32(smem_scales_addr + w * Int32(4), word)
     cute.arch.barrier()
 
 

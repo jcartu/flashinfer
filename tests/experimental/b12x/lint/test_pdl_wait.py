@@ -64,6 +64,18 @@ INTERNAL_DISJOINT_STORE_BEFORE_WAIT_ALLOWLIST = frozenset(
             "MoEDynamicKernelBackend.kernel",
         ),
         (
+            "flashinfer/experimental/b12x/moe/situ_moe/_prefill.py",
+            "SituPrefillRouteClearKernel.kernel",
+        ),
+        (
+            "flashinfer/experimental/b12x/moe/situ_moe/_prefill.py",
+            "SituSmallPrefillBuildTasksKernel.kernel",
+        ),
+        (
+            "flashinfer/experimental/b12x/moe/situ_moe/_quant.py",
+            "SituSmallRoutePackKernel.kernel",
+        ),
+        (
             "flashinfer/experimental/b12x/sequence/mamba_ssd/_chunked.py",
             "_Chunked.grouped_cb",
         ),

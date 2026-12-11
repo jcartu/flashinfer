@@ -7,10 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import cutlass
-import cutlass.cute as cute
 import torch
-from cutlass.cute.runtime import from_dlpack, make_fake_tensor
 
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
@@ -24,7 +21,7 @@ from b12x._lib.scratch import (
     scratch_buffer_spec,
     scratch_tensor,
 )
-from b12x._lib.utils.device import current_cuda_stream
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
 from ._scales import (
@@ -42,32 +39,31 @@ from ._tuning import (
 )
 from .api import Binding, Caps
 
-_COMPILE_VERSION = 5
+_COMPILE_VERSION = 6
 
 _NVFP4_WEIGHT_DTYPES = tuple(
-    d
-    for d in (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None))
-    if d is not None
+    d for d in (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None)) if d is not None
 )
 _NVFP4_SCALE_DTYPES = tuple(
-    d
-    for d in (torch.uint8, getattr(torch, "float8_e4m3fn", None))
-    if d is not None
+    d for d in (torch.uint8, getattr(torch, "float8_e4m3fn", None)) if d is not None
 )
 _MXFP8_WEIGHT_DTYPES = tuple(
-    d
-    for d in (torch.uint8, getattr(torch, "float8_e4m3fn", None))
-    if d is not None
+    d for d in (torch.uint8, getattr(torch, "float8_e4m3fn", None)) if d is not None
 )
 
 
 def _fake_operand(dtype, rank: int, align: int):
+    import cutlass.cute as cute
+    from cutlass.cute.runtime import make_fake_tensor
+
     shape = tuple(cute.sym_int(32) for _ in range(rank))
     strides = tuple(1 if i == rank - 1 else cute.sym_int(64) for i in range(rank))
     return make_fake_tensor(dtype, shape, strides, assumed_align=align)
 
 
 def _kernel_operand(tensor: torch.Tensor, dtype, align: int):
+    from cutlass.cute.runtime import from_dlpack
+
     if not tensor.is_contiguous():
         raise ValueError(
             f"situ_moe operands must be contiguous, got shape={tuple(tensor.shape)}, stride={tensor.stride()}"
@@ -81,8 +77,27 @@ def _kernel_operand(tensor: torch.Tensor, dtype, align: int):
     return converted.mark_layout_dynamic(leading_dim=tensor.ndim - 1)
 
 
-def _compile_key(query: SituMoeQuery, config: SituMoeConfig) -> tuple:
-    fields = {**TUNING.encode_query(query), **config.to_dict()}
+def _situ_pdl_default(config: SituMoeConfig | None) -> bool:
+    if config is None:
+        return True
+    return bool(config.use_decode_kernel or config.prefill_tile_m <= 32)
+
+
+def _situ_pdl_enabled(
+    device: int | torch.device | str | None,
+    config: SituMoeConfig | None = None,
+) -> bool:
+    return sm120_consumer_pdl_enabled(
+        device,
+        env_var="B12X_SITU_MOE_PDL",
+        default=_situ_pdl_default(config),
+    )
+
+
+def _compile_key(
+    query: SituMoeQuery, config: SituMoeConfig, *, use_pdl: bool = False
+) -> tuple:
+    fields = {**TUNING.encode_query(query), **config.to_dict(), "use_pdl": int(use_pdl)}
     excluded = {"sm_count", "autotune_effort"}
     if config.use_decode_kernel:
         excluded.add("prefill_tile_m")
@@ -92,7 +107,11 @@ def _compile_key(query: SituMoeQuery, config: SituMoeConfig) -> tuple:
 
 
 @program_cache(scope="preparation")
-def compile_situ_moe(query_payload, config_payload, ordinal):
+def compile_situ_moe(query_payload, config_payload, ordinal, use_pdl: bool = False):
+    import cutlass
+
+    from b12x._lib.utils.device import current_cuda_stream
+
     from ._decode_mxfp8 import SituDecodeFC1MXFP8Kernel, SituDecodeFC2MXFP8Kernel
     from ._decode_nvfp4 import SituDecodeFC1NVFP4Kernel, SituDecodeFC2NVFP4Kernel
     from ._prefill import (
@@ -114,7 +133,9 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
     config = SituMoeConfig.from_config(FrozenMapping(config_payload))
     validate_query(query)
     validate_config(query, config)
-    key = _compile_key(query, config)
+    use_pdl = bool(use_pdl)
+    fc2_pdl = use_pdl and not config.fused_route_sum
+    key = _compile_key(query, config, use_pdl=use_pdl)
     programs = {}
     is_nvfp4 = query.weight_format == "nvfp4"
 
@@ -129,7 +150,9 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                 _fake_operand(cutlass.Float32, 1, 4),
             )
             programs["quant_fc1"] = b12x_compile(
-                SituInputQuantNVFP4Kernel(query.hidden),
+                SituInputQuantNVFP4Kernel(
+                    query.hidden, use_pdl=False, release_dependents=use_pdl
+                ),
                 *q1_args,
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
@@ -137,7 +160,9 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                 ),
             )
             programs["quant_fc2"] = b12x_compile(
-                SituInputQuantNVFP4Kernel(query.intermediate),
+                SituInputQuantNVFP4Kernel(
+                    query.intermediate, use_pdl=use_pdl, release_dependents=fc2_pdl
+                ),
                 *q1_args,
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
@@ -151,7 +176,9 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                 _fake_operand(cutlass.Uint8, 2, 8),
             )
             programs["quant_fc1"] = b12x_compile(
-                SituInputQuantMXFP8Kernel(query.hidden),
+                SituInputQuantMXFP8Kernel(
+                    query.hidden, use_pdl=False, release_dependents=use_pdl
+                ),
                 *q_args,
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
@@ -159,7 +186,9 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                 ),
             )
             programs["quant_fc2"] = b12x_compile(
-                SituInputQuantMXFP8Kernel(query.intermediate),
+                SituInputQuantMXFP8Kernel(
+                    query.intermediate, use_pdl=use_pdl, release_dependents=fc2_pdl
+                ),
                 *q_args,
                 stream,
                 compile_spec=KernelCompileSpec.from_key(
@@ -170,7 +199,9 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
         # 2. Route reduction (only needed when FC2 does not fuse scatter-add)
         if not config.fused_route_sum:
             programs["route_sum"] = b12x_compile(
-                SituRouteSumKernel(query.hidden, query.top_k, query.num_experts),
+                SituRouteSumKernel(
+                    query.hidden, query.top_k, query.num_experts, use_pdl=fc2_pdl
+                ),
                 _fake_operand(cutlass.BFloat16, 2, 16),
                 _fake_operand(cutlass.Int32, 1, 4),
                 _fake_operand(cutlass.BFloat16, 2, 16),
@@ -183,7 +214,12 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
         # 3. Route grouping + FC1/FC2 compute kernels
         if config.use_decode_kernel:
             programs["small_pack"] = b12x_compile(
-                SituSmallRoutePackKernel(query.num_experts, query.max_routes),
+                SituSmallRoutePackKernel(
+                    query.num_experts,
+                    query.max_routes,
+                    use_pdl=use_pdl,
+                    release_dependents=use_pdl,
+                ),
                 _fake_operand(cutlass.Int32, 1, 4),
                 _fake_operand(cutlass.Int32, 1, 4),
                 _fake_operand(cutlass.Int32, 1, 4),
@@ -218,6 +254,8 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                         top_k=query.top_k,
                         max_tokens=query.max_tokens,
                         has_csf=query.has_csf,
+                        use_pdl=use_pdl,
+                        release_dependents=use_pdl,
                     ),
                     *fc1_args,
                     stream,
@@ -246,6 +284,8 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                         num_experts=query.num_experts,
                         max_tokens=query.max_tokens,
                         has_csf=query.has_csf,
+                        use_pdl=fc2_pdl,
+                        release_dependents=fc2_pdl,
                     ),
                     *fc2_args,
                     stream,
@@ -272,6 +312,8 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                         num_experts=query.num_experts,
                         top_k=query.top_k,
                         max_tokens=query.max_tokens,
+                        use_pdl=use_pdl,
+                        release_dependents=use_pdl,
                     ),
                     *fc1_args,
                     stream,
@@ -295,6 +337,8 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                         intermediate=query.intermediate,
                         num_experts=query.num_experts,
                         max_tokens=query.max_tokens,
+                        use_pdl=fc2_pdl,
+                        release_dependents=fc2_pdl,
                     ),
                     *fc2_args,
                     stream,
@@ -308,7 +352,12 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
             if use_small_prefill_build_tasks(query.num_experts, query.max_routes):
                 programs["small_build_tasks"] = b12x_compile(
                     SituSmallPrefillBuildTasksKernel(
-                        query.num_experts, query.max_routes, bm, max_tasks
+                        query.num_experts,
+                        query.max_routes,
+                        bm,
+                        max_tasks,
+                        use_pdl=use_pdl,
+                        release_dependents=use_pdl,
                     ),
                     _fake_operand(cutlass.Int32, 1, 4),
                     _fake_operand(cutlass.Int32, 1, 4),
@@ -320,23 +369,39 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                     compile_spec=KernelCompileSpec.from_key(
                         "moe.situ_moe.small_build_tasks",
                         _COMPILE_VERSION,
-                        (query.num_experts, query.max_routes, bm, max_tasks),
+                        (
+                            query.num_experts,
+                            query.max_routes,
+                            bm,
+                            max_tasks,
+                            int(use_pdl),
+                        ),
                     ),
                 )
             else:
                 programs["route_clear"] = b12x_compile(
-                    SituPrefillRouteClearKernel(query.num_experts, max_tasks),
+                    SituPrefillRouteClearKernel(
+                        query.num_experts,
+                        max_tasks,
+                        use_pdl=use_pdl,
+                        release_dependents=use_pdl,
+                    ),
                     _fake_operand(cutlass.Int32, 1, 4),
                     _fake_operand(cutlass.Int32, 1, 4),
                     stream,
                     compile_spec=KernelCompileSpec.from_key(
                         "moe.situ_moe.route_clear",
                         _COMPILE_VERSION,
-                        (query.num_experts, max_tasks),
+                        (query.num_experts, max_tasks, int(use_pdl)),
                     ),
                 )
                 programs["route_pack"] = b12x_compile(
-                    SituPrefillRoutePackKernel(query.num_experts, query.max_routes),
+                    SituPrefillRoutePackKernel(
+                        query.num_experts,
+                        query.max_routes,
+                        use_pdl=use_pdl,
+                        release_dependents=use_pdl,
+                    ),
                     _fake_operand(cutlass.Int32, 1, 4),
                     _fake_operand(cutlass.Int32, 1, 4),
                     _fake_operand(cutlass.Int32, 2, 4),
@@ -345,11 +410,16 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                     compile_spec=KernelCompileSpec.from_key(
                         "moe.situ_moe.route_pack",
                         _COMPILE_VERSION,
-                        (query.num_experts, query.max_routes),
+                        (query.num_experts, query.max_routes, int(use_pdl)),
                     ),
                 )
                 programs["build_tasks"] = b12x_compile(
-                    SituPrefillBuildTasksKernel(query.num_experts, bm),
+                    SituPrefillBuildTasksKernel(
+                        query.num_experts,
+                        bm,
+                        use_pdl=use_pdl,
+                        release_dependents=use_pdl,
+                    ),
                     _fake_operand(cutlass.Int32, 1, 4),
                     _fake_operand(cutlass.Int32, 1, 4),
                     _fake_operand(cutlass.Int32, 1, 4),
@@ -357,7 +427,7 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                     compile_spec=KernelCompileSpec.from_key(
                         "moe.situ_moe.build_tasks",
                         _COMPILE_VERSION,
-                        (query.num_experts, bm),
+                        (query.num_experts, bm, int(use_pdl)),
                     ),
                 )
             if is_nvfp4:
@@ -386,6 +456,8 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                         is_fc1=True,
                         has_csf=query.has_csf,
                         tile_m=bm,
+                        use_pdl=use_pdl,
+                        release_dependents=use_pdl,
                     ),
                     *prefill_args,
                     stream,
@@ -403,6 +475,8 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                         has_csf=query.has_csf,
                         tile_m=bm,
                         fused_route_sum=config.fused_route_sum,
+                        use_pdl=fc2_pdl,
+                        release_dependents=fc2_pdl,
                     ),
                     *prefill_args,
                     stream,
@@ -431,6 +505,8 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                         top_k=query.top_k,
                         is_fc1=True,
                         tile_m=bm,
+                        use_pdl=use_pdl,
+                        release_dependents=use_pdl,
                     ),
                     *prefill_args,
                     stream,
@@ -447,6 +523,8 @@ def compile_situ_moe(query_payload, config_payload, ordinal):
                         is_fc1=False,
                         tile_m=bm,
                         fused_route_sum=config.fused_route_sum,
+                        use_pdl=fc2_pdl,
+                        release_dependents=fc2_pdl,
                     ),
                     *prefill_args,
                     stream,
@@ -618,6 +696,8 @@ class PreparedSituMoe:
         arena: torch.Tensor,
         sv: dict[str, torch.Tensor],
     ) -> tuple[_BoundOperands | None, tuple[torch.Tensor, ...]]:
+        import cutlass
+
         m = int(x.shape[0])
         if m == 0:
             return None, (arena,)
@@ -678,13 +758,9 @@ class PreparedSituMoe:
             op_s2 = _kernel_operand(s2_flat, cutlass.Uint8, 16)
             op_g13 = _kernel_operand(g13_flat, cutlass.Float32, 4)
             op_g2 = _kernel_operand(g2_flat, cutlass.Float32, 4)
-            exc1 = (
-                s13_exc if q.has_csf and s13_exc.numel() > 0 else self.dummy_u32
-            )
+            exc1 = s13_exc if q.has_csf and s13_exc.numel() > 0 else self.dummy_u32
             off1 = s13_slab_offsets if q.has_csf else self.dummy_i32
-            exc2 = (
-                s2_exc if q.has_csf and s2_exc.numel() > 0 else self.dummy_u32
-            )
+            exc2 = s2_exc if q.has_csf and s2_exc.numel() > 0 else self.dummy_u32
             off2 = s2_slab_offsets if q.has_csf else self.dummy_i32
             op_exc1 = _kernel_operand(exc1, cutlass.Uint32, 4)
             op_off1 = _kernel_operand(off1, cutlass.Int32, 4)
@@ -719,7 +795,13 @@ class PreparedSituMoe:
             op_act_exp = _kernel_operand(act_exp, cutlass.Int32, 4)
             op_act_cnt = _kernel_operand(act_cnt, cutlass.Int32, 4)
             op_act_rts = _kernel_operand(act_rts, cutlass.Int32, 4)
-            small_pack_ops = (op_ids, op_act_exp, op_act_cnt, op_act_rts, cutlass.Int32(r))
+            small_pack_ops = (
+                op_ids,
+                op_act_exp,
+                op_act_cnt,
+                op_act_rts,
+                cutlass.Int32(r),
+            )
 
             if is_nvfp4:
                 fc1_ops = (
@@ -916,7 +998,9 @@ class PreparedSituMoe:
             )
         _validate_packed_aligned("x", x, 16)
         _validate_packed_aligned("output", output, 16)
-        _check_tensor_device_dtype("ids", ids, device=self.device, dtypes=(torch.int32,))
+        _check_tensor_device_dtype(
+            "ids", ids, device=self.device, dtypes=(torch.int32,)
+        )
         _check_tensor_device_dtype(
             "weights", weights, device=self.device, dtypes=(torch.float32,)
         )
@@ -943,7 +1027,9 @@ class PreparedSituMoe:
             _validate_packed_aligned("w13", w13, 16)
             _validate_packed_aligned("w2", w2, 16)
             if g13 is None or g2 is None:
-                raise ValueError("nvfp4 situ_moe requires g13 and g2 global scale tensors")
+                raise ValueError(
+                    "nvfp4 situ_moe requires g13 and g2 global scale tensors"
+                )
             _check_tensor_device_dtype(
                 "g13", g13, device=self.device, dtypes=(torch.float32,)
             )
@@ -1029,9 +1115,7 @@ class PreparedSituMoe:
                 s2_tensor = s2
         else:
             if g13 is not None or g2 is not None:
-                raise ValueError(
-                    "mxfp8 situ_moe does not accept NVFP4 gain tensors"
-                )
+                raise ValueError("mxfp8 situ_moe does not accept NVFP4 gain tensors")
             _check_tensor_device_dtype(
                 "w13", w13, device=self.device, dtypes=_MXFP8_WEIGHT_DTYPES
             )
@@ -1084,6 +1168,9 @@ class PreparedSituMoe:
 
         arena = scratch_tensor(scratch, self._specs, owner="situ_moe")
         require_disjoint(output, (arena,), owner="situ_moe output")
+        require_disjoint(x, (arena,), owner="situ_moe x")
+        require_disjoint(ids, (arena,), owner="situ_moe ids")
+        require_disjoint(weights, (arena,), owner="situ_moe weights")
         views = _slice_scratch(arena, self._layout)
         ids_flat = ids.view(-1)
         weights_flat = weights.view(-1)
@@ -1131,6 +1218,8 @@ class PreparedSituMoe:
         ops: _BoundOperands | None = binding._operands
         if ops is None:
             return binding.output
+
+        from b12x._lib.utils.device import current_cuda_stream
 
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
@@ -1188,12 +1277,14 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
     validate_query(query)
 
     def jobs(config, detected):
+        use_pdl = _situ_pdl_enabled(torch.device("cuda", detected.ordinal), config)
         return (
             CompileJob.create(
                 "b12x.moe.situ_moe._preparation:compile_situ_moe",
                 TUNING.encode_query(query),
                 config.to_dict(),
                 CompileJob.DEVICE_ORDINAL,
+                use_pdl,
             ),
         )
 
@@ -1203,11 +1294,12 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
 
     def materialize(selection, detected):
         cfg = selection.config
+        dev = torch.device("cuda", detected.ordinal)
+        use_pdl = _situ_pdl_enabled(dev, cfg)
         programs = compile_situ_moe(
-            TUNING.encode_query(query), cfg.to_dict(), detected.ordinal
+            TUNING.encode_query(query), cfg.to_dict(), detected.ordinal, use_pdl
         )
         load_programs(programs)
-        dev = torch.device("cuda", detected.ordinal)
         state = PreparedSituMoe(
             query=query,
             config=cfg,

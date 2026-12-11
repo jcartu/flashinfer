@@ -8,13 +8,16 @@ Key design properties:
     ``(gate, up)`` pairs for FC1; 16 output channels for FC2).
   - When ``has_csf=True``, scales are decoded directly from ``fixed`` +
     pre-partitioned ``slab_exceptions`` into 1.15-2.30 KiB of shared memory
-    (zero HBM scratch write/read, zero extra kernel launches, half scale traffic).
-  - Weights are read ONCE from HBM per active expert and reused across all
+    (4x vectorized ``u32`` decode, zero HBM scratch, zero extra kernel launches).
+  - Weights are streamed ONCE from HBM per active expert and reused across all
     tokens routed to that expert (1..M) in registers, using coalesced 128B/64B
-    ``ld.global.nc.v2.u32`` loads and SM120 ``cvt.rn.f16x2.e2m1x2`` +
-    ``fma.rn.f16x2`` dot products.
+    ``ld.global.nc.v2.u32`` loads, 16-byte ``ld.shared.v4.u32`` / ``st.shared.v4.u32``
+    activation SMEM transfers (4x fewer SMEM ops), pre-converted FP32 activation
+    scales, and SM120 ``cvt.rn.f16x2.e2m1x2`` + ``fma.rn.f16x2`` dot products.
   - FC1 fuses interleaved ``(gate, up)`` SiTU activation + route-weight multiply
     in-warp and writes BF16 ``inter[route, I]`` directly (zero ``[R, 2*I]`` HBM).
+  - SM120 Programmatic Dependent Launch (PDL) overlaps FC2 slab/CSF setup with
+    ``quant_fc2`` and pipelines ``small_pack -> fc1 -> quant_fc2 -> fc2 -> route_sum``.
 """
 
 from __future__ import annotations
@@ -30,12 +33,18 @@ from b12x._lib.intrinsics.dot import fp4_dot8_sum
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_v2_u32,
+    ld_global_u8,
+    ld_global_v2_u32,
+    ld_shared_v4_u32,
     shared_ptr_to_u32,
+    st_shared_v4_u32,
+    u32_as_f32,
 )
 
 from ._math import (
     e4m3_byte_to_f32,
     expand_csf_slab_to_smem,
+    f32_as_u32,
     ld_shared_u8,
     load_dense_slab_to_smem,
     nvfp4_gain_ratio,
@@ -51,37 +60,29 @@ def _stage_nvfp4_act_to_f16x2_smem(
     mAQ: cute.Tensor,  # [M_act, K//2] u8
     mAS: cute.Tensor,  # [M_act, K//16] u8
     act_row: Int32,
-    smem_a_f16_addr: Int32,  # [K//2] u32 (each u32 = f16x2)
-    smem_as_f32_addr: Int32,  # [K//16] f32
+    smem_a_f16_addr: Int32,  # [K//2] u32 (each u32 = f16x2, 16B aligned)
+    smem_as_f32_addr: Int32,  # [K//16] f32 bits (u32)
     tid: Int32,
     threads: cutlass.Constexpr,
     k_dim: cutlass.Constexpr,
 ):
-    """Pre-decode one activation row's E2M1x2 -> f16x2 and E4M3 scales -> f32 into SMEM.
-
-    All 16 weight rows in the CTA then reuse these SMEM activations with zero
-    per-row activation decoding inside the K loop.
-    """
+    """Pre-decode one activation row's E2M1x2 -> f16x2 and E4M3 scales -> f32 into SMEM."""
     k_blocks: cutlass.Constexpr = k_dim // 16
     row_q_ptr = get_ptr_as_int64(mAQ, Int64(act_row) * Int64(k_dim // 2))
+    row_s_ptr = get_ptr_as_int64(mAS, Int64(act_row) * Int64(k_blocks))
     iters: cutlass.Constexpr = (k_blocks + threads - 1) // threads
     for it in cutlass.range_constexpr(iters):
         blk = tid + Int32(it * threads)
         if blk < Int32(k_blocks):
-            q_lo, q_hi = ld_global_nc_v2_u32(row_q_ptr + Int64(blk) * Int64(8))
+            q_lo, q_hi = ld_global_v2_u32(row_q_ptr + Int64(blk) * Int64(8))
             h0, h1, h2, h3 = fp4_decode_4bytes(q_lo)
             h4, h5, h6, h7 = fp4_decode_4bytes(q_hi)
             dst = smem_a_f16_addr + blk * Int32(32)
-            st_shared_u32(dst + Int32(0), h0)
-            st_shared_u32(dst + Int32(4), h1)
-            st_shared_u32(dst + Int32(8), h2)
-            st_shared_u32(dst + Int32(12), h3)
-            st_shared_u32(dst + Int32(16), h4)
-            st_shared_u32(dst + Int32(20), h5)
-            st_shared_u32(dst + Int32(24), h6)
-            st_shared_u32(dst + Int32(28), h7)
-            s_u8 = mAS[act_row, blk].to(Uint32)
-            st_shared_u32(smem_as_f32_addr + blk * Int32(4), s_u8)
+            st_shared_v4_u32(dst, h0, h1, h2, h3)
+            st_shared_v4_u32(dst + Int32(16), h4, h5, h6, h7)
+            s_u8 = Uint32(ld_global_u8(row_s_ptr + Int64(blk)))
+            sa_f = e4m3_byte_to_f32(s_u8)
+            st_shared_u32(smem_as_f32_addr + blk * Int32(4), f32_as_u32(sa_f))
 
 
 class SituDecodeFC1NVFP4Kernel:
@@ -100,6 +101,8 @@ class SituDecodeFC1NVFP4Kernel:
         top_k: int,
         max_tokens: int,
         has_csf: bool,
+        use_pdl: bool = False,
+        release_dependents: bool = False,
     ):
         if hidden % 256 != 0 or intermediate % 8 != 0 or (2 * intermediate) % 16 != 0:
             raise ValueError(
@@ -113,11 +116,13 @@ class SituDecodeFC1NVFP4Kernel:
         self.top_k = int(top_k)
         self.max_tokens = int(max_tokens)
         self.has_csf = bool(has_csf)
+        self.use_pdl = bool(use_pdl)
+        self.release_dependents = bool(release_dependents)
         self.k_blocks = self.hidden // 16
         self.k_iters = self.k_blocks // 16  # 16 lanes/row -> 128B coalesced line
         self.threads = 256
         self.act_f16_bytes_per_tok = self.hidden * 2  # K * 2B
-        self.act_scale_bytes_per_tok = self.k_blocks * 4  # stored as u32 E4M3 byte
+        self.act_scale_bytes_per_tok = self.k_blocks * 4  # stored as f32 bits
         (
             self.scale_padded,
             self.act_stride_bytes,
@@ -146,19 +151,19 @@ class SituDecodeFC1NVFP4Kernel:
     @cute.jit
     def __call__(
         self,
-        mAQ: cute.Tensor,  # [M, H//2] u8
-        mAS: cute.Tensor,  # [M, H//16] u8
-        mAOuter: cute.Tensor,  # [M] f32
-        mW13: cute.Tensor,  # flat u8 view of [E, 2*I, H//2]
-        mS13: cute.Tensor,  # flat u8 view of dense [E, 2*I, H//16] OR CSF fixed
-        mExc: cute.Tensor,  # [num_exc] u32
-        mSlabOffs: cute.Tensor,  # [E * num_slabs + 1] i32
-        mG13: cute.Tensor,  # [2 * E] f32
-        mWeights: cute.Tensor,  # [R] f32
-        mActiveExperts: cute.Tensor,  # [max_slots] i32
-        mActiveCounts: cute.Tensor,  # [max_slots] i32
-        mActiveRoutes: cute.Tensor,  # [max_slots, R] i32
-        mInter: cute.Tensor,  # [R, I] bf16
+        mAQ: cute.Tensor,
+        mAS: cute.Tensor,
+        mAOuter: cute.Tensor,
+        mW13: cute.Tensor,
+        mS13: cute.Tensor,
+        mExc: cute.Tensor,
+        mSlabOffs: cute.Tensor,
+        mG13: cute.Tensor,
+        mWeights: cute.Tensor,
+        mActiveExperts: cute.Tensor,
+        mActiveCounts: cute.Tensor,
+        mActiveRoutes: cute.Tensor,
+        mInter: cute.Tensor,
         stream: cuda.CUstream,
     ):
         max_slots = mActiveExperts.shape[0]
@@ -180,6 +185,7 @@ class SituDecodeFC1NVFP4Kernel:
             grid=(self.num_slabs, max_slots, 1),
             block=[self.threads, 1, 1],
             smem=self._get_shared_storage_cls().size_in_bytes(),
+            use_pdl=self.use_pdl,
             stream=stream,
         )
 
@@ -203,6 +209,10 @@ class SituDecodeFC1NVFP4Kernel:
         slab = Int32(cute.arch.block_idx()[0])
         slot = Int32(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
+
+        if const_expr(self.use_pdl):
+            cute.arch.griddepcontrol_wait()
+
         expert = mActiveExperts[slot]
         count = mActiveCounts[slot]
 
@@ -238,9 +248,9 @@ class SituDecodeFC1NVFP4Kernel:
                     self.k_blocks,
                 )
 
-            hw = tid // Int32(16)  # 0..15 (row within slab)
-            lane16 = tid % Int32(16)  # 0..15 (coalesced K-block lane)
-            warp = tid // Int32(32)  # 0..7 (interleaved (gate, up) pair)
+            hw = tid // Int32(16)
+            lane16 = tid % Int32(16)
+            warp = tid // Int32(32)
             lane = tid % Int32(32)
             row_in_expert = slab * Int32(16) + hw
             w_row_ptr = get_ptr_as_int64(
@@ -248,16 +258,15 @@ class SituDecodeFC1NVFP4Kernel:
                 (Int64(expert) * Int64(self.n_rows) + Int64(row_in_expert))
                 * Int64(self.hidden // 2),
             )
+            row_scales_base = scales_base + hw * Int32(self.k_blocks)
             g_ratio = nvfp4_gain_ratio(
                 mG13[expert], mG13[Int32(self.num_experts) + expert]
             )
 
-            # Process routed tokens for this expert in chunks of self.token_chunk (reusing weights in regs!).
             t_base = Int32(0)
             while t_base < count:
                 chunk_n = cutlass.min(count - t_base, Int32(self.token_chunk))
 
-                # Stage activations for this chunk into SMEM once.
                 for ci in cutlass.range_constexpr(self.token_chunk):
                     if Int32(ci) < chunk_n:
                         route_c = mActiveRoutes[slot, t_base + Int32(ci)]
@@ -281,44 +290,33 @@ class SituDecodeFC1NVFP4Kernel:
                 for ci in cutlass.range_constexpr(self.token_chunk):
                     acc[ci] = Float32(0.0)
 
-                # Single coalesced weight pass over HBM, reused across all chunk_n tokens.
                 for ki in cutlass.range_constexpr(self.k_iters):
                     g = Int32(ki * 16) + lane16
                     w_lo, w_hi = ld_global_nc_v2_u32(w_row_ptr + Int64(g) * Int64(8))
-                    sw_f = e4m3_byte_to_f32(
-                        ld_shared_u8(scales_base + hw * Int32(self.k_blocks) + g)
-                    )
+                    sw_f = e4m3_byte_to_f32(ld_shared_u8(row_scales_base + g))
 
                     for ci in cutlass.range_constexpr(self.token_chunk):
                         if Int32(ci) < chunk_n:
-                            a_src = (
-                                act_base
-                                + Int32(ci * self.act_stride_bytes)
-                                + g * Int32(32)
-                            )
-                            x0 = ld_shared_u32(a_src + Int32(0))
-                            x1 = ld_shared_u32(a_src + Int32(4))
-                            x2 = ld_shared_u32(a_src + Int32(8))
-                            x3 = ld_shared_u32(a_src + Int32(12))
-                            x4 = ld_shared_u32(a_src + Int32(16))
-                            x5 = ld_shared_u32(a_src + Int32(20))
-                            x6 = ld_shared_u32(a_src + Int32(24))
-                            x7 = ld_shared_u32(a_src + Int32(28))
-                            sa_u8 = ld_shared_u32(
-                                act_base
-                                + Int32(
-                                    ci * self.act_stride_bytes
-                                    + self.act_f16_bytes_per_tok
+                            c_base = act_base + Int32(ci * self.act_stride_bytes)
+                            a_src = c_base + g * Int32(32)
+                            x0, x1, x2, x3 = ld_shared_v4_u32(a_src)
+                            x4, x5, x6, x7 = ld_shared_v4_u32(a_src + Int32(16))
+                            sa_f = u32_as_f32(
+                                ld_shared_u32(
+                                    c_base
+                                    + Int32(self.act_f16_bytes_per_tok)
+                                    + g * Int32(4)
                                 )
-                                + g * Int32(4)
                             )
-                            sa_f = e4m3_byte_to_f32(sa_u8)
                             dot = fp4_dot8_sum(
                                 w_lo, w_hi, x0, x1, x2, x3, x4, x5, x6, x7
                             )
                             acc[ci] = acc[ci] + dot * (sa_f * sw_f)
 
-                # Half-warp butterfly reduce -> fused SiTU + route-weight -> store BF16 inter[route, col].
+                if const_expr(self.release_dependents):
+                    if t_base + Int32(self.token_chunk) >= count:
+                        cute.arch.griddepcontrol_launch_dependents()
+
                 out_col = slab * Int32(8) + warp
                 for ci in cutlass.range_constexpr(self.token_chunk):
                     if Int32(ci) < chunk_n:
@@ -330,7 +328,6 @@ class SituDecodeFC1NVFP4Kernel:
                         route_c = mActiveRoutes[slot, t_base + Int32(ci)]
                         tok_c = route_c // Int32(self.top_k)
                         scaled = val * (mAOuter[tok_c] * g_ratio)
-                        # Lanes 0..15 hold gate, lanes 16..31 hold up -> exchange to lane 0!
                         up_val = shfl_idx_f32(scaled, 16)
                         if lane == Int32(0):
                             rw = mWeights[route_c]
@@ -339,6 +336,8 @@ class SituDecodeFC1NVFP4Kernel:
 
                 cute.arch.barrier()
                 t_base = t_base + Int32(self.token_chunk)
+        elif const_expr(self.release_dependents):
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 class SituDecodeFC2NVFP4Kernel:
@@ -346,6 +345,8 @@ class SituDecodeFC2NVFP4Kernel:
 
     Grid ``(H // 16, max_slots, 1)``, block ``(128, 1, 1)`` (16 8-lane groups =
     1 exact 16-row CSF slab; 8 lanes/row x 9 blocks/lane = 72 blocks for I=1152).
+    When ``use_pdl=True``, the CSF/dense scale slab decode and pointer/gain setup
+    run before ``griddepcontrol_wait`` so they overlap with ``quant_fc2``.
     """
 
     def __init__(
@@ -356,6 +357,8 @@ class SituDecodeFC2NVFP4Kernel:
         num_experts: int,
         max_tokens: int,
         has_csf: bool,
+        use_pdl: bool = False,
+        release_dependents: bool = False,
     ):
         if hidden % 16 != 0 or intermediate % 128 != 0:
             raise ValueError(
@@ -367,6 +370,8 @@ class SituDecodeFC2NVFP4Kernel:
         self.num_experts = int(num_experts)
         self.max_tokens = int(max_tokens)
         self.has_csf = bool(has_csf)
+        self.use_pdl = bool(use_pdl)
+        self.release_dependents = bool(release_dependents)
         self.k_blocks = self.intermediate // 16
         self.k_iters = self.k_blocks // 8  # 8 lanes/row -> 64B coalesced line
         self.threads = 128
@@ -400,18 +405,18 @@ class SituDecodeFC2NVFP4Kernel:
     @cute.jit
     def __call__(
         self,
-        mAQ: cute.Tensor,  # [R, I//2] u8
-        mAS: cute.Tensor,  # [R, I//16] u8
-        mAOuter: cute.Tensor,  # [R] f32
-        mW2: cute.Tensor,  # flat u8 view of [E, H, I//2]
-        mS2: cute.Tensor,  # flat u8 view of dense [E, H, I//16] OR CSF fixed
-        mExc: cute.Tensor,  # [num_exc] u32
-        mSlabOffs: cute.Tensor,  # [E * num_slabs + 1] i32
-        mG2: cute.Tensor,  # [2 * E] f32
-        mActiveExperts: cute.Tensor,  # [max_slots] i32
-        mActiveCounts: cute.Tensor,  # [max_slots] i32
-        mActiveRoutes: cute.Tensor,  # [max_slots, R] i32
-        mRouteOut: cute.Tensor,  # [R, H] bf16
+        mAQ: cute.Tensor,
+        mAS: cute.Tensor,
+        mAOuter: cute.Tensor,
+        mW2: cute.Tensor,
+        mS2: cute.Tensor,
+        mExc: cute.Tensor,
+        mSlabOffs: cute.Tensor,
+        mG2: cute.Tensor,
+        mActiveExperts: cute.Tensor,
+        mActiveCounts: cute.Tensor,
+        mActiveRoutes: cute.Tensor,
+        mRouteOut: cute.Tensor,
         stream: cuda.CUstream,
     ):
         max_slots = mActiveExperts.shape[0]
@@ -432,6 +437,7 @@ class SituDecodeFC2NVFP4Kernel:
             grid=(self.num_slabs, max_slots, 1),
             block=[self.threads, 1, 1],
             smem=self._get_shared_storage_cls().size_in_bytes(),
+            use_pdl=self.use_pdl,
             stream=stream,
         )
 
@@ -454,6 +460,9 @@ class SituDecodeFC2NVFP4Kernel:
         slab = Int32(cute.arch.block_idx()[0])
         slot = Int32(cute.arch.block_idx()[1])
         tid = Int32(cute.arch.thread_idx()[0])
+
+        # Route metadata, weights, scales, and gains were ready prior to quant_fc2;
+        # overlap their setup and CSF slab expansion before waiting on quant_fc2.
         expert = mActiveExperts[slot]
         count = mActiveCounts[slot]
 
@@ -489,17 +498,21 @@ class SituDecodeFC2NVFP4Kernel:
                     self.k_blocks,
                 )
 
-            qw = tid // Int32(8)  # 0..15 (row within slab)
-            lane8 = tid % Int32(8)  # 0..7 (coalesced K-block lane)
+            qw = tid // Int32(8)
+            lane8 = tid % Int32(8)
             out_row = slab * Int32(16) + qw
             w_row_ptr = get_ptr_as_int64(
                 mW2,
                 (Int64(expert) * Int64(self.hidden) + Int64(out_row))
                 * Int64(self.intermediate // 2),
             )
+            row_scales_base = scales_base + qw * Int32(self.k_blocks)
             g_ratio = nvfp4_gain_ratio(
                 mG2[expert], mG2[Int32(self.num_experts) + expert]
             )
+
+            if const_expr(self.use_pdl):
+                cute.arch.griddepcontrol_wait()
 
             t_base = Int32(0)
             while t_base < count:
@@ -530,38 +543,29 @@ class SituDecodeFC2NVFP4Kernel:
                 for ki in cutlass.range_constexpr(self.k_iters):
                     g = Int32(ki * 8) + lane8
                     w_lo, w_hi = ld_global_nc_v2_u32(w_row_ptr + Int64(g) * Int64(8))
-                    sw_f = e4m3_byte_to_f32(
-                        ld_shared_u8(scales_base + qw * Int32(self.k_blocks) + g)
-                    )
+                    sw_f = e4m3_byte_to_f32(ld_shared_u8(row_scales_base + g))
 
                     for ci in cutlass.range_constexpr(self.token_chunk):
                         if Int32(ci) < chunk_n:
-                            a_src = (
-                                act_base
-                                + Int32(ci * self.act_stride_bytes)
-                                + g * Int32(32)
-                            )
-                            x0 = ld_shared_u32(a_src + Int32(0))
-                            x1 = ld_shared_u32(a_src + Int32(4))
-                            x2 = ld_shared_u32(a_src + Int32(8))
-                            x3 = ld_shared_u32(a_src + Int32(12))
-                            x4 = ld_shared_u32(a_src + Int32(16))
-                            x5 = ld_shared_u32(a_src + Int32(20))
-                            x6 = ld_shared_u32(a_src + Int32(24))
-                            x7 = ld_shared_u32(a_src + Int32(28))
-                            sa_u8 = ld_shared_u32(
-                                act_base
-                                + Int32(
-                                    ci * self.act_stride_bytes
-                                    + self.act_f16_bytes_per_tok
+                            c_base = act_base + Int32(ci * self.act_stride_bytes)
+                            a_src = c_base + g * Int32(32)
+                            x0, x1, x2, x3 = ld_shared_v4_u32(a_src)
+                            x4, x5, x6, x7 = ld_shared_v4_u32(a_src + Int32(16))
+                            sa_f = u32_as_f32(
+                                ld_shared_u32(
+                                    c_base
+                                    + Int32(self.act_f16_bytes_per_tok)
+                                    + g * Int32(4)
                                 )
-                                + g * Int32(4)
                             )
-                            sa_f = e4m3_byte_to_f32(sa_u8)
                             dot = fp4_dot8_sum(
                                 w_lo, w_hi, x0, x1, x2, x3, x4, x5, x6, x7
                             )
                             acc[ci] = acc[ci] + dot * (sa_f * sw_f)
+
+                if const_expr(self.release_dependents):
+                    if t_base + Int32(self.token_chunk) >= count:
+                        cute.arch.griddepcontrol_launch_dependents()
 
                 for ci in cutlass.range_constexpr(self.token_chunk):
                     if Int32(ci) < chunk_n:
@@ -576,3 +580,5 @@ class SituDecodeFC2NVFP4Kernel:
 
                 cute.arch.barrier()
                 t_base = t_base + Int32(self.token_chunk)
+        elif const_expr(self.release_dependents):
+            cute.arch.griddepcontrol_launch_dependents()

@@ -3,20 +3,20 @@
 
 """Reproducible SM120/SM121 CUDA-graph microbenchmark harness for ``b12x.moe.situ_moe``.
 
-Usage (RTX 5090 on GPU 1):
-    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \\
+Usage:
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 \
     python benchmarks/experimental/b12x/benchmark_situ_moe.py
 
-Times multi-replay CUDA graphs (default 40 replays/graph for M <= 64 -> 0.051 us
-CUDA-event tick resolution, avoiding 2.048 us single-replay quantization) with
-cold L2 cache flush before each timed graph launch, reports exact selected kernel
-path and tile height (BM), measures resident GPU VRAM for dense vs inline CSF
-NVFP4 scales, and benchmarks the parallel small-prefill route packer directly.
+Times multi-replay CUDA graphs (40 replays/graph for M <= 16, 20 for M <= 64,
+10 for M <= 1024, 5 for M > 1024) with a 64 MiB cold-L2 flush before each timed
+graph launch, covering NVFP4 inline CSF, NVFP4 dense, and MXFP8 across
+M in {1..1024} and routing regimes (uniform, skewed32, hot16, same8).
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import statistics
 import subprocess
 import sys
@@ -25,6 +25,8 @@ import torch
 
 from b12x._lib.quant.csf_encode import encode_csf_source
 from b12x.moe import situ_moe
+from b12x.moe.situ_moe._preparation import _COMPILE_VERSION, _situ_pdl_enabled
+from b12x.moe.situ_moe._tuning import SituMoeConfig
 from b12x.preparation import PreparationSession, PreparedCall
 from b12x.preparation.types import require_prepared
 
@@ -48,18 +50,29 @@ def _make_routing(
         )
     elif mode == "skewed32":
         ids = torch.stack(
-            [torch.randperm(min(32, num_experts), generator=gen)[:top_k] for _ in range(m)]
+            [
+                torch.randperm(min(32, num_experts), generator=gen)[:top_k]
+                for _ in range(m)
+            ]
         )
     elif mode == "hot16":
         ids = torch.stack(
-            [torch.randperm(min(16, num_experts), generator=gen)[:top_k] for _ in range(m)]
+            [
+                torch.randperm(min(16, num_experts), generator=gen)[:top_k]
+                for _ in range(m)
+            ]
         )
     elif mode == "same8":
-        ids = torch.arange(top_k, dtype=torch.int64).unsqueeze(0).expand(m, top_k).clone()
+        ids = (
+            torch.arange(top_k, dtype=torch.int64).unsqueeze(0).expand(m, top_k).clone()
+        )
     else:
         raise ValueError(f"unknown routing mode {mode!r}")
     weights = torch.softmax(torch.randn((m, top_k), generator=gen), dim=-1)
-    return ids.to(torch.int32).to(device).contiguous(), weights.to(torch.float32).to(device).contiguous()
+    return (
+        ids.to(torch.int32).to(device).contiguous(),
+        weights.to(torch.float32).to(device).contiguous(),
+    )
 
 
 def _time_cuda_graph(
@@ -105,8 +118,12 @@ def _measure_csf_vram(e: int, h: int, inter: int, device: torch.device) -> None:
     gen = torch.Generator(device="cpu").manual_seed(1234)
     base = torch.cuda.memory_allocated(device)
 
-    s13_f = (0.25 + 0.15 * torch.rand((e, 2 * inter, h // 16), generator=gen)).to(torch.float8_e4m3fn)
-    s2_f = (0.25 + 0.15 * torch.rand((e, h, inter // 16), generator=gen)).to(torch.float8_e4m3fn)
+    s13_f = (0.25 + 0.15 * torch.rand((e, 2 * inter, h // 16), generator=gen)).to(
+        torch.float8_e4m3fn
+    )
+    s2_f = (0.25 + 0.15 * torch.rand((e, h, inter // 16), generator=gen)).to(
+        torch.float8_e4m3fn
+    )
     s13_f[:, ::17, ::19] = torch.tensor(12.0, dtype=torch.float8_e4m3fn)
     s2_f[:, ::13, ::11] = torch.tensor(16.0, dtype=torch.float8_e4m3fn)
     s13 = s13_f.view(torch.uint8).to(device).contiguous()
@@ -130,9 +147,15 @@ def _measure_csf_vram(e: int, h: int, inter: int, device: torch.device) -> None:
     torch.cuda.empty_cache()
 
 
-def _bench_small_task_builder(e: int, device: torch.device, l2_flush_buf: torch.Tensor) -> None:
+def _bench_small_task_builder(
+    e: int, device: torch.device, l2_flush_buf: torch.Tensor
+) -> None:
     import cutlass
-    from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
+    from b12x._lib.compiler import (
+        KernelCompileSpec,
+        compile as b12x_compile,
+        run_compiled,
+    )
     from b12x._lib.utils.device import current_cuda_stream
     from b12x.moe.situ_moe._prefill import SituSmallPrefillBuildTasksKernel
     from b12x.moe.situ_moe._preparation import _fake_operand, _kernel_operand
@@ -157,7 +180,9 @@ def _bench_small_task_builder(e: int, device: torch.device, l2_flush_buf: torch.
             cutlass.Int32(r),
             stream,
             compile_spec=KernelCompileSpec.from_key(
-                "moe.situ_moe.bench_small_build_tasks", 5, (e, r, bm, max_tasks)
+                "moe.situ_moe.bench_small_build_tasks",
+                _COMPILE_VERSION,
+                (e, r, bm, max_tasks),
             ),
         )
         ops = (
@@ -178,6 +203,41 @@ def _bench_small_task_builder(e: int, device: torch.device, l2_flush_buf: torch.
         print(f"  R={r:3d}: {us:6.2f} us/launch (100 replays/graph)")
 
 
+def _default_cases(
+    *, skip_prefill: bool, include_4096: bool
+) -> tuple[list[tuple[int, str]], list[tuple[int, str]]]:
+    nvfp4_cases = [
+        (1, "uniform"),
+        (1, "skewed32"),
+        (2, "skewed32"),
+        (4, "uniform"),
+        (8, "hot16"),
+        (16, "hot16"),
+        (16, "same8"),
+    ]
+    mxfp8_cases = [
+        (1, "uniform"),
+        (2, "uniform"),
+        (4, "skewed32"),
+        (8, "hot16"),
+        (16, "same8"),
+    ]
+    if not skip_prefill:
+        prefill = [
+            (32, "uniform"),
+            (64, "skewed32"),
+            (128, "hot16"),
+            (256, "uniform"),
+            (512, "uniform"),
+            (1024, "uniform"),
+        ]
+        if include_4096:
+            prefill.append((4096, "uniform"))
+        nvfp4_cases.extend(prefill)
+        mxfp8_cases.extend(prefill)
+    return nvfp4_cases, mxfp8_cases
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hidden", type=int, default=2304)
@@ -187,60 +247,93 @@ def main() -> int:
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--iters", type=int, default=11)
     parser.add_argument("--skip-prefill", action="store_true")
+    parser.add_argument("--include-4096", action="store_true")
+    parser.add_argument("--skip-vram", action="store_true")
+    parser.add_argument("--skip-task-builder", action="store_true")
     args = parser.parse_args()
 
     device = torch.device("cuda")
     gpu_name = torch.cuda.get_device_name(device)
-    print(f"GPU: {gpu_name} | HEAD: {_git_head()} | E={args.num_experts}, H={args.hidden}, I={args.intermediate}, top_k={args.top_k}")
+    pdl_decode = _situ_pdl_enabled(device, SituMoeConfig(use_decode_kernel=True))
+    pdl_bm64 = _situ_pdl_enabled(
+        device, SituMoeConfig(use_decode_kernel=False, prefill_tile_m=64)
+    )
+    print(
+        f"GPU: {gpu_name} | HEAD: {_git_head()} | PDL: decode/BM<=32={pdl_decode}, BM>=64={pdl_bm64} "
+        f"(B12X_SITU_MOE_PDL={os.environ.get('B12X_SITU_MOE_PDL', 'default')}) | "
+        f"E={args.num_experts}, H={args.hidden}, I={args.intermediate}, top_k={args.top_k}"
+    )
     l2_flush_buf = torch.empty((64 * 1024 * 1024,), dtype=torch.uint8, device=device)
 
-    _measure_csf_vram(args.num_experts, args.hidden, args.intermediate, device)
-    _bench_small_task_builder(args.num_experts, device, l2_flush_buf)
+    if not args.skip_vram:
+        _measure_csf_vram(args.num_experts, args.hidden, args.intermediate, device)
+    if not args.skip_task_builder:
+        _bench_small_task_builder(args.num_experts, device, l2_flush_buf)
 
     e, h, inter, top_k = args.num_experts, args.hidden, args.intermediate, args.top_k
+    nvfp4_cases, mxfp8_cases = _default_cases(
+        skip_prefill=args.skip_prefill, include_4096=args.include_4096
+    )
 
-    # 1. NVFP4 inline CSF (+ dense comparison)
+    # 1. NVFP4 inline CSF vs dense
     gen = torch.Generator(device="cpu").manual_seed(1234)
-    w13_n = torch.randint(0, 256, (e, 2 * inter, h // 2), dtype=torch.uint8, generator=gen).to(device)
-    w2_n = torch.randint(0, 256, (e, h, inter // 2), dtype=torch.uint8, generator=gen).to(device)
-    s13_f = (0.25 + 0.15 * torch.rand((e, 2 * inter, h // 16), generator=gen)).to(torch.float8_e4m3fn)
-    s2_f = (0.25 + 0.15 * torch.rand((e, h, inter // 16), generator=gen)).to(torch.float8_e4m3fn)
+    w13_n = torch.randint(
+        0, 256, (e, 2 * inter, h // 2), dtype=torch.uint8, generator=gen
+    ).to(device)
+    w2_n = torch.randint(
+        0, 256, (e, h, inter // 2), dtype=torch.uint8, generator=gen
+    ).to(device)
+    s13_f = (0.25 + 0.15 * torch.rand((e, 2 * inter, h // 16), generator=gen)).to(
+        torch.float8_e4m3fn
+    )
+    s2_f = (0.25 + 0.15 * torch.rand((e, h, inter // 16), generator=gen)).to(
+        torch.float8_e4m3fn
+    )
     s13_f[:, ::17, ::19] = torch.tensor(12.0, dtype=torch.float8_e4m3fn)
     s2_f[:, ::13, ::11] = torch.tensor(16.0, dtype=torch.float8_e4m3fn)
     s13_n = s13_f.view(torch.uint8).to(device).contiguous()
     s2_n = s2_f.view(torch.uint8).to(device).contiguous()
-    prep13_csf = situ_moe.prepare_csf_scales(encode_csf_source(s13_n, quantization="nvfp4"))
-    prep2_csf = situ_moe.prepare_csf_scales(encode_csf_source(s2_n, quantization="nvfp4"))
+    prep13_csf = situ_moe.prepare_csf_scales(
+        encode_csf_source(s13_n, quantization="nvfp4")
+    )
+    prep2_csf = situ_moe.prepare_csf_scales(
+        encode_csf_source(s2_n, quantization="nvfp4")
+    )
     g13_n = torch.cat([torch.full((e,), 0.08), torch.full((e,), 1.0)]).to(device)
     g2_n = torch.cat([torch.full((e,), 0.08), torch.full((e,), 1.0)]).to(device)
 
-    nvfp4_cases = [
-        (1, "uniform"),
-        (1, "skewed32"),
-        (2, "skewed32"),
-        (4, "uniform"),
-        (8, "hot16"),
-        (16, "hot16"),
-    ]
-    if not args.skip_prefill:
-        nvfp4_cases.extend([(1024, "uniform"), (4096, "uniform")])
-
-    print("\n--- NVFP4 inline CSF vs dense (multi-replay CUDA graph, median us) ---")
-    print(f"{'M':>5s} {'Routing':>10s} {'Path':>14s} {'CSF (us)':>10s} {'Dense (us)':>12s} {'CSF/Dense':>10s}")
+    print(
+        "\n--- NVFP4 inline CSF vs dense (multi-replay CUDA graph, single pre-graph L2 flush, median us) ---"
+    )
+    print(
+        f"{'M':>5s} {'Routing':>10s} {'Path':>14s} {'CSF (us)':>10s} {'Dense (us)':>12s} {'CSF/Dense':>10s}"
+    )
     for m, routing in nvfp4_cases:
-        x = (torch.randn((m, h), dtype=torch.bfloat16, device=device) * 0.5)
+        x = torch.randn((m, h), dtype=torch.bfloat16, device=device) * 0.5
         ids, weights = _make_routing(m, top_k, e, routing, device)
         out = torch.empty_like(x)
-        reps = 40 if m <= 16 else (10 if m <= 1024 else 5)
+        reps = 40 if m <= 16 else (20 if m <= 64 else (10 if m <= 1024 else 5))
 
         caps_c = situ_moe.Caps(
-            device=device, weight_format="nvfp4", hidden=h, intermediate=inter,
-            num_experts=e, top_k=top_k, max_tokens=m, has_csf=True,
+            device=device,
+            weight_format="nvfp4",
+            hidden=h,
+            intermediate=inter,
+            num_experts=e,
+            top_k=top_k,
+            max_tokens=m,
+            has_csf=True,
         )
         plan_c = situ_moe.plan(caps_c)
         caps_d = situ_moe.Caps(
-            device=device, weight_format="nvfp4", hidden=h, intermediate=inter,
-            num_experts=e, top_k=top_k, max_tokens=m, has_csf=False,
+            device=device,
+            weight_format="nvfp4",
+            hidden=h,
+            intermediate=inter,
+            num_experts=e,
+            top_k=top_k,
+            max_tokens=m,
+            has_csf=False,
         )
         plan_d = situ_moe.plan(caps_d)
         with PreparationSession(device=device) as session:
@@ -257,64 +350,122 @@ def main() -> int:
                 )
             )
             cfg = require_prepared(plan_c, "moe.situ_moe").config
-            path_str = "SIMT decode" if cfg.use_decode_kernel else f"TC BM={cfg.prefill_tile_m}"
-            sc_c = [torch.empty(s.shape, dtype=s.dtype, device=s.device) for s in plan_c.scratch_specs()]
+            path_str = (
+                "SIMT decode"
+                if cfg.use_decode_kernel
+                else f"TC BM={cfg.prefill_tile_m}"
+            )
+            sc_c = [
+                torch.empty(s.shape, dtype=s.dtype, device=s.device)
+                for s in plan_c.scratch_specs()
+            ]
             b_c = situ_moe.bind(
-                plan_c, scratch=sc_c, x=x, ids=ids, weights=weights,
-                w13=w13_n, s13=prep13_csf, w2=w2_n, s2=prep2_csf, output=out, g13=g13_n, g2=g2_n,
+                plan_c,
+                scratch=sc_c,
+                x=x,
+                ids=ids,
+                weights=weights,
+                w13=w13_n,
+                s13=prep13_csf,
+                w2=w2_n,
+                s2=prep2_csf,
+                output=out,
+                g13=g13_n,
+                g2=g2_n,
             )
             us_c = _time_cuda_graph(
                 lambda: situ_moe.run(b_c),
-                graph_reps=reps, warmup=args.warmup, iters=args.iters, l2_flush_buf=l2_flush_buf,
+                graph_reps=reps,
+                warmup=args.warmup,
+                iters=args.iters,
+                l2_flush_buf=l2_flush_buf,
             )
 
-            sc_d = [torch.empty(s.shape, dtype=s.dtype, device=s.device) for s in plan_d.scratch_specs()]
+            sc_d = [
+                torch.empty(s.shape, dtype=s.dtype, device=s.device)
+                for s in plan_d.scratch_specs()
+            ]
             b_d = situ_moe.bind(
-                plan_d, scratch=sc_d, x=x, ids=ids, weights=weights,
-                w13=w13_n, s13=s13_n, w2=w2_n, s2=s2_n, output=out, g13=g13_n, g2=g2_n,
+                plan_d,
+                scratch=sc_d,
+                x=x,
+                ids=ids,
+                weights=weights,
+                w13=w13_n,
+                s13=s13_n,
+                w2=w2_n,
+                s2=s2_n,
+                output=out,
+                g13=g13_n,
+                g2=g2_n,
             )
             us_d = _time_cuda_graph(
                 lambda: situ_moe.run(b_d),
-                graph_reps=reps, warmup=args.warmup, iters=args.iters, l2_flush_buf=l2_flush_buf,
+                graph_reps=reps,
+                warmup=args.warmup,
+                iters=args.iters,
+                l2_flush_buf=l2_flush_buf,
             )
-        print(f"{m:5d} {routing:>10s} {path_str:>14s} {us_c:10.2f} {us_d:12.2f} {us_c / us_d:10.3f}x")
+        print(
+            f"{m:5d} {routing:>10s} {path_str:>14s} {us_c:10.2f} {us_d:12.2f} {us_c / us_d:10.3f}x"
+        )
 
     del w13_n, w2_n, s13_n, s2_n, prep13_csf, prep2_csf, g13_n, g2_n
     torch.cuda.empty_cache()
 
     # 2. MXFP8
     gen = torch.Generator(device="cpu").manual_seed(5678)
-    w13_m = (torch.randn((e, 2 * inter, h), generator=gen) * 100.0).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).to(device).contiguous()
-    w2_m = (torch.randn((e, h, inter), generator=gen) * 100.0).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).view(torch.uint8).to(device).contiguous()
+    w13_m = (
+        (torch.randn((e, 2 * inter, h), generator=gen) * 100.0)
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+        .to(device)
+        .contiguous()
+    )
+    w2_m = (
+        (torch.randn((e, h, inter), generator=gen) * 100.0)
+        .clamp(-448.0, 448.0)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+        .to(device)
+        .contiguous()
+    )
     s13_m = situ_moe.prepare_mxfp8_scale(
-        torch.randint(116, 124, (e, 2 * inter, h // 32), dtype=torch.uint8, generator=gen).to(device),
-        num_experts=e, rows=2 * inter, k=h,
+        torch.randint(
+            116, 124, (e, 2 * inter, h // 32), dtype=torch.uint8, generator=gen
+        ).to(device),
+        num_experts=e,
+        rows=2 * inter,
+        k=h,
     )
     s2_m = situ_moe.prepare_mxfp8_scale(
-        torch.randint(116, 124, (e, h, inter // 32), dtype=torch.uint8, generator=gen).to(device),
-        num_experts=e, rows=h, k=inter,
+        torch.randint(
+            116, 124, (e, h, inter // 32), dtype=torch.uint8, generator=gen
+        ).to(device),
+        num_experts=e,
+        rows=h,
+        k=inter,
     )
 
-    mxfp8_cases = [
-        (1, "uniform"),
-        (2, "uniform"),
-        (4, "skewed32"),
-        (16, "same8"),
-    ]
-    if not args.skip_prefill:
-        mxfp8_cases.extend([(1024, "uniform"), (4096, "uniform")])
-
-    print("\n--- MXFP8 (multi-replay CUDA graph, median us) ---")
+    print(
+        "\n--- MXFP8 (multi-replay CUDA graph, single pre-graph L2 flush, median us) ---"
+    )
     print(f"{'M':>5s} {'Routing':>10s} {'Path':>14s} {'MXFP8 (us)':>12s}")
     for m, routing in mxfp8_cases:
-        x = (torch.randn((m, h), dtype=torch.bfloat16, device=device) * 0.5)
+        x = torch.randn((m, h), dtype=torch.bfloat16, device=device) * 0.5
         ids, weights = _make_routing(m, top_k, e, routing, device)
         out = torch.empty_like(x)
-        reps = 40 if m <= 16 else (10 if m <= 1024 else 5)
+        reps = 40 if m <= 16 else (20 if m <= 64 else (10 if m <= 1024 else 5))
 
         caps_m = situ_moe.Caps(
-            device=device, weight_format="mxfp8", hidden=h, intermediate=inter,
-            num_experts=e, top_k=top_k, max_tokens=m,
+            device=device,
+            weight_format="mxfp8",
+            hidden=h,
+            intermediate=inter,
+            num_experts=e,
+            top_k=top_k,
+            max_tokens=m,
         )
         plan_m = situ_moe.plan(caps_m)
         with PreparationSession(device=device) as session:
@@ -327,15 +478,33 @@ def main() -> int:
                 )
             )
             cfg = require_prepared(plan_m, "moe.situ_moe").config
-            path_str = "SIMT decode" if cfg.use_decode_kernel else f"TC BM={cfg.prefill_tile_m}"
-            sc_m = [torch.empty(s.shape, dtype=s.dtype, device=s.device) for s in plan_m.scratch_specs()]
+            path_str = (
+                "SIMT decode"
+                if cfg.use_decode_kernel
+                else f"TC BM={cfg.prefill_tile_m}"
+            )
+            sc_m = [
+                torch.empty(s.shape, dtype=s.dtype, device=s.device)
+                for s in plan_m.scratch_specs()
+            ]
             b_m = situ_moe.bind(
-                plan_m, scratch=sc_m, x=x, ids=ids, weights=weights,
-                w13=w13_m, s13=s13_m, w2=w2_m, s2=s2_m, output=out,
+                plan_m,
+                scratch=sc_m,
+                x=x,
+                ids=ids,
+                weights=weights,
+                w13=w13_m,
+                s13=s13_m,
+                w2=w2_m,
+                s2=s2_m,
+                output=out,
             )
             us_m = _time_cuda_graph(
                 lambda: situ_moe.run(b_m),
-                graph_reps=reps, warmup=args.warmup, iters=args.iters, l2_flush_buf=l2_flush_buf,
+                graph_reps=reps,
+                warmup=args.warmup,
+                iters=args.iters,
+                l2_flush_buf=l2_flush_buf,
             )
         print(f"{m:5d} {routing:>10s} {path_str:>14s} {us_m:12.2f}")
 
