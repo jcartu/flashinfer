@@ -23,7 +23,10 @@ from b12x.moe._shared.kernels.w4a16.host import (
 from b12x.moe._shared.kernels.w4a16.kernel.buffers import _rot_scales_dummy
 from b12x.moe._shared.kernels.w4a16.kernel.fused_launch import compile_w4a16_fused_moe
 from b12x.moe._shared.kernels.w4a16.kernel.sum_launch import compile_w4a16_topk_sum
-from b12x.moe._shared.kernels.w4a16.route_pack import compile_w4a16_route_pack_launches
+from b12x.moe._shared.kernels.w4a16.route_pack import (
+    compile_w4a16_route_id_sanitize_launch,
+    compile_w4a16_route_pack_launches,
+)
 from ..fused_moe._impl import B12XFP4ExpertWeights, plan_b12x_fp4_moe_weights
 from ._impl import EPExpertMap, EPMoEFP4Binding, EPMoEScratchCaps, _materialize_layout
 from ._tuning import EpMoeConfig, EpMoeQuery, TUNING
@@ -200,7 +203,17 @@ def _compile_arguments(
                 ordinal=ordinal,
             )
         )
-        return {"fused": fused, "topk_sum": topk_sum, "route_pack": route_pack}
+        route_id_sanitize = (
+            compile_w4a16_route_id_sanitize_launch(ordinal=ordinal)
+            if route_ids_dtype == torch.int64 and direct
+            else None
+        )
+        return {
+            "fused": fused,
+            "topk_sum": topk_sum,
+            "route_pack": route_pack,
+            "route_id_sanitize": route_id_sanitize,
+        }
 
 
 @program_cache(scope="preparation")
@@ -224,10 +237,16 @@ class _EPState:
     route_pack_launch: object
     query: EpMoeQuery
     route_ids_workspace: bool
+    route_id_sanitize_launch: object | None = None
 
     @property
     def __b12x_dependencies__(self):
-        return (self.launch, self.topk_sum_launch, self.route_pack_launch)
+        return (
+            self.launch,
+            self.topk_sum_launch,
+            self.route_pack_launch,
+            self.route_id_sanitize_launch,
+        )
 
     def bind(self, **kwargs):
         plan = kwargs.pop("_plan", None)
@@ -246,6 +265,7 @@ class _EPState:
             _topk_sum_launch=self.topk_sum_launch,
             _route_pack_launch=self.route_pack_launch,
             _route_ids_workspace=self.route_ids_workspace,
+            _route_id_sanitize_launch=self.route_id_sanitize_launch,
             _plan=plan,
             **kwargs,
         )
@@ -420,6 +440,7 @@ def plan(
                 programs["route_pack"],
                 query,
                 route_ids_workspace,
+                programs["route_id_sanitize"],
             )
 
         return Plan(

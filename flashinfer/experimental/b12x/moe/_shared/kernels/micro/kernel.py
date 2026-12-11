@@ -5441,6 +5441,7 @@ class MoEMicroKernelBackend:
         intermediate: cute.Tensor,
         topk_ids: cute.Tensor,
         topk_weights: cute.Tensor,
+        route_expert_limit: Int32,
         scatter_output: cute.Tensor,
         trellis_lut: cute.Tensor,
     ):
@@ -5479,40 +5480,47 @@ class MoEMicroKernelBackend:
             kk = Int32(0)
             while kk < Int32(cfg.num_topk):
                 eid_addr = t * Int32(cfg.num_topk) + kk
-                eid = Int32(topk_ids[eid_addr])
-                scale_lane = Float32(w2_alphas[eid]) * Float32(topk_weights[eid_addr])
-                base_e = Int64(eid) * Int64(tr_eu2) + Int64(tile) * Int64(tr_tu)
-                x_base = t * Int32(cfg.inter_u32) + kk * Int32(cfg.n // 2)
-                p_lo = Float32(0.0)
-                p_hi = Float32(0.0)
-                w16 = warp_id
-                while w16 < Int32(tr_k16i):
-                    x01 = Uint32(intermediate[x_base + w16 * Int32(8) + tr_r])
-                    x89 = Uint32(
-                        intermediate[x_base + w16 * Int32(8) + tr_r + Int32(4)]
-                    )
-                    off = base_e + Int64(w16) * Int64(tr_row2)
-                    wa = ld_global_nc_u32(
-                        w2_base_addr + ((off + Int64(tr_ia)) << Int64(2))
-                    )
-                    wb = ld_global_nc_u32(
-                        w2_base_addr + ((off + Int64(tr_ib)) << Int64(2))
-                    )
-                    merged = (Int64(wa) << Int64(32)) | Int64(wb)
-                    win_a = Uint32(merged >> Int64(tr_s2))
-                    win_b = Uint32(merged >> Int64(tr_s2 + Int32(4 * tr_bits)))
-                    d_lo, d_hi = packed_decode_lut_e4m3_to_e4m3x8(
-                        win_a, win_b, tr_lut_addr, tr_bits, value_table_in_shared=True
-                    )
-                    d01, d23 = fp8x4_e4m3_to_half2x2(d_lo)
-                    dh01, dh23 = fp8x4_e4m3_to_half2x2(d_hi)
-                    p_lo += _f16x2_dot_sum_f32acc(d01, x01)
-                    p_lo += _f16x2_dot_sum_f32acc(d23, x89)
-                    p_hi += _f16x2_dot_sum_f32acc(dh01, x01)
-                    p_hi += _f16x2_dot_sum_f32acc(dh23, x89)
-                    w16 += Int32(_NUM_WARPS)
-                acc_lo += scale_lane * p_lo
-                acc_hi += scale_lane * p_hi
+                eid, weight, route_active = self._fc2_route(
+                    topk_ids, topk_weights, eid_addr, route_expert_limit
+                )
+                if route_active != Int32(0):
+                    scale_lane = Float32(w2_alphas[eid]) * weight
+                    base_e = Int64(eid) * Int64(tr_eu2) + Int64(tile) * Int64(tr_tu)
+                    x_base = t * Int32(cfg.inter_u32) + kk * Int32(cfg.n // 2)
+                    p_lo = Float32(0.0)
+                    p_hi = Float32(0.0)
+                    w16 = warp_id
+                    while w16 < Int32(tr_k16i):
+                        x01 = Uint32(intermediate[x_base + w16 * Int32(8) + tr_r])
+                        x89 = Uint32(
+                            intermediate[x_base + w16 * Int32(8) + tr_r + Int32(4)]
+                        )
+                        off = base_e + Int64(w16) * Int64(tr_row2)
+                        wa = ld_global_nc_u32(
+                            w2_base_addr + ((off + Int64(tr_ia)) << Int64(2))
+                        )
+                        wb = ld_global_nc_u32(
+                            w2_base_addr + ((off + Int64(tr_ib)) << Int64(2))
+                        )
+                        merged = (Int64(wa) << Int64(32)) | Int64(wb)
+                        win_a = Uint32(merged >> Int64(tr_s2))
+                        win_b = Uint32(merged >> Int64(tr_s2 + Int32(4 * tr_bits)))
+                        d_lo, d_hi = packed_decode_lut_e4m3_to_e4m3x8(
+                            win_a,
+                            win_b,
+                            tr_lut_addr,
+                            tr_bits,
+                            value_table_in_shared=True,
+                        )
+                        d01, d23 = fp8x4_e4m3_to_half2x2(d_lo)
+                        dh01, dh23 = fp8x4_e4m3_to_half2x2(d_hi)
+                        p_lo += _f16x2_dot_sum_f32acc(d01, x01)
+                        p_lo += _f16x2_dot_sum_f32acc(d23, x89)
+                        p_hi += _f16x2_dot_sum_f32acc(dh01, x01)
+                        p_hi += _f16x2_dot_sum_f32acc(dh23, x89)
+                        w16 += Int32(_NUM_WARPS)
+                    acc_lo += scale_lane * p_lo
+                    acc_hi += scale_lane * p_hi
                 kk += Int32(1)
             acc_lo += Float32(cute.arch.shuffle_sync_bfly(acc_lo, offset=1))
             acc_lo += Float32(cute.arch.shuffle_sync_bfly(acc_lo, offset=2))
@@ -5569,6 +5577,7 @@ class MoEMicroKernelBackend:
                 intermediate,
                 topk_ids,
                 topk_weights,
+                route_expert_limit,
                 scatter_output,
                 trellis_lut,
             )

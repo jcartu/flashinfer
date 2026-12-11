@@ -288,6 +288,7 @@ class _EPMoELayout:
         _topk_sum_launch=None,
         _route_pack_launch=None,
         _route_ids_workspace: bool = False,
+        _route_id_sanitize_launch=None,
         _plan=None,
     ) -> "EPMoEFP4Binding":
         if not isinstance(experts, B12XFP4ExpertWeights):
@@ -374,6 +375,7 @@ class _EPMoELayout:
             topk_sum_launch=_topk_sum_launch,
             route_pack_launches=_route_pack_launch,
             route_ids_i32=(views["route_ids_i32"] if _route_ids_workspace else None),
+            route_id_sanitize_launch=_route_id_sanitize_launch,
             plan=_plan,
         )
 
@@ -520,6 +522,7 @@ class EPMoEFP4Binding:
     expert_offsets: torch.Tensor
     expert_counts: torch.Tensor
     route_ids_i32: torch.Tensor | None = None
+    route_id_sanitize_launch: object | None = None
     fused_launch: object | None = None
     topk_sum_launch: object | None = None
     route_pack_launches: object | None = None
@@ -559,7 +562,16 @@ def _run_bound_ep_moe(binding: EPMoEFP4Binding) -> torch.Tensor:
                 "prepared EP route-id workspace is smaller than live routes"
             )
         topk_ids = binding.route_ids_i32[:route_count].view_as(topk_ids)
-        topk_ids.copy_(binding.topk_ids)
+        from b12x.moe._shared.kernels.w4a16.route_pack import (
+            sanitize_route_ids_i64_to_i32,
+        )
+
+        sanitize_route_ids_i64_to_i32(
+            binding.topk_ids,
+            topk_ids,
+            id_limit=int(binding.expert_map.global_num_experts),
+            launch=binding.route_id_sanitize_launch,
+        )
     from b12x.moe._shared.kernels.w4a16.kernel.execution import run_w4a16_moe
 
     return run_w4a16_moe(

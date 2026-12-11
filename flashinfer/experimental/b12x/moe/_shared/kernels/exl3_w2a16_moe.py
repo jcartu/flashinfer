@@ -67,6 +67,7 @@ from b12x.moe._shared.kernels.exl3_mxfp8_moe import (
     _st_shared_v2_f32,
     _warp_sum_i32,
 )
+from b12x.moe._shared.kernels.routing_ids import local_expert_id
 from b12x.moe._shared.kernels.trellis_ring import trellis256_lane_geom_bits
 from b12x.moe._shared.kernels.w4a8_trellis_decode import _w4a8_had128_quad
 
@@ -461,6 +462,7 @@ class Exl3W2A16DecodeFC1Kernel16W:
         a_off_k2 = (ldm_row << Int32(8)) + (((wk_vec_base + Int32(4) + ldm_k8) ^ ldm_row) << Int32(4))
         a_off_k3 = (ldm_row << Int32(8)) + (((wk_vec_base + Int32(6) + ldm_k8) ^ ldm_row) << Int32(4))
 
+        num_experts = Int32(sign_patterns.shape[0])
         num_m_tiles = (
             Int32(self.top_k)
             if cutlass.const_expr(self.direct_m1)
@@ -482,9 +484,9 @@ class Exl3W2A16DecodeFC1Kernel16W:
                 output_tile = rem
 
             expert_idx = (
-                packed_route_indices[m_tile].to(Int32)
+                local_expert_id(packed_route_indices[m_tile], num_experts)
                 if cutlass.const_expr(self.direct_m1)
-                else block_expert_ids[m_tile].to(Int32)
+                else local_expert_id(block_expert_ids[m_tile], num_experts)
             )
             if expert_idx >= Int32(0):
                 valid_rows = Int32(1)
@@ -806,11 +808,12 @@ class Exl3ActHadF16Kernel:
         tid = Int32(tidx)
         warp_id = Int32(bidx) * Int32(4) + (tid >> Int32(5))
         lane = tid & Int32(31)
+        num_experts = Int32(sign_patterns.shape[0])
         total_warps = live_routes * intermediate_tiles
         if warp_id < total_warps:
             route_id = warp_id // intermediate_tiles
             output_tile = warp_id - route_id * intermediate_tiles
-            expert_idx = topk_ids_flat[route_id].to(Int32)
+            expert_idx = local_expert_id(topk_ids_flat[route_id], num_experts)
             if expert_idx >= Int32(0):
                 tr_isz = intermediate_tiles * Int32(128)
                 tr_col = output_tile * Int32(128) + lane * Int32(4)
@@ -1109,6 +1112,7 @@ class Exl3W2A16DecodeFC2Kernel16W:
         out_row = (c << Int32(1)) + is_odd
         col_pair = q & Int32(6)
 
+        num_experts = Int32(Int64(w2_u32.shape[0]) // tr_eu)
         num_m_tiles = (
             Int32(self.top_k)
             if cutlass.const_expr(self.direct_m1)
@@ -1122,9 +1126,9 @@ class Exl3W2A16DecodeFC2Kernel16W:
             output_tile = task_slot % output_n_tiles
             m_tile = task_slot // output_n_tiles
             expert_idx = (
-                packed_route_indices[m_tile].to(Int32)
+                local_expert_id(packed_route_indices[m_tile], num_experts)
                 if cutlass.const_expr(self.direct_m1)
-                else block_expert_ids[m_tile].to(Int32)
+                else local_expert_id(block_expert_ids[m_tile], num_experts)
             )
             if expert_idx >= Int32(0):
                 valid_rows = Int32(1)
@@ -1689,13 +1693,14 @@ class Exl3W2A16PrefillFC1Kernel16W:
         tok_smem = smem_base + Int32(self.tok_smem_offset)
         meta_smem = smem_base + Int32(self.meta_smem_offset)
 
+        num_experts = Int32(sign_patterns.shape[0])
         num_m_tiles = packed_route_count[Int32(0)].to(Int32) // Int32(self.tile_m)
         task_tail = num_m_tiles * intermediate_tiles
         task_slot = Int32(bidx)
         while task_slot < task_tail:
             output_tile = task_slot % intermediate_tiles
             m_tile = task_slot // intermediate_tiles
-            expert_idx = block_expert_ids[m_tile].to(Int32)
+            expert_idx = local_expert_id(block_expert_ids[m_tile], num_experts)
             if expert_idx >= Int32(0):
                 if tid < Int32(64):
                     r = packed_route_indices[m_tile * Int32(64) + tid].to(Int32)
@@ -2113,13 +2118,17 @@ class Exl3W2A16PrefillFC2Kernel16W:
         wt_smem = smem_base + Int32(self.wt_smem_offset)
         meta_smem = smem_base + Int32(self.meta_smem_offset)
 
+        tr_eu = Int64(intermediate_k64_tiles * Int32(4)) * Int64(
+            output_n256_tiles * Int32(256)
+        )
+        num_experts = Int32(Int64(w2_u32.shape[0]) // tr_eu)
         num_m_tiles = packed_route_count[Int32(0)].to(Int32) // Int32(self.tile_m)
         task_tail = num_m_tiles * output_n256_tiles
         task_slot = Int32(bidx)
         while task_slot < task_tail:
             output_tile = task_slot % output_n256_tiles
             m_tile = task_slot // output_n256_tiles
-            expert_idx = block_expert_ids[m_tile].to(Int32)
+            expert_idx = local_expert_id(block_expert_ids[m_tile], num_experts)
             if expert_idx >= Int32(0):
                 if tid < Int32(64):
                     r = packed_route_indices[m_tile * Int32(64) + tid].to(Int32)

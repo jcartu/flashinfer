@@ -8,6 +8,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import Int32
 from cutlass.cutlass_dsl import Int64
 from cutlass.cutlass_dsl import T, dsl_user_op
+from b12x.moe._shared.kernels.routing_ids import local_expert_id
 from b12x.moe._shared.trellis_codebooks import LUT_E4M3
 from b12x.moe._shared.trellis_codebooks import LUT_FP16
 from cutlass.cutlass_dsl import Uint32
@@ -1108,12 +1109,17 @@ class W4A16GemmKernel:
                 while work_mn_tile < work_mn_end:
                     route_block_idx = work_mn_tile // n_tiles
                     output_n_tile = work_mn_tile - route_block_idx * n_tiles
+                    expert_limit = Int32(global_scale.shape[0])
                     if cutlass.const_expr(self.dense_route_fast_path):
                         expert_idx = Int32(0)
                     elif cutlass.const_expr(self.direct_topk_routes):
-                        expert_idx = packed_route_indices[route_block_idx].to(Int32)
+                        expert_idx = local_expert_id(
+                            packed_route_indices[route_block_idx], expert_limit
+                        )
                     else:
-                        expert_idx = block_expert_ids[route_block_idx].to(Int32)
+                        expert_idx = local_expert_id(
+                            block_expert_ids[route_block_idx], expert_limit
+                        )
                     if expert_idx >= Int32(0):
                         self._run_tile(
                             a_bf16_flat,
@@ -1364,12 +1370,17 @@ class W4A16GemmKernel:
                         lock_slot,
                     )
                 else:
+                    expert_limit = Int32(global_scale.shape[0])
                     if cutlass.const_expr(self.dense_route_fast_path):
                         expert_idx = Int32(0)
                     elif cutlass.const_expr(self.direct_topk_routes):
-                        expert_idx = packed_route_indices[route_block_idx].to(Int32)
+                        expert_idx = local_expert_id(
+                            packed_route_indices[route_block_idx], expert_limit
+                        )
                     else:
-                        expert_idx = block_expert_ids[route_block_idx].to(Int32)
+                        expert_idx = local_expert_id(
+                            block_expert_ids[route_block_idx], expert_limit
+                        )
                     if expert_idx >= Int32(0):
                         self._run_tile(
                             a_bf16_flat,

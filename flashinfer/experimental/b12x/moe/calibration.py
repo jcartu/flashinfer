@@ -94,7 +94,7 @@ def _route_stats_kernel(
     slots = tl.arange(0, BLOCK_TOPK)
     routes = token * topk + slots
     live_token = tl.load(enabled).to(tl.int1) & ~tl.load(is_padding + token)
-    raw_expert = tl.load(topk_ids + routes, mask=slots < topk, other=-1)
+    raw_expert = tl.load(topk_ids + routes, mask=slots < topk, other=-1).to(tl.int64)
     live = live_token & (slots < topk) & (raw_expert >= 0) & (raw_expert < num_experts)
     expert = tl.where(live, raw_expert, 0).to(tl.int32)
     if collect_routing:
@@ -138,14 +138,16 @@ def _input_moment_kernel(
     values_sq = values * values
     for route_slot in tl.static_range(0, topk):
         route = token * topk + route_slot
-        raw_expert = tl.load(topk_ids + route)
+        raw_expert = tl.load(topk_ids + route).to(tl.int64)
         live = (
             live_token
             & selected
             & (raw_expert >= expert_begin)
             & (raw_expert < expert_end)
         )
-        local_expert = tl.where(live, raw_expert - expert_begin, 0).to(tl.int32)
+        local_expert = (tl.where(live, raw_expert, expert_begin) - expert_begin).to(
+            tl.int32
+        )
         weight = tl.load(topk_weights + route, mask=live, other=0.0).to(tl.float32)
         out = local_expert * width + offsets
         tl.atomic_add(
@@ -196,7 +198,9 @@ def _input_sample_meta_kernel(
     if accepted:
         route_offsets = token * topk + tl.arange(0, 32)
         mask = tl.arange(0, 32) < topk
-        raw_experts = tl.load(topk_ids + route_offsets, mask=mask, other=-1)
+        raw_experts = tl.load(topk_ids + route_offsets, mask=mask, other=-1).to(
+            tl.int64
+        )
         valid_experts = mask & (raw_experts >= 0) & (raw_experts < num_experts)
         experts = tl.where(valid_experts, raw_experts, -1).to(tl.int32)
         weights = tl.load(topk_weights + route_offsets, mask=mask, other=0.0).to(
@@ -264,6 +268,7 @@ def _unscale_route_rows_kernel(
     scales,
     num_routes: tl.constexpr,
     num_experts: tl.constexpr,
+    scale_rows: tl.constexpr,
     width: tl.constexpr,
     scale_stride: tl.constexpr,
     scale_offset: tl.constexpr,
@@ -273,11 +278,12 @@ def _unscale_route_rows_kernel(
     block = tl.program_id(1)
     if route >= num_routes:
         return
-    raw_expert = tl.load(topk_ids + route)
+    raw_expert = tl.load(topk_ids + route).to(tl.int64)
     live = (raw_expert >= 0) & (raw_expert < num_experts)
     expert = tl.where(live, raw_expert, 0).to(tl.int32)
-    local_expert = tl.load(expert_map + expert, mask=live, other=-1).to(tl.int32)
-    live &= local_expert >= 0
+    raw_local_expert = tl.load(expert_map + expert, mask=live, other=-1).to(tl.int64)
+    live &= (raw_local_expert >= 0) & (raw_local_expert < scale_rows)
+    local_expert = tl.where(live, raw_local_expert, 0)
     offsets = block * BLOCK + tl.arange(0, BLOCK)
     mask = live & (offsets < width)
     value = tl.load(values + route * width + offsets, mask=mask, other=0.0).to(
@@ -322,14 +328,14 @@ def _mid_moment_kernel(
     offsets = block * BLOCK + tl.arange(0, BLOCK)
     for route_slot in tl.static_range(0, topk):
         route = token * topk + route_slot
-        raw_expert = tl.load(topk_ids + route)
+        raw_expert = tl.load(topk_ids + route).to(tl.int64)
         live = live_token & selected & (raw_expert >= 0) & (raw_expert < num_experts)
         expert = tl.where(live, raw_expert, 0).to(tl.int32)
         if has_expert_map:
-            local_expert = tl.load(expert_map + expert, mask=live, other=-1).to(
-                tl.int32
+            raw_local_expert = tl.load(expert_map + expert, mask=live, other=-1).to(
+                tl.int64
             )
-            live &= local_expert >= 0
+            live &= (raw_local_expert >= 0) & (raw_local_expert < num_experts)
         mask = live & (offsets < width)
         values = tl.load(
             source + route * source_stride + offsets, mask=mask, other=0.0
@@ -372,12 +378,14 @@ def _mid_sample_meta_kernel(
     token = route // topk
     route_slot = route - token * topk
     live = tl.load(enabled).to(tl.int1) & ~tl.load(is_padding + token)
-    raw_expert = tl.load(topk_ids + route)
+    raw_expert = tl.load(topk_ids + route).to(tl.int64)
     live &= (raw_expert >= 0) & (raw_expert < num_experts)
     expert = tl.where(live, raw_expert, 0).to(tl.int32)
     if has_expert_map:
-        local_expert = tl.load(expert_map + expert, mask=live, other=-1).to(tl.int32)
-        live &= local_expert >= 0
+        raw_local_expert = tl.load(expert_map + expert, mask=live, other=-1).to(
+            tl.int64
+        )
+        live &= (raw_local_expert >= 0) & (raw_local_expert < num_experts)
     current_epoch = tl.load(epoch).to(tl.uint64)
     key = current_epoch ^ route.to(tl.uint64) ^ (expert.to(tl.uint64) << 20)
     selected = (_mix64(key) % sample_rate) == 0
@@ -554,10 +562,12 @@ def unscale_route_rows_(
         raise ValueError("route unscale values must contain one row per top-k route")
     if int(expert_map.numel()) != int(num_experts):
         raise ValueError("expert_map length must equal num_experts")
-    if int(scale_stride) < width or int(scale_offset) < 0:
+    if width == 0 or int(scale_stride) < width or int(scale_offset) < 0:
         raise ValueError("invalid route unscale stride/offset")
     if scales.numel() < int(scale_offset) + width:
         raise ValueError("route unscale scale table is too small")
+    # A shard may store scales for fewer experts than the global routing map.
+    scale_rows = 1 + (scales.numel() - int(scale_offset) - width) // int(scale_stride)
     block = 128
     _unscale_route_rows_kernel[(routes, triton.cdiv(width, block))](
         values,
@@ -566,6 +576,7 @@ def unscale_route_rows_(
         scales,
         num_routes=routes,
         num_experts=int(num_experts),
+        scale_rows=min(int(num_experts), scale_rows),
         width=width,
         scale_stride=int(scale_stride),
         scale_offset=int(scale_offset),

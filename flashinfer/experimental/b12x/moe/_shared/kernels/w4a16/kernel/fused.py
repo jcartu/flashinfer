@@ -29,6 +29,7 @@ from b12x._lib.intrinsics.memory import ld_global_nc_v4_u32
 from b12x._lib.intrinsics.memory import ld_global_v4_u32
 from b12x._lib.intrinsics.atomics import ld_shared_f32
 from b12x.moe._shared.kernels.activations import normalize_moe_activation
+from b12x.moe._shared.kernels.routing_ids import local_expert_id
 from functools import partial
 from b12x._lib.intrinsics.atomics import red_add_global_release_i32
 from b12x._lib.intrinsics.atomics import red_max_global_f32_nonnegative
@@ -693,11 +694,15 @@ class W4A16FusedMoeKernel:
         # Direct decode keeps the router's global ids in route-major order.
         # Resolve the compact weight row at the point of use, and reject both
         # invalid global ids and unmapped (-1) entries before any weight access.
-        global_expert = global_topk_ids_i32_flat[route_block_idx].to(Int32)
+        global_expert = local_expert_id(
+            global_topk_ids_i32_flat[route_block_idx], route_num_experts
+        )
         local_expert = Int32(-1)
-        if global_expert >= Int32(0) and global_expert < route_num_experts:
-            local_expert = expert_map_i32_flat[global_expert].to(Int32)
-        if local_expert >= Int32(0) and local_expert < weight_num_experts:
+        if global_expert >= Int32(0):
+            local_expert = local_expert_id(
+                expert_map_i32_flat[global_expert], weight_num_experts
+            )
+        if local_expert >= Int32(0):
             if cutlass.const_expr(is_fc1):
                 self.fc1._run_tile(
                     a_bf16_flat,
@@ -1627,29 +1632,34 @@ class W4A16FusedMoeKernel:
                 for j in cutlass.range_constexpr(4):
                     slot = group * Int32(4) + Int32(j)
                     route = token * Int64(self.top_k) + Int64(slot)
-                    expert = topk_ids[route].to(Int32)
                     if cutlass.const_expr(self.use_expert_map):
-                        global_expert = expert
+                        global_expert = local_expert_id(
+                            topk_ids[route], route_num_experts
+                        )
                         expert = Int32(-1)
-                        if (
-                            global_expert >= Int32(0)
-                            and global_expert < route_num_experts
-                        ):
-                            expert = expert_map[global_expert].to(Int32)
-                    if expert >= Int32(0) and expert < weight_num_experts:
+                        if global_expert >= Int32(0):
+                            expert = local_expert_id(
+                                expert_map[global_expert], weight_num_experts
+                            )
+                    else:
+                        expert = local_expert_id(topk_ids[route], weight_num_experts)
+                    if expert >= Int32(0):
                         offset = route * Int64(self.hidden_size) + col
                         partials[j] = route_output[offset].to(cutlass.Float32)
                 for j in cutlass.range_constexpr(4):
                     value += partials[j]
             for slot in cutlass.range_constexpr(self.top_k // 4 * 4, self.top_k):
                 route = token * Int64(self.top_k) + Int64(slot)
-                expert = topk_ids[route].to(Int32)
                 if cutlass.const_expr(self.use_expert_map):
-                    global_expert = expert
+                    global_expert = local_expert_id(topk_ids[route], route_num_experts)
                     expert = Int32(-1)
-                    if global_expert >= Int32(0) and global_expert < route_num_experts:
-                        expert = expert_map[global_expert].to(Int32)
-                if expert >= Int32(0) and expert < weight_num_experts:
+                    if global_expert >= Int32(0):
+                        expert = local_expert_id(
+                            expert_map[global_expert], weight_num_experts
+                        )
+                else:
+                    expert = local_expert_id(topk_ids[route], weight_num_experts)
+                if expert >= Int32(0):
                     offset = route * Int64(self.hidden_size) + col
                     value += route_output[offset].to(cutlass.Float32)
             if cutlass.const_expr(not self.tc_zero_output):
@@ -1739,22 +1749,28 @@ class W4A16FusedMoeKernel:
         while unit < total_units:
             route_pos = unit // nblk
             blk = unit - route_pos * nblk
-            route = packed_route_indices[route_pos].to(Int32)
-            expert = block_expert_ids[route_pos // Int32(self.moe_block_size)].to(Int32)
             if cutlass.const_expr(self.direct_topk_routes):
                 route = route_pos
-                expert = packed_route_indices[route_pos].to(Int32)
                 if cutlass.const_expr(self.use_expert_map):
-                    global_expert = expert
+                    global_expert = local_expert_id(
+                        packed_route_indices[route_pos], route_num_experts
+                    )
                     expert = Int32(-1)
-                    if global_expert >= Int32(0) and global_expert < route_num_experts:
-                        expert = expert_map_flat[global_expert].to(Int32)
-            if (
-                route >= Int32(0)
-                and route < live_routes
-                and expert >= Int32(0)
-                and expert < weight_num_experts
-            ):
+                    if global_expert >= Int32(0):
+                        expert = local_expert_id(
+                            expert_map_flat[global_expert], weight_num_experts
+                        )
+                else:
+                    expert = local_expert_id(
+                        packed_route_indices[route_pos], weight_num_experts
+                    )
+            else:
+                route = packed_route_indices[route_pos].to(Int32)
+                expert = local_expert_id(
+                    block_expert_ids[route_pos // Int32(self.moe_block_size)],
+                    weight_num_experts,
+                )
+            if route >= Int32(0) and route < live_routes and expert >= Int32(0):
                 token = route // Int32(self.top_k)
                 col0 = blk * Int32(128) + elem
                 x_base = token * Int32(self.hidden_size) + col0
@@ -1840,22 +1856,28 @@ class W4A16FusedMoeKernel:
         while unit < total_units:
             route_pos = unit // nblk
             blk = unit - route_pos * nblk
-            route = packed_route_indices[route_pos].to(Int32)
-            expert = block_expert_ids[route_pos // Int32(self.moe_block_size)].to(Int32)
             if cutlass.const_expr(self.direct_topk_routes):
                 route = route_pos
-                expert = packed_route_indices[route_pos].to(Int32)
                 if cutlass.const_expr(self.use_expert_map):
-                    global_expert = expert
+                    global_expert = local_expert_id(
+                        packed_route_indices[route_pos], route_num_experts
+                    )
                     expert = Int32(-1)
-                    if global_expert >= Int32(0) and global_expert < route_num_experts:
-                        expert = expert_map_flat[global_expert].to(Int32)
-            if (
-                route >= Int32(0)
-                and route < live_routes
-                and expert >= Int32(0)
-                and expert < weight_num_experts
-            ):
+                    if global_expert >= Int32(0):
+                        expert = local_expert_id(
+                            expert_map_flat[global_expert], weight_num_experts
+                        )
+                else:
+                    expert = local_expert_id(
+                        packed_route_indices[route_pos], weight_num_experts
+                    )
+            else:
+                route = packed_route_indices[route_pos].to(Int32)
+                expert = local_expert_id(
+                    block_expert_ids[route_pos // Int32(self.moe_block_size)],
+                    weight_num_experts,
+                )
+            if route >= Int32(0) and route < live_routes and expert >= Int32(0):
                 token = route // Int32(self.top_k)
                 col0 = blk * Int32(512) + elem
                 x_base = token * Int32(self.hidden_size) + col0
@@ -2037,22 +2059,28 @@ class W4A16FusedMoeKernel:
         while unit < total_units:
             route_pos = unit // nblk
             post_block = unit - route_pos * nblk
-            row = packed_route_indices[route_pos].to(Int32)
-            expert = block_expert_ids[route_pos // Int32(self.moe_block_size)].to(Int32)
             if cutlass.const_expr(self.direct_topk_routes):
                 row = route_pos
-                expert = packed_route_indices[route_pos].to(Int32)
                 if cutlass.const_expr(self.use_expert_map):
-                    global_expert = expert
+                    global_expert = local_expert_id(
+                        packed_route_indices[route_pos], route_num_experts
+                    )
                     expert = Int32(-1)
-                    if global_expert >= Int32(0) and global_expert < route_num_experts:
-                        expert = expert_map_flat[global_expert].to(Int32)
-            if (
-                row >= Int32(0)
-                and row < live_routes
-                and expert >= Int32(0)
-                and expert < weight_num_experts
-            ):
+                    if global_expert >= Int32(0):
+                        expert = local_expert_id(
+                            expert_map_flat[global_expert], weight_num_experts
+                        )
+                else:
+                    expert = local_expert_id(
+                        packed_route_indices[route_pos], weight_num_experts
+                    )
+            else:
+                row = packed_route_indices[route_pos].to(Int32)
+                expert = local_expert_id(
+                    block_expert_ids[route_pos // Int32(self.moe_block_size)],
+                    weight_num_experts,
+                )
+            if row >= Int32(0) and row < live_routes and expert >= Int32(0):
                 p0 = post_block * Int32(2)
                 a0, a1, a2, a3 = self._load_intermediate_hadamard_pre_quad(
                     fc1_flat, rotations_flat, row, expert, p0, lane
@@ -2182,22 +2210,28 @@ class W4A16FusedMoeKernel:
         while unit < total_units:
             route_pos = unit // nblk
             blk = unit - route_pos * nblk
-            row = packed_route_indices[route_pos].to(Int32)
-            expert = block_expert_ids[route_pos // Int32(self.moe_block_size)].to(Int32)
             if cutlass.const_expr(self.direct_topk_routes):
                 row = route_pos
-                expert = packed_route_indices[route_pos].to(Int32)
                 if cutlass.const_expr(self.use_expert_map):
-                    global_expert = expert
+                    global_expert = local_expert_id(
+                        packed_route_indices[route_pos], route_num_experts
+                    )
                     expert = Int32(-1)
-                    if global_expert >= Int32(0) and global_expert < route_num_experts:
-                        expert = expert_map_flat[global_expert].to(Int32)
-            if (
-                row >= Int32(0)
-                and row < live_routes
-                and expert >= Int32(0)
-                and expert < weight_num_experts
-            ):
+                    if global_expert >= Int32(0):
+                        expert = local_expert_id(
+                            expert_map_flat[global_expert], weight_num_experts
+                        )
+                else:
+                    expert = local_expert_id(
+                        packed_route_indices[route_pos], weight_num_experts
+                    )
+            else:
+                row = packed_route_indices[route_pos].to(Int32)
+                expert = local_expert_id(
+                    block_expert_ids[route_pos // Int32(self.moe_block_size)],
+                    weight_num_experts,
+                )
+            if row >= Int32(0) and row < live_routes and expert >= Int32(0):
                 col0 = blk * Int32(128) + elem
                 g_base = row * fc1_cols + col0
                 u_base = g_base + isz

@@ -144,14 +144,14 @@ def route_expert_id(
 
     ``raw_form=False`` is the shared contract: ``local_expert_id`` folds the
     range test into the value, and the caller's own test then rejects the -1
-    sentinel. ``raw_form=True`` is the P8 contract: the raw id reaches the
-    caller, which range-tests it itself. Both admit exactly the same ids; the
-    selection exists because the P8 programs were compiled against the raw form
-    and their bytes are pinned.
+    sentinel. ``raw_form=True`` preserves the P8 raw-form lowering for
+    already-32-bit IDs whose compiled bytes are pinned, while routing wider
+    signed IDs (such as INT64) through ``local_expert_id`` so 64-bit bounds
+    checks execute before narrowing to INT32.
     """
 
-    if cutlass.const_expr(raw_form):
-        return raw_expert.to(Int32)
+    if cutlass.const_expr(raw_form and isinstance(raw_expert, Int32)):
+        return raw_expert
     return local_expert_id(raw_expert, num_experts)
 
 

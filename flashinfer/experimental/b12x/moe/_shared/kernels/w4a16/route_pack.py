@@ -17,6 +17,7 @@ from b12x.moe._shared.kernels.w4a16.host import route_pack_capacity
 _COUNT_BLOCK_T = 256
 _SORT_BLOCK_T = 256
 _POST_PREFIX_BLOCK_T = 256
+_SANITIZE_BLOCK_T = 256
 _SMALL_PREFIX_MAX_PACKED_ROUTES = 8192
 _SMALL_PREFIX_MAX_ROUTE_BLOCKS = 1024
 
@@ -924,8 +925,122 @@ def pack_topk_routes_by_expert(
     return packed_route_indices, block_expert_ids, packed_route_count
 
 
+@triton.jit
+def _sanitize_route_ids_i64_to_i32_kernel(
+    src_ptr,
+    dst_ptr,
+    numel,
+    id_limit,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < numel
+    raw = tl.load(src_ptr + offsets, mask=mask, other=-1).to(tl.int64)
+    limit64 = tl.zeros((), dtype=tl.int64) + id_limit
+    valid = (raw >= 0) & (raw < limit64)
+    sanitized = tl.where(valid, raw, -1).to(tl.int32)
+    tl.store(dst_ptr + offsets, sanitized, mask=mask)
+
+
+@dataclass(frozen=True)
+class W4A16RouteIdSanitizeLaunch:
+    """Session-retained Triton launcher that bounds-checks int64 route IDs into int32."""
+
+    program: object
+    block_size: int = _SANITIZE_BLOCK_T
+
+    def carriers(self) -> tuple[object, ...]:
+        return (self.program,)
+
+    @property
+    def __b12x_dependencies__(self) -> tuple[object, ...]:
+        return self.carriers()
+
+    @property
+    def __b12x_programs__(self):
+        return program_keys(self.carriers())
+
+
+def compile_w4a16_route_id_sanitize_launch(
+    *,
+    ordinal: int,
+    block_size: int = _SANITIZE_BLOCK_T,
+) -> W4A16RouteIdSanitizeLaunch:
+    """Compile the single-launch int64->int32 EP route-ID sanitizer for one CUDA device."""
+    # Avoid Triton divisibility/value-one specialization on runtime counts and bounds.
+    live_numel = 3
+    live_limit = 3
+    with torch.cuda.device(int(ordinal)):
+        program = _sanitize_route_ids_i64_to_i32_kernel.warmup(
+            torch.int64,
+            torch.int32,
+            live_numel,
+            live_limit,
+            BLOCK_SIZE=int(block_size),
+            num_warps=4,
+            grid=(1, 1, 1),
+        )
+    return W4A16RouteIdSanitizeLaunch(
+        program=program,
+        block_size=int(block_size),
+    )
+
+
+def sanitize_route_ids_i64_to_i32(
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    *,
+    id_limit: int,
+    launch: W4A16RouteIdSanitizeLaunch | None = None,
+) -> None:
+    """Validate int64 route IDs in ``[0, id_limit)`` and write int32 (invalid -> -1) with zero GPU allocs."""
+    if src.dtype != torch.int64:
+        raise TypeError(f"src must have dtype torch.int64, got {src.dtype}")
+    if dst.dtype != torch.int32:
+        raise TypeError(f"dst must have dtype torch.int32, got {dst.dtype}")
+    if not src.is_contiguous() or not dst.is_contiguous():
+        raise ValueError("src and dst must be contiguous")
+    numel = int(src.numel())
+    if dst.numel() < numel:
+        raise ValueError(f"dst capacity {dst.numel()} < live routes {numel}")
+    if numel == 0:
+        return
+    limit = int(id_limit)
+    if not src.is_cuda:
+        valid = (src >= 0) & (src < limit)
+        dst.view(-1)[:numel].copy_(torch.where(valid, src, -1).view(-1))
+        return
+    block_size = _SANITIZE_BLOCK_T if launch is None else int(launch.block_size)
+    grid = (triton.cdiv(numel, block_size),)
+    if launch is not None:
+        _launch_prepared(
+            launch.program,
+            grid,
+            src,
+            dst,
+            numel,
+            limit,
+            block_size,
+        )
+    else:
+        launch_triton(
+            _sanitize_route_ids_i64_to_i32_kernel,
+            grid,
+            src,
+            dst,
+            numel,
+            limit,
+            BLOCK_SIZE=block_size,
+            num_warps=4,
+        )
+
+
 __all__ = [
+    "W4A16RouteIdSanitizeLaunch",
     "W4A16RoutePackLaunches",
+    "compile_w4a16_route_id_sanitize_launch",
     "compile_w4a16_route_pack_launches",
     "pack_topk_routes_by_expert",
+    "sanitize_route_ids_i64_to_i32",
 ]
