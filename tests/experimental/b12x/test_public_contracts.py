@@ -347,6 +347,13 @@ def test_public_boundary_exports_persistent():
         "launch_trellismx_pre_ffn",
         "launch_trellismx_post_ffn",
         "trellismx_persistent_layer_workspace_nbytes",
+        "CHRONO_DEFAULT_L2_BUDGET_BYTES",
+        "CHRONO_PREFETCH_MODES",
+        "ChronoPrewarmPlan",
+        "compile_chrono_expert_l2_prewarm",
+        "compute_chrono_prewarm_plan",
+        "launch_chrono_expert_l2_prewarm",
+        "w4a8_expert_w13_stride_bytes",
     )
     assert set(expected_persistent) == set(persistent.__all__)
     for name in expected_persistent:

@@ -78,6 +78,17 @@ from b12x._lib.runtime_control import raise_if_kernel_resolution_frozen
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
 from b12x._lib.utils.pointers import make_ptr
 
+from .persistent_layer._chrono_prefetch import (
+    CHRONO_DEFAULT_L2_BUDGET_BYTES,
+    CHRONO_DEFAULT_TMA_CHUNK_BYTES,
+    CHRONO_EVICT_LAST_LINE_BYTES,
+    CHRONO_PREFETCH_MODES,
+    chrono_compute_device_geometry,
+    chrono_prefetch_bubble_drain,
+    prepare_chrono_prewarm_launch_args,
+    push_v2_poll_and_reduce_v4_chrono,
+    push_v2_poll_s1_v4_chrono,
+)
 from .persistent_layer._csf import CSF_INLINE_SUPPORTS_BRANCHLESS, make_csf_readers
 from .persistent_layer._layout import (
     LAYER_HIDDEN,
@@ -636,6 +647,8 @@ class W4A8PersistentFFNMegakernel:
         fuse_post_mhc: bool = False,
         two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
         inbox_max_rows: int | None = None,
+        chrono_prewarm: bool = False,
+        chrono_prefetch_mode: str = "tma_bulk",
     ):
         num_experts = int(num_experts)
         top_k = int(top_k)
@@ -674,6 +687,13 @@ class W4A8PersistentFFNMegakernel:
                 f"world_size must be in {PUSH_V2_SUPPORTED_WORLD_SIZES}, got {world_size}"
             )
 
+        if chrono_prefetch_mode not in CHRONO_PREFETCH_MODES:
+            raise ValueError(
+                f"chrono_prefetch_mode must be in {CHRONO_PREFETCH_MODES}, got {chrono_prefetch_mode!r}"
+            )
+        self.chrono_prewarm = bool(chrono_prewarm)
+        self.chrono_prefetch_mode = str(chrono_prefetch_mode)
+        self.chrono_use_tma_bulk = self.chrono_prefetch_mode == "tma_bulk"
         self.num_experts = num_experts
         self.top_k = top_k
         self.hidden = hidden
@@ -876,6 +896,11 @@ class W4A8PersistentFFNMegakernel:
         swiglu_limit: Float32,
         pm_norm_eps: Float32,
         pm_min_amax: Float32,
+        chrono_next_w13_rp: cute.Pointer,
+        chrono_next_expert_ids: cute.Pointer,
+        chrono_num_predicted: Int32,
+        chrono_next_num_experts: Int32,
+        chrono_expert_stride_bytes: Int64,
         stream: cuda.CUstream,
     ):
         flat = cute.make_layout((Int64(1) << Int64(50),))
@@ -920,6 +945,11 @@ class W4A8PersistentFFNMegakernel:
             swiglu_limit,
             pm_norm_eps,
             pm_min_amax,
+            cute.make_tensor(chrono_next_w13_rp, flat),
+            cute.make_tensor(chrono_next_expert_ids, flat),
+            chrono_num_predicted,
+            chrono_next_num_experts,
+            chrono_expert_stride_bytes,
         ).launch(
             grid=(self.grid_ctas, 1, 1),
             block=[PERSISTENT_FFN_THREADS, 1, 1],
@@ -1573,6 +1603,11 @@ class W4A8PersistentFFNMegakernel:
         pm_ffn_pre: cute.Tensor,
         pm_next_resid: cute.Tensor,
         pm_next_norm_out: cute.Tensor,
+        chrono_next_w13_base: Int64 = Int64(0),
+        chrono_next_ids_base: Int64 = Int64(0),
+        chrono_num_predicted: Int32 = Int32(0),
+        chrono_next_num_experts: Int32 = Int32(0),
+        chrono_expert_stride_bytes: Int64 = Int64(0),
     ):
         """Execute chunk k (128 cols): local FFN sum + optional Push-v2 AllReduce + optional Post-mHC."""
         out_base = get_ptr_as_int64(combined_out, Int64(0))
@@ -1679,6 +1714,24 @@ class W4A8PersistentFFNMegakernel:
                 else Int32(0)
             )
             owner = chunk_k % Int32(self.world_size)
+            c_bytes = (
+                CHRONO_DEFAULT_TMA_CHUNK_BYTES
+                if self.chrono_use_tma_bulk
+                else CHRONO_EVICT_LAST_LINE_BYTES
+            )
+            c_eff_pred = Int64(0)
+            c_per_e_b = Int64(0)
+            c_per_e = Int64(0)
+            c_cur = Int64(chunk_k)
+            if cutlass.const_expr(self.chrono_prewarm):
+                c_eff_pred, c_per_e_b, c_per_e, _ = chrono_compute_device_geometry(
+                    chrono_num_predicted,
+                    chrono_next_num_experts,
+                    chrono_expert_stride_bytes,
+                    use_tma_bulk=self.chrono_use_tma_bulk,
+                    l2_budget_bytes=CHRONO_DEFAULT_L2_BUDGET_BYTES,
+                    tma_chunk_bytes=CHRONO_DEFAULT_TMA_CHUNK_BYTES,
+                )
 
             if two_shot != Int32(0) and rank != owner:
                 # 2-shot non-owner: push all live vecs to owner, then poll s1 broadcast
@@ -1712,9 +1765,26 @@ class W4A8PersistentFFNMegakernel:
                         poff = pub_chunk_byte_off(
                             tok, vec, chunk_k, self.inbox_max_rows
                         )
-                        s0, s1, s2, s3 = push_v2_poll_s1_v4(
-                            self_base + s1_slot_bytes + poff
-                        )
+                        if cutlass.const_expr(self.chrono_prewarm):
+                            s0, s1, s2, s3, c_cur = push_v2_poll_s1_v4_chrono(
+                                self_base + s1_slot_bytes + poff,
+                                tid,
+                                chrono_next_w13_base,
+                                chrono_next_ids_base,
+                                c_eff_pred,
+                                chrono_next_num_experts,
+                                chrono_expert_stride_bytes,
+                                c_per_e_b,
+                                c_cur,
+                                c_per_e,
+                                use_tma_bulk=self.chrono_use_tma_bulk,
+                                chunk_bytes=c_bytes,
+                                prefetch_stride=Int64(self.grid_ctas),
+                            )
+                        else:
+                            s0, s1, s2, s3 = push_v2_poll_s1_v4(
+                                self_base + s1_slot_bytes + poff
+                            )
                         out_off = (
                             tok.to(Int64) * Int64(PERSISTENT_FFN_HIDDEN)
                             + col0.to(Int64)
@@ -1755,18 +1825,44 @@ class W4A8PersistentFFNMegakernel:
                         poff = pub_chunk_byte_off(
                             tok, vec, chunk_k, self.inbox_max_rows
                         )
-                        s0, s1, s2, s3 = push_v2_poll_and_reduce_v4(
-                            vs0,
-                            vs1,
-                            vs2,
-                            vs3,
-                            rank,
-                            self_base,
-                            epoch_base_bytes,
-                            poff,
-                            world_size=self.world_size,
-                            slot_bytes=self.pub_slot_bytes,
-                        )
+                        if cutlass.const_expr(self.chrono_prewarm):
+                            s0, s1, s2, s3, c_cur = push_v2_poll_and_reduce_v4_chrono(
+                                vs0,
+                                vs1,
+                                vs2,
+                                vs3,
+                                rank,
+                                self_base,
+                                epoch_base_bytes,
+                                poff,
+                                tid,
+                                chrono_next_w13_base,
+                                chrono_next_ids_base,
+                                c_eff_pred,
+                                chrono_next_num_experts,
+                                chrono_expert_stride_bytes,
+                                c_per_e_b,
+                                c_cur,
+                                c_per_e,
+                                world_size=self.world_size,
+                                slot_bytes=self.pub_slot_bytes,
+                                use_tma_bulk=self.chrono_use_tma_bulk,
+                                chunk_bytes=c_bytes,
+                                prefetch_stride=Int64(self.grid_ctas),
+                            )
+                        else:
+                            s0, s1, s2, s3 = push_v2_poll_and_reduce_v4(
+                                vs0,
+                                vs1,
+                                vs2,
+                                vs3,
+                                rank,
+                                self_base,
+                                epoch_base_bytes,
+                                poff,
+                                world_size=self.world_size,
+                                slot_bytes=self.pub_slot_bytes,
+                            )
                         nz0, nz1, nz2, nz3 = pack8_nonzero(s0, s1, s2, s3)
                         push_v2_send_peers_v4(
                             nz0,
@@ -1835,18 +1931,44 @@ class W4A8PersistentFFNMegakernel:
                             tx_slot_bytes + poff,
                             world_size=self.world_size,
                         )
-                        s0, s1, s2, s3 = push_v2_poll_and_reduce_v4(
-                            vs0,
-                            vs1,
-                            vs2,
-                            vs3,
-                            rank,
-                            self_base,
-                            epoch_base_bytes,
-                            poff,
-                            world_size=self.world_size,
-                            slot_bytes=self.pub_slot_bytes,
-                        )
+                        if cutlass.const_expr(self.chrono_prewarm):
+                            s0, s1, s2, s3, c_cur = push_v2_poll_and_reduce_v4_chrono(
+                                vs0,
+                                vs1,
+                                vs2,
+                                vs3,
+                                rank,
+                                self_base,
+                                epoch_base_bytes,
+                                poff,
+                                tid,
+                                chrono_next_w13_base,
+                                chrono_next_ids_base,
+                                c_eff_pred,
+                                chrono_next_num_experts,
+                                chrono_expert_stride_bytes,
+                                c_per_e_b,
+                                c_cur,
+                                c_per_e,
+                                world_size=self.world_size,
+                                slot_bytes=self.pub_slot_bytes,
+                                use_tma_bulk=self.chrono_use_tma_bulk,
+                                chunk_bytes=c_bytes,
+                                prefetch_stride=Int64(self.grid_ctas),
+                            )
+                        else:
+                            s0, s1, s2, s3 = push_v2_poll_and_reduce_v4(
+                                vs0,
+                                vs1,
+                                vs2,
+                                vs3,
+                                rank,
+                                self_base,
+                                epoch_base_bytes,
+                                poff,
+                                world_size=self.world_size,
+                                slot_bytes=self.pub_slot_bytes,
+                            )
                         out_off = (
                             tok.to(Int64) * Int64(PERSISTENT_FFN_HIDDEN)
                             + col0.to(Int64)
@@ -1924,18 +2046,46 @@ class W4A8PersistentFFNMegakernel:
                                 poff = pub_chunk_byte_off(
                                     tok, vec, chunk_k, self.inbox_max_rows
                                 )
-                                s0, s1, s2, s3 = push_v2_poll_and_reduce_v4(
-                                    vs0,
-                                    vs1,
-                                    vs2,
-                                    vs3,
-                                    rank,
-                                    self_base,
-                                    epoch_base_bytes,
-                                    poff,
-                                    world_size=self.world_size,
-                                    slot_bytes=self.pub_slot_bytes,
-                                )
+                                if cutlass.const_expr(self.chrono_prewarm):
+                                    s0, s1, s2, s3, c_cur = (
+                                        push_v2_poll_and_reduce_v4_chrono(
+                                            vs0,
+                                            vs1,
+                                            vs2,
+                                            vs3,
+                                            rank,
+                                            self_base,
+                                            epoch_base_bytes,
+                                            poff,
+                                            tid,
+                                            chrono_next_w13_base,
+                                            chrono_next_ids_base,
+                                            c_eff_pred,
+                                            chrono_next_num_experts,
+                                            chrono_expert_stride_bytes,
+                                            c_per_e_b,
+                                            c_cur,
+                                            c_per_e,
+                                            world_size=self.world_size,
+                                            slot_bytes=self.pub_slot_bytes,
+                                            use_tma_bulk=self.chrono_use_tma_bulk,
+                                            chunk_bytes=c_bytes,
+                                            prefetch_stride=Int64(self.grid_ctas),
+                                        )
+                                    )
+                                else:
+                                    s0, s1, s2, s3 = push_v2_poll_and_reduce_v4(
+                                        vs0,
+                                        vs1,
+                                        vs2,
+                                        vs3,
+                                        rank,
+                                        self_base,
+                                        epoch_base_bytes,
+                                        poff,
+                                        world_size=self.world_size,
+                                        slot_bytes=self.pub_slot_bytes,
+                                    )
                                 out_off = (
                                     tok.to(Int64) * Int64(PERSISTENT_FFN_HIDDEN)
                                     + col0.to(Int64)
@@ -2047,6 +2197,11 @@ class W4A8PersistentFFNMegakernel:
         swiglu_limit: Float32,
         pm_norm_eps: Float32,
         pm_min_amax: Float32,
+        chrono_next_w13_rp: cute.Tensor,
+        chrono_next_expert_ids: cute.Tensor,
+        chrono_num_predicted: Int32,
+        chrono_next_num_experts: Int32,
+        chrono_expert_stride_bytes: Int64,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -2274,6 +2429,11 @@ class W4A8PersistentFFNMegakernel:
             swiglu_limit,
             pm_norm_eps,
             pm_min_amax,
+            chrono_next_w13_rp,
+            chrono_next_expert_ids,
+            chrono_num_predicted,
+            chrono_next_num_experts,
+            chrono_expert_stride_bytes,
         )
         self._final_cta_reset(
             tid,
@@ -2356,6 +2516,11 @@ class W4A8PersistentFFNMegakernel:
         swiglu_limit: Float32,
         pm_norm_eps: Float32,
         pm_min_amax: Float32,
+        chrono_next_w13_rp: cute.Tensor,
+        chrono_next_expert_ids: cute.Tensor,
+        chrono_num_predicted: Int32,
+        chrono_next_num_experts: Int32,
+        chrono_expert_stride_bytes: Int64,
     ):
         # =====================================================================
         # PHASE 0 (Quantize y_norm) + PHASE 1A (Router GEMV & Lock-Free Route)
@@ -6493,6 +6658,11 @@ class W4A8PersistentFFNMegakernel:
                         pm_ffn_pre,
                         pm_next_resid,
                         pm_next_norm_out,
+                        get_ptr_as_int64(chrono_next_w13_rp, Int64(0)),
+                        get_ptr_as_int64(chrono_next_expert_ids, Int64(0)),
+                        chrono_num_predicted,
+                        chrono_next_num_experts,
+                        chrono_expert_stride_bytes,
                     )
 
         # =====================================================================
@@ -6543,6 +6713,40 @@ class W4A8PersistentFFNMegakernel:
                         pm_mma_tile_m_stride,
                     )
                     pn_idx = pn_idx + Int32(self.grid_ctas)
+            elif cutlass.const_expr(self.chrono_prewarm and self.world_size > 1):
+                chrono_prefetch_bubble_drain(
+                    bid,
+                    tid,
+                    total_pn,
+                    Int32(self.grid_ctas),
+                    ws_base + Int64(self._ws_off_xf_all_done),
+                    Uint32(PUSH_V2_CHUNKS),
+                    get_ptr_as_int64(chrono_next_w13_rp, Int64(0)),
+                    get_ptr_as_int64(chrono_next_expert_ids, Int64(0)),
+                    chrono_num_predicted,
+                    chrono_next_num_experts,
+                    chrono_expert_stride_bytes,
+                    use_tma_bulk=self.chrono_use_tma_bulk,
+                    threads=PERSISTENT_FFN_THREADS,
+                    l2_budget_bytes=CHRONO_DEFAULT_L2_BUDGET_BYTES,
+                )
+        elif cutlass.const_expr(self.chrono_prewarm and self.world_size > 1):
+            chrono_prefetch_bubble_drain(
+                bid,
+                tid,
+                Int32(0),
+                Int32(self.grid_ctas),
+                ws_base + Int64(self._ws_off_xf_all_done),
+                Uint32(PUSH_V2_CHUNKS),
+                get_ptr_as_int64(chrono_next_w13_rp, Int64(0)),
+                get_ptr_as_int64(chrono_next_expert_ids, Int64(0)),
+                chrono_num_predicted,
+                chrono_next_num_experts,
+                chrono_expert_stride_bytes,
+                use_tma_bulk=self.chrono_use_tma_bulk,
+                threads=PERSISTENT_FFN_THREADS,
+                l2_budget_bytes=CHRONO_DEFAULT_L2_BUDGET_BYTES,
+            )
 
     @cute.jit
     def _final_cta_reset(
@@ -6693,6 +6897,8 @@ def _compile_w4a8_persistent_ffn_cached(
     fuse_post_mhc: bool,
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
+    chrono_prewarm: bool = False,
+    chrono_prefetch_mode: str = "tma_bulk",
 ):
     resolved_inbox_rows = max_rows if inbox_max_rows is None else int(inbox_max_rows)
     kernel = W4A8PersistentFFNMegakernel(
@@ -6710,6 +6916,8 @@ def _compile_w4a8_persistent_ffn_cached(
         fuse_post_mhc=fuse_post_mhc,
         two_shot_w1_min=two_shot_w1_min,
         inbox_max_rows=resolved_inbox_rows,
+        chrono_prewarm=bool(chrono_prewarm),
+        chrono_prefetch_mode=str(chrono_prefetch_mode),
     )
     key = (
         int(num_experts),
@@ -6727,6 +6935,8 @@ def _compile_w4a8_persistent_ffn_cached(
         bool(fuse_post_mhc),
         int(two_shot_w1_min),
         int(resolved_inbox_rows),
+        bool(chrono_prewarm),
+        str(chrono_prefetch_mode),
     )
 
     def dummy(align: int = 16):
@@ -6778,8 +6988,13 @@ def _compile_w4a8_persistent_ffn_cached(
             Float32(10.0),  # swiglu_limit
             Float32(1e-6),  # pm_norm_eps
             Float32(0.0),  # pm_min_amax
+            dummy(16),  # chrono_next_w13_rp
+            dummy(4),  # chrono_next_expert_ids
+            Int32(0),  # chrono_num_predicted
+            Int32(0),  # chrono_next_num_experts
+            Int64(0),  # chrono_expert_stride_bytes
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 33, key),
+            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 35, key),
         )
         # Eagerly materialize device CUDA module on this rank's context so concurrent
         # multi-GPU Push-v2 launches never trigger lazy cuModuleLoadData context syncs.
@@ -6804,6 +7019,8 @@ def _compile_w4a8_persistent_ffn_cached(
             "fuse_post_mhc": bool(fuse_post_mhc),
             "two_shot_w1_min": int(two_shot_w1_min),
             "inbox_max_rows": int(resolved_inbox_rows),
+            "chrono_prewarm": bool(chrono_prewarm),
+            "chrono_prefetch_mode": str(chrono_prefetch_mode),
         },
     )
 
@@ -6825,12 +7042,19 @@ def compile_w4a8_persistent_ffn(
     fuse_post_mhc: bool = False,
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
+    chrono_prewarm: bool = False,
+    chrono_prefetch_mode: str = "tma_bulk",
 ):
     """Compile (or fetch cached) native CuTe DSL persistent FFN megakernel."""
     device_index = resolve_cuda_device_index(device)
     resolved_sms = (
         get_active_sm_count(device_index) if sm_count is None else int(sm_count)
     )
+    eff_chrono_mode = str(chrono_prefetch_mode) if chrono_prewarm else "tma_bulk"
+    if eff_chrono_mode not in CHRONO_PREFETCH_MODES:
+        raise ValueError(
+            f"chrono_prefetch_mode must be in {CHRONO_PREFETCH_MODES}, got {chrono_prefetch_mode!r}"
+        )
     resolved_inbox_rows = int(max_rows if inbox_max_rows is None else inbox_max_rows)
     return _compile_w4a8_persistent_ffn_cached(
         device_index,
@@ -6848,6 +7072,8 @@ def compile_w4a8_persistent_ffn(
         bool(fuse_post_mhc),
         int(two_shot_w1_min),
         resolved_inbox_rows,
+        bool(chrono_prewarm),
+        eff_chrono_mode,
     )
 
 
@@ -6887,6 +7113,10 @@ def launch_w4a8_persistent_ffn(
     post_mhc: dict[str, Any] | None = None,
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
+    chrono_next_w13_rp: torch.Tensor | None = None,
+    chrono_next_expert_ids: torch.Tensor | None = None,
+    chrono_num_predicted: int | None = None,
+    chrono_prefetch_mode: str = "tma_bulk",
     compiled: Any | None = None,
 ) -> torch.Tensor:
     """Launch the native CuTe DSL persistent FFN megakernel (M = 1..96)."""
@@ -7029,6 +7259,23 @@ def launch_w4a8_persistent_ffn(
         pm_min_amax = 0.0
 
     device = y_norm.device
+    (
+        chrono_enabled,
+        chrono_w13_t,
+        chrono_ids_t,
+        chrono_n_pred,
+        chrono_next_e,
+        chrono_stride_b,
+    ) = prepare_chrono_prewarm_launch_args(
+        chrono_next_w13_rp=chrono_next_w13_rp,
+        chrono_next_expert_ids=chrono_next_expert_ids,
+        chrono_num_predicted=chrono_num_predicted,
+        chrono_prefetch_mode=chrono_prefetch_mode,
+        device=device,
+        device_name="y_norm.device",
+        fallback_w13_rp=w13_rp,
+        fallback_expert_ids=nv_tensor,
+    )
     device_index = resolve_cuda_device_index(device)
     peer_ptrs_tensor = (
         pack_peer_ptrs_tensor(allreduce_peer_ptrs, device, world_size=world_size)
@@ -7053,6 +7300,8 @@ def launch_w4a8_persistent_ffn(
             fuse_post_mhc=fuse_post,
             two_shot_w1_min=two_shot_w1_min,
             inbox_max_rows=inbox_max_rows,
+            chrono_prewarm=chrono_enabled,
+            chrono_prefetch_mode=chrono_prefetch_mode,
         )
     else:
         expected_meta = {
@@ -7074,6 +7323,10 @@ def launch_w4a8_persistent_ffn(
             expected_meta["sm_count"] = int(sm_count)
         if inbox_max_rows is not None:
             expected_meta["inbox_max_rows"] = int(inbox_max_rows)
+        expected_meta["chrono_prewarm"] = bool(chrono_enabled)
+        expected_meta["chrono_prefetch_mode"] = (
+            str(chrono_prefetch_mode) if chrono_enabled else "tma_bulk"
+        )
         validate_compiled_meta(compiled, "w4a8_persistent_ffn", expected_meta)
 
     def ptr(tensor: torch.Tensor, align: int = 16):
@@ -7125,6 +7378,11 @@ def launch_w4a8_persistent_ffn(
                 Float32(float(swiglu_limit)),
                 Float32(pm_norm_eps),
                 Float32(pm_min_amax),
+                ptr(chrono_w13_t, 16),
+                ptr(chrono_ids_t, 4),
+                Int32(chrono_n_pred),
+                Int32(chrono_next_e),
+                Int64(chrono_stride_b),
                 current_cuda_stream(),
             ),
         )

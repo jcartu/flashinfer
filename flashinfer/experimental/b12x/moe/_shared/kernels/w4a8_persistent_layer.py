@@ -77,6 +77,10 @@ from .persistent_layer._attn_tail import (
     run_xa_chunk,
     run_xnorm_and_quant_task,
 )
+from .persistent_layer._chrono_prefetch import (
+    CHRONO_PREFETCH_MODES,
+    prepare_chrono_prewarm_launch_args,
+)
 from .persistent_layer._csf import CSF_INLINE_SUPPORTS_BRANCHLESS, make_csf_readers
 from .persistent_layer._intrinsics import (
     atom_add_acq_rel_gpu_i32,
@@ -196,6 +200,8 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         two_shot_w0_min: int = PUSH_V2_TWO_SHOT_W0_MIN_M,
         two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
         inbox_max_rows: int | None = None,
+        chrono_prewarm: bool = False,
+        chrono_prefetch_mode: str = "tma_bulk",
     ):
         if mode not in LAYER_SUPPORTED_MODES:
             raise ValueError(f"mode must be in {LAYER_SUPPORTED_MODES}, got {mode!r}")
@@ -237,6 +243,13 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         )
 
         self.num_experts = num_experts
+        if chrono_prefetch_mode not in CHRONO_PREFETCH_MODES:
+            raise ValueError(
+                f"chrono_prefetch_mode must be in {CHRONO_PREFETCH_MODES}, got {chrono_prefetch_mode!r}"
+            )
+        self.chrono_prewarm = bool(chrono_prewarm)
+        self.chrono_prefetch_mode = str(chrono_prefetch_mode)
+        self.chrono_use_tma_bulk = self.chrono_prefetch_mode == "tma_bulk"
         self.top_k = top_k
         self.hidden = hidden
         self.intermediate = intermediate
@@ -495,6 +508,11 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         swiglu_limit: Float32,
         pm_norm_eps: Float32,
         pm_min_amax: Float32,
+        chrono_next_w13_rp: cute.Pointer,
+        chrono_next_expert_ids: cute.Pointer,
+        chrono_num_predicted: Int32,
+        chrono_next_num_experts: Int32,
+        chrono_expert_stride_bytes: Int64,
         stream: cuda.CUstream,
     ):
         flat = cute.make_layout((1,))
@@ -561,6 +579,11 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
             swiglu_limit,
             pm_norm_eps,
             pm_min_amax,
+            cute.make_tensor(chrono_next_w13_rp, flat),
+            cute.make_tensor(chrono_next_expert_ids, flat),
+            chrono_num_predicted,
+            chrono_next_num_experts,
+            chrono_expert_stride_bytes,
         ).launch(
             grid=(self.grid_ctas, 1, 1),
             block=[LAYER_THREADS, 1, 1],
@@ -634,6 +657,11 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
         swiglu_limit: Float32,
         pm_norm_eps: Float32,
         pm_min_amax: Float32,
+        chrono_next_w13_rp: cute.Tensor,
+        chrono_next_expert_ids: cute.Tensor,
+        chrono_num_predicted: Int32,
+        chrono_next_num_experts: Int32,
+        chrono_expert_stride_bytes: Int64,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
@@ -1654,6 +1682,11 @@ class W4A8PersistentLayerMegakernel(W4A8PersistentFFNMegakernel):
             swiglu_limit,
             pm_norm_eps,
             pm_min_amax,
+            chrono_next_w13_rp,
+            chrono_next_expert_ids,
+            chrono_num_predicted,
+            chrono_next_num_experts,
+            chrono_expert_stride_bytes,
         )
 
         # Final CTA Self-Reset + Epoch Advance + PDL Launch Dependents
@@ -1694,6 +1727,8 @@ def _compile_w4a8_persistent_layer_cached(
     two_shot_w0_min: int = PUSH_V2_TWO_SHOT_W0_MIN_M,
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
+    chrono_prewarm: bool = False,
+    chrono_prefetch_mode: str = "tma_bulk",
 ):
     resolved_inbox_rows = max_rows if inbox_max_rows is None else int(inbox_max_rows)
     kernel = W4A8PersistentLayerMegakernel(
@@ -1714,6 +1749,8 @@ def _compile_w4a8_persistent_layer_cached(
         two_shot_w0_min=two_shot_w0_min,
         two_shot_w1_min=two_shot_w1_min,
         inbox_max_rows=resolved_inbox_rows,
+        chrono_prewarm=bool(chrono_prewarm),
+        chrono_prefetch_mode=str(chrono_prefetch_mode),
     )
     key = (
         str(mode),
@@ -1734,6 +1771,8 @@ def _compile_w4a8_persistent_layer_cached(
         int(two_shot_w0_min),
         int(two_shot_w1_min),
         int(resolved_inbox_rows),
+        bool(chrono_prewarm),
+        str(chrono_prefetch_mode),
     )
 
     def dummy(align: int = 16):
@@ -1769,9 +1808,14 @@ def _compile_w4a8_persistent_layer_cached(
             Float32(7.0),  # swiglu_limit
             Float32(1e-6),  # pm_norm_eps
             Float32(0.0),  # pm_min_amax
+            dummy(16),  # chrono_next_w13_rp
+            dummy(4),  # chrono_next_expert_ids
+            Int32(0),  # chrono_num_predicted
+            Int32(0),  # chrono_next_num_experts
+            Int64(0),  # chrono_expert_stride_bytes
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "moe.w4a8.persistent_layer", 35, key
+                "moe.w4a8.persistent_layer", 37, key
             ),
         )
         # Eagerly materialize CUDA module on this device before multi-GPU collective launch
@@ -1800,6 +1844,8 @@ def _compile_w4a8_persistent_layer_cached(
             "two_shot_w0_min": int(two_shot_w0_min),
             "two_shot_w1_min": int(two_shot_w1_min),
             "inbox_max_rows": int(resolved_inbox_rows),
+            "chrono_prewarm": bool(chrono_prewarm),
+            "chrono_prefetch_mode": str(chrono_prefetch_mode),
         },
     )
 
@@ -1823,6 +1869,8 @@ def compile_w4a8_persistent_layer(
     two_shot_w0_min: int = PUSH_V2_TWO_SHOT_W0_MIN_M,
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
+    chrono_prewarm: bool = False,
+    chrono_prefetch_mode: str = "tma_bulk",
     device: torch.device | int | None = None,
 ):
     """Precompile and cache a specialized W4A8 persistent layer megakernel."""
@@ -1830,6 +1878,11 @@ def compile_w4a8_persistent_layer(
     if sm_count is None:
         sm_count = get_active_sm_count(torch.device(f"cuda:{device_index}"))
     oa_dim = default_oa_for_intermediate(intermediate) if oa is None else int(oa)
+    eff_chrono_mode = str(chrono_prefetch_mode) if chrono_prewarm else "tma_bulk"
+    if eff_chrono_mode not in CHRONO_PREFETCH_MODES:
+        raise ValueError(
+            f"chrono_prefetch_mode must be in {CHRONO_PREFETCH_MODES}, got {chrono_prefetch_mode!r}"
+        )
     resolved_inbox_rows = int(max_rows if inbox_max_rows is None else inbox_max_rows)
     return _compile_w4a8_persistent_layer_cached(
         device_index,
@@ -1850,6 +1903,8 @@ def compile_w4a8_persistent_layer(
         int(two_shot_w0_min),
         int(two_shot_w1_min),
         resolved_inbox_rows,
+        bool(chrono_prewarm),
+        eff_chrono_mode,
     )
 
 
@@ -1938,6 +1993,10 @@ def launch_w4a8_persistent_layer(
     pm_next_a_smma: torch.Tensor | None = None,
     pm_norm_eps: float | None = None,
     pm_min_amax: float = 0.0,
+    chrono_next_w13_rp: torch.Tensor | None = None,
+    chrono_next_expert_ids: torch.Tensor | None = None,
+    chrono_num_predicted: int | None = None,
+    chrono_prefetch_mode: str = "tma_bulk",
     compiled: Any | None = None,
 ) -> torch.Tensor:
     """Launch the unified SM120 persistent layer megakernel (full_tail or ffn_only)."""
@@ -2158,6 +2217,24 @@ def launch_w4a8_persistent_layer(
     sh_dn_k_stride = validate_sh_dn_k_stride(intermediate, sh_dn_vals)
     eff_pm_norm_eps = norm_eps if pm_norm_eps is None else float(pm_norm_eps)
 
+    (
+        chrono_enabled,
+        chrono_w13_t,
+        chrono_ids_t,
+        chrono_n_pred,
+        chrono_next_e,
+        chrono_stride_b,
+    ) = prepare_chrono_prewarm_launch_args(
+        chrono_next_w13_rp=chrono_next_w13_rp,
+        chrono_next_expert_ids=chrono_next_expert_ids,
+        chrono_num_predicted=chrono_num_predicted,
+        chrono_prefetch_mode=chrono_prefetch_mode,
+        device=combined_out.device,
+        device_name="combined_out.device",
+        fallback_w13_rp=w13_rp,
+        fallback_expert_ids=valid_tokens_t,
+    )
+
     if compiled is None:
         compiled = compile_w4a8_persistent_layer(
             mode=mode,
@@ -2176,6 +2253,8 @@ def launch_w4a8_persistent_layer(
             two_shot_w0_min=two_shot_w0_min,
             two_shot_w1_min=two_shot_w1_min,
             inbox_max_rows=inbox_max_rows,
+            chrono_prewarm=chrono_enabled,
+            chrono_prefetch_mode=chrono_prefetch_mode,
             device=combined_out.device,
         )
     else:
@@ -2198,77 +2277,87 @@ def launch_w4a8_persistent_layer(
         }
         if inbox_max_rows is not None:
             expected_meta["inbox_max_rows"] = int(inbox_max_rows)
+        expected_meta["chrono_prewarm"] = bool(chrono_enabled)
+        expected_meta["chrono_prefetch_mode"] = (
+            str(chrono_prefetch_mode) if chrono_enabled else "tma_bulk"
+        )
         validate_compiled_meta(compiled, "w4a8_persistent_layer", expected_meta)
 
-    stream = current_cuda_stream()
-    run_compiled(
-        compiled,
-        (
-            _tensor_ptr(o_attn),
-            _tensor_ptr(cos_sin),
-            _tensor_ptr(wo_a_vals),
-            _tensor_ptr(wo_a_scale_mma),
-            _tensor_ptr(wo_b_vals),
-            _tensor_ptr(wo_b_scale_mma),
-            _tensor_ptr(resid0),
-            _tensor_ptr(attn_post),
-            _tensor_ptr(attn_comb),
-            _tensor_ptr(attn_pre),
-            _tensor_ptr(fn),
-            _tensor_ptr(hc_scale),
-            _tensor_ptr(hc_base),
-            _tensor_ptr(ffn_norm),
-            _tensor_ptr(resid1),
-            _tensor_ptr(ffn_pre),
-            _tensor_ptr(ffn_post),
-            _tensor_ptr(ffn_comb),
-            _tensor_ptr(y_norm_t),
-            _tensor_ptr(w_router),
-            _tensor_ptr(correction_bias),
-            _tensor_ptr(vision_bias_t),
-            _tensor_ptr(image_mask_t, 1),
-            _tensor_ptr(valid_tokens_t, 4),
-            _tensor_ptr(positions_t, 8),
-            _tensor_ptr(w13_rp),
-            _tensor_ptr(w13_sfb),
-            _tensor_ptr(w2_rp),
-            _tensor_ptr(w2_sfb),
-            _tensor_ptr(sh_gu_vals),
-            _tensor_ptr(sh_gu_scale_mma),
-            _tensor_ptr(sh_dn_vals),
-            _tensor_ptr(sh_dn_scale_mma),
-            _tensor_ptr(ws),
-            _tensor_ptr(combined_out),
-            _tensor_ptr(peer_ptrs_t, 8),
-            _tensor_ptr(pm_resid1_t),
-            _tensor_ptr(pm_ffn_post_t),
-            _tensor_ptr(pm_ffn_comb_t),
-            _tensor_ptr(pm_ffn_pre_t),
-            _tensor_ptr(pm_next_norm_t),
-            _tensor_ptr(pm_next_resid_t),
-            _tensor_ptr(pm_next_norm_out_t),
-            _tensor_ptr(pm_next_a_vals_t),
-            _tensor_ptr(pm_next_a_smma_t),
-            Int32(m_tokens),
-            Int32(o_stride_val),
-            Int32(ffn_norm_is_bf16),
-            Int32(has_vision_bias),
-            Int32(has_valid_tokens),
-            Int32(positions_mode),
-            Int32(sh_dn_k_stride),
-            Int32(rank),
-            Int32(pm_norm_is_bf16),
-            Int32(pm_emit_mxfp8),
-            Int32(pm_mma_tile_m_stride),
-            Float32(norm_eps),
-            Float32(hc_eps),
-            Float32(routed_scaling_factor),
-            Float32(swiglu_limit),
-            Float32(eff_pm_norm_eps),
-            Float32(pm_min_amax),
-            stream,
-        ),
-    )
+    with torch.cuda.device(combined_out.device):
+        stream = current_cuda_stream()
+        run_compiled(
+            compiled,
+            (
+                _tensor_ptr(o_attn),
+                _tensor_ptr(cos_sin),
+                _tensor_ptr(wo_a_vals),
+                _tensor_ptr(wo_a_scale_mma),
+                _tensor_ptr(wo_b_vals),
+                _tensor_ptr(wo_b_scale_mma),
+                _tensor_ptr(resid0),
+                _tensor_ptr(attn_post),
+                _tensor_ptr(attn_comb),
+                _tensor_ptr(attn_pre),
+                _tensor_ptr(fn),
+                _tensor_ptr(hc_scale),
+                _tensor_ptr(hc_base),
+                _tensor_ptr(ffn_norm),
+                _tensor_ptr(resid1),
+                _tensor_ptr(ffn_pre),
+                _tensor_ptr(ffn_post),
+                _tensor_ptr(ffn_comb),
+                _tensor_ptr(y_norm_t),
+                _tensor_ptr(w_router),
+                _tensor_ptr(correction_bias),
+                _tensor_ptr(vision_bias_t),
+                _tensor_ptr(image_mask_t, 1),
+                _tensor_ptr(valid_tokens_t, 4),
+                _tensor_ptr(positions_t, 8),
+                _tensor_ptr(w13_rp),
+                _tensor_ptr(w13_sfb),
+                _tensor_ptr(w2_rp),
+                _tensor_ptr(w2_sfb),
+                _tensor_ptr(sh_gu_vals),
+                _tensor_ptr(sh_gu_scale_mma),
+                _tensor_ptr(sh_dn_vals),
+                _tensor_ptr(sh_dn_scale_mma),
+                _tensor_ptr(ws),
+                _tensor_ptr(combined_out),
+                _tensor_ptr(peer_ptrs_t, 8),
+                _tensor_ptr(pm_resid1_t),
+                _tensor_ptr(pm_ffn_post_t),
+                _tensor_ptr(pm_ffn_comb_t),
+                _tensor_ptr(pm_ffn_pre_t),
+                _tensor_ptr(pm_next_norm_t),
+                _tensor_ptr(pm_next_resid_t),
+                _tensor_ptr(pm_next_norm_out_t),
+                _tensor_ptr(pm_next_a_vals_t),
+                _tensor_ptr(pm_next_a_smma_t),
+                Int32(m_tokens),
+                Int32(o_stride_val),
+                Int32(ffn_norm_is_bf16),
+                Int32(has_vision_bias),
+                Int32(has_valid_tokens),
+                Int32(positions_mode),
+                Int32(sh_dn_k_stride),
+                Int32(rank),
+                Int32(pm_norm_is_bf16),
+                Int32(pm_emit_mxfp8),
+                Int32(pm_mma_tile_m_stride),
+                Float32(norm_eps),
+                Float32(hc_eps),
+                Float32(routed_scaling_factor),
+                Float32(swiglu_limit),
+                Float32(eff_pm_norm_eps),
+                Float32(pm_min_amax),
+                _tensor_ptr(chrono_w13_t, 16),
+                _tensor_ptr(chrono_ids_t, 4),
+                Int32(chrono_n_pred),
+                Int32(chrono_next_e),
+                Int64(chrono_stride_b),
+                stream,
+            ),
+        )
     return combined_out
 
 

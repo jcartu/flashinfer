@@ -13,12 +13,42 @@ from typing import TYPE_CHECKING, Any
 
 # Lazy re-exports in __getattr__() dispatch exclusively across these modules.
 __b12x_source_dependencies__ = (
+    "._shared.kernels.persistent_layer._chrono_prefetch",
     "._shared.kernels.trellismx_persistent_layer",
     "._shared.kernels.w4a8_persistent_ffn",
     "._shared.kernels.w4a8_persistent_layer",
 )
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    # CHRONO-EXPERT AllReduce-bubble SM120 L2 expert pre-warm
+    "CHRONO_DEFAULT_L2_BUDGET_BYTES": (
+        "._shared.kernels.persistent_layer._chrono_prefetch",
+        "CHRONO_DEFAULT_L2_BUDGET_BYTES",
+    ),
+    "CHRONO_PREFETCH_MODES": (
+        "._shared.kernels.persistent_layer._chrono_prefetch",
+        "CHRONO_PREFETCH_MODES",
+    ),
+    "ChronoPrewarmPlan": (
+        "._shared.kernels.persistent_layer._chrono_prefetch",
+        "ChronoPrewarmPlan",
+    ),
+    "compile_chrono_expert_l2_prewarm": (
+        "._shared.kernels.persistent_layer._chrono_prefetch",
+        "compile_chrono_expert_l2_prewarm",
+    ),
+    "compute_chrono_prewarm_plan": (
+        "._shared.kernels.persistent_layer._chrono_prefetch",
+        "compute_chrono_prewarm_plan",
+    ),
+    "launch_chrono_expert_l2_prewarm": (
+        "._shared.kernels.persistent_layer._chrono_prefetch",
+        "launch_chrono_expert_l2_prewarm",
+    ),
+    "w4a8_expert_w13_stride_bytes": (
+        "._shared.kernels.persistent_layer._chrono_prefetch",
+        "w4a8_expert_w13_stride_bytes",
+    ),
     # W4A8 persistent FFN megakernel
     "PERSISTENT_FFN_HIDDEN": (
         "._shared.kernels.w4a8_persistent_ffn",
@@ -146,6 +176,15 @@ _EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 if TYPE_CHECKING:
+    from ._shared.kernels.persistent_layer._chrono_prefetch import (  # noqa: F401
+        CHRONO_DEFAULT_L2_BUDGET_BYTES,
+        CHRONO_PREFETCH_MODES,
+        ChronoPrewarmPlan,
+        compile_chrono_expert_l2_prewarm,
+        compute_chrono_prewarm_plan,
+        launch_chrono_expert_l2_prewarm,
+        w4a8_expert_w13_stride_bytes,
+    )
     from ._shared.kernels.trellismx_persistent_layer import (  # noqa: F401
         TRELLISMX_SUPPORTED_INTERS,
         TRELLISMX_SUPPORTED_OA,

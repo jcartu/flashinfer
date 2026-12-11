@@ -22,6 +22,24 @@ from ._attn_tail import (
     run_xa_chunk,
     run_xnorm_and_quant_task,
 )
+from ._chrono_prefetch import (
+    CHRONO_DEFAULT_L2_BUDGET_BYTES,
+    CHRONO_DEFAULT_TMA_CHUNK_BYTES,
+    CHRONO_EVICT_LAST_LINE_BYTES,
+    CHRONO_PREFETCH_MODES,
+    ChronoPrewarmPlan,
+    chrono_compute_device_geometry,
+    chrono_prefetch_bubble_drain,
+    chrono_prefetch_one_chunk,
+    compile_chrono_expert_l2_prewarm,
+    compute_chrono_prewarm_plan,
+    cp_async_bulk_prefetch_l2,
+    launch_chrono_expert_l2_prewarm,
+    prefetch_global_l2_evict_last_256b,
+    push_v2_poll_and_reduce_v4_chrono,
+    push_v2_poll_s1_v4_chrono,
+    w4a8_expert_w13_stride_bytes,
+)
 from ._csf import CSF_INLINE_SUPPORTS_BRANCHLESS, make_csf_readers
 from ._layout import (
     CTRL_WORDS,
@@ -70,6 +88,22 @@ from ._push_v2 import (
 )
 
 __all__ = [
+    "CHRONO_DEFAULT_L2_BUDGET_BYTES",
+    "CHRONO_DEFAULT_TMA_CHUNK_BYTES",
+    "CHRONO_EVICT_LAST_LINE_BYTES",
+    "CHRONO_PREFETCH_MODES",
+    "ChronoPrewarmPlan",
+    "chrono_compute_device_geometry",
+    "chrono_prefetch_bubble_drain",
+    "chrono_prefetch_one_chunk",
+    "compile_chrono_expert_l2_prewarm",
+    "compute_chrono_prewarm_plan",
+    "cp_async_bulk_prefetch_l2",
+    "launch_chrono_expert_l2_prewarm",
+    "prefetch_global_l2_evict_last_256b",
+    "push_v2_poll_and_reduce_v4_chrono",
+    "push_v2_poll_s1_v4_chrono",
+    "w4a8_expert_w13_stride_bytes",
     "CSF_INLINE_SUPPORTS_BRANCHLESS",
     "CTRL_WORDS",
     "LAYER_HC",
