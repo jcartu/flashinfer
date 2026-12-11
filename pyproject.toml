@@ -87,6 +87,7 @@ exclude = [
 "flashinfer.experimental.hc_sum_sm100" = ["csrc/**", "README.md", "SOURCES.md"]
 "flashinfer.experimental.b12x.comm.roce" = ["*.c"]
 "flashinfer.experimental.b12x.loader" = ["*.c", "*.h"]
+"flashinfer.experimental.b12x.gkv2_stream" = ["*.hpp", "*.cuh", "*.cpp", "*.cu", "README.md"]
 # Cake-exported packages (flashinfer-ai/flashinfer#6553): the generated csrc tree plus the
 # build manifest (build.json) their cake_build loader reads; prebuilt aot/ libraries never ship.
 "flashinfer.experimental.cake.cake_rmsnorm_det_train" = ["csrc/**", "build.json"]
