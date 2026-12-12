@@ -30,7 +30,7 @@ def _encode_csf_source(scales: torch.Tensor, *, quantization: str = "nvfp4"):
 
 
 def _prepare(plan, device: torch.device) -> None:
-    with PreparationSession(device=device) as session:
+    with PreparationSession(device=device, autotune=False) as session:
         session.prepare(
             (
                 plan.request(
@@ -1091,7 +1091,7 @@ def test_parallel_small_prefill_task_builder_matches_reference(
 
 
 @_requires_sm120
-@pytest.mark.parametrize("tokens", [1, 16])
+@pytest.mark.parametrize("tokens", [1, 16, 32])
 def test_nvfp4_large_finite_gains_match_unit_gains(tokens: int):
     """Verify g_num = g_den = 2^120 matches g_num = g_den = 1.0 in both decode and prefill."""
     device = torch.device("cuda")
@@ -1122,8 +1122,12 @@ def test_nvfp4_large_finite_gains_match_unit_gains(tokens: int):
     )
     plan = situ_moe.plan(caps)
     _prepare(plan, device)
-    assert require_prepared(plan, "moe.situ_moe").config.use_decode_kernel is (
-        tokens == 1
+    expected_decode = tokens <= (
+        16 if torch.cuda.get_device_capability(device) == (12, 1) else 4
+    )
+    assert (
+        require_prepared(plan, "moe.situ_moe").config.use_decode_kernel
+        is expected_decode
     )
     scratch = _alloc_aligned_scratch(plan)
     out_unit = torch.empty_like(x)
@@ -1359,8 +1363,15 @@ def test_cuda_graph_capture_and_bit_exact_replay(
     )
     plan = situ_moe.plan(caps)
     _prepare(plan, device)
-    assert require_prepared(plan, "moe.situ_moe").config.use_decode_kernel is (
-        tokens <= 4
+    expected_decode = tokens <= (
+        16
+        if weight_format == "nvfp4"
+        and torch.cuda.get_device_capability(device) == (12, 1)
+        else 4
+    )
+    assert (
+        require_prepared(plan, "moe.situ_moe").config.use_decode_kernel
+        is expected_decode
     )
     scratch = _alloc_aligned_scratch(plan)
     out_eager = torch.empty_like(x)

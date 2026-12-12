@@ -291,7 +291,10 @@ def validate_query(query: SituMoeQuery) -> None:
             raise ValueError(
                 f"nvfp4 situ_moe requires intermediate % 128 == 0, got {query.intermediate}"
             )
-        for name, k_dim in (("hidden", query.hidden), ("intermediate", query.intermediate)):
+        for name, k_dim in (
+            ("hidden", query.hidden),
+            ("intermediate", query.intermediate),
+        ):
             q_smem = quant_nvfp4_smem_bytes(k_dim)
             if q_smem > SMEM_LIMIT_BYTES:
                 raise ValueError(
@@ -325,28 +328,44 @@ def validate_query(query: SituMoeQuery) -> None:
         )
 
 
+def _is_sm121(device) -> bool:
+    if device is None:
+        return False
+    cap = getattr(device, "compute_capability", None)
+    if cap is None:
+        cap = getattr(getattr(device, "identity", None), "compute_capability", None)
+    return cap == (12, 1)
+
+
 def default_config(query: SituMoeQuery, device=None) -> SituMoeConfig:
-    del device
     fitting = [tm for tm in (16, 32, 64, 128) if _prefill_tile_fits_smem(query, tm)]
     can_decode = query.max_tokens <= DECODE_MAX_TOKENS and _decode_fits_smem(query)
-    # The warp-specialized SIMT decode kernel wins at M <= 4 (1-4 tokens/expert).
-    # At M >= 8, skewed/concentrated routing puts 4-16 tokens on hot experts where
-    # the Tensor-Core BM=16 kernel processes all routed tokens in one weight pass.
+    is_sm121 = _is_sm121(device)
+    # On SM120, the warp-specialized SIMT decode kernel wins at M <= 4 while
+    # Tensor-Core BM=16 wins at M >= 8. On SM121 (48 SMs, 273 GB/s LPDDR5X), NVFP4
+    # remains weight-bandwidth bound through M <= 16 across both uniform and skewed
+    # routes, avoiding prefill route-pack/build-tasks overhead.
     # Fall back to decode whenever no prefill tile fits SMEM and decode is legal.
-    use_decode = (
-        query.max_tokens <= DEFAULT_DECODE_MAX_TOKENS and can_decode
-    ) or (not fitting and can_decode)
+    decode_limit = (
+        DECODE_MAX_TOKENS
+        if is_sm121 and query.weight_format == "nvfp4"
+        else DEFAULT_DECODE_MAX_TOKENS
+    )
+    use_decode = (query.max_tokens <= decode_limit and can_decode) or (
+        not fitting and can_decode
+    )
     if use_decode:
         return SituMoeConfig(
             use_decode_kernel=True,
             prefill_tile_m=0,
             fused_route_sum=False,
         )
-    preferred_m = (
-        16
-        if query.max_tokens <= 256
-        else (128 if query.max_tokens >= 2048 else 64)
-    )
+    if is_sm121 and 192 <= query.max_tokens <= 256:
+        preferred_m = 32
+    else:
+        preferred_m = (
+            16 if query.max_tokens <= 256 else (128 if query.max_tokens >= 2048 else 64)
+        )
     below = [tm for tm in fitting if tm <= preferred_m]
     tile_m = below[-1] if below else fitting[0]
     fused_sum = not query.deterministic_output
@@ -373,7 +392,9 @@ def validate_config(query: SituMoeQuery, config: SituMoeConfig, device=None) -> 
     if config.use_decode_kernel and config.fused_route_sum:
         raise ValueError("fused_route_sum is only supported on prefill MMA kernels")
     if query.deterministic_output and config.fused_route_sum:
-        raise ValueError("fused_route_sum cannot be enabled when deterministic_output=True")
+        raise ValueError(
+            "fused_route_sum cannot be enabled when deterministic_output=True"
+        )
     if config.use_decode_kernel:
         if config.prefill_tile_m not in (0, 16, 32, 64, 128):
             raise ValueError(
@@ -405,7 +426,7 @@ def _validate_query(query, device):
 
 
 def _parameters(query: SituMoeQuery, device):
-    base = default_config(query, device)
+    del device
     can_decode = query.max_tokens <= DECODE_MAX_TOKENS and _decode_fits_smem(query)
     fitting_tiles = tuple(
         tm for tm in (16, 32, 64, 128) if _prefill_tile_fits_smem(query, tm)
@@ -420,6 +441,7 @@ def _parameters(query: SituMoeQuery, device):
         decode_choices = (False,)
         tile_m_choices = fitting_tiles
     fused_choices = (False,) if query.deterministic_output else (False, True)
+    default_prefill_fused = not query.deterministic_output
     return ParameterSpace.create(
         TUNING.knobs,
         values={
@@ -429,9 +451,15 @@ def _parameters(query: SituMoeQuery, device):
         },
         efficiency_predicates=(
             lambda p: (
-                p["use_decode_kernel"] == base.use_decode_kernel
-                and p["prefill_tile_m"] == base.prefill_tile_m
-                and p["fused_route_sum"] == base.fused_route_sum
+                p["use_decode_kernel"]
+                or (
+                    p["fused_route_sum"] == default_prefill_fused
+                    and (
+                        query.max_tokens > DECODE_MAX_TOKENS
+                        or not fitting_tiles
+                        or p["prefill_tile_m"] == fitting_tiles[0]
+                    )
+                )
             ),
         ),
         autotune_effort=query.autotune_effort,
@@ -472,7 +500,7 @@ TUNING = TuningContract(
             otherwise=False,
         ),
     ),
-    candidate_contract_version=3,
+    candidate_contract_version=4,
     parameters=_parameters,
     materialize=_materialize,
 )

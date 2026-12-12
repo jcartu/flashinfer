@@ -336,7 +336,7 @@ def main() -> int:
             has_csf=False,
         )
         plan_d = situ_moe.plan(caps_d)
-        with PreparationSession(device=device) as session:
+        with PreparationSession(device=device, autotune=False) as session:
             session.prepare(
                 (
                     plan_c.request(
@@ -468,7 +468,7 @@ def main() -> int:
             max_tokens=m,
         )
         plan_m = situ_moe.plan(caps_m)
-        with PreparationSession(device=device) as session:
+        with PreparationSession(device=device, autotune=False) as session:
             session.prepare(
                 (
                     plan_m.request(
