@@ -63,12 +63,12 @@ static uint64_t pctl(uint64_t* v, int n, int pct) {
 // reservation a treatment trial left on its word. Each word has its own 4 KiB page, so its own
 // exclusive reservation granule (at most 2 KiB). kStoreTrials trials of each kind alternate.
 enum { kStoreTrials = 50 };
-static uint32_t trial_word __attribute__((aligned(4096))) = UINT32_MAX;    // no trial yet
-static uint32_t control_word __attribute__((aligned(4096))) = UINT32_MAX;  // no trial yet
+static uint64_t trial_word __attribute__((aligned(4096))) = UINT64_MAX;    // no trial yet
+static uint64_t control_word __attribute__((aligned(4096))) = UINT64_MAX;  // no trial yet
 static uint64_t stored_at __attribute__((aligned(4096)));
-static uint32_t park_word __attribute__((aligned(4096))) = 5;  // parks of the timing checks
+static uint64_t park_word __attribute__((aligned(4096))) = 5;  // parks of the timing checks
 
-static uint32_t* trial_word_for(uint32_t i) { return (i & 1u) ? &control_word : &trial_word; }
+static uint64_t* trial_word_for(uint32_t i) { return (i & 1u) ? &control_word : &trial_word; }
 
 // Reference wait, independent of roce_wait_change(): a bare WFET with no exclusive monitor armed,
 // which only events and the deadline end.
@@ -87,12 +87,13 @@ static inline void reference_wait(uint64_t deadline) {
 static void* store_trials(void* arg) {
   (void)arg;
   for (uint32_t i = 0; i < 2 * kStoreTrials; i++) {
-    uint32_t* word = trial_word_for(i);
-    while (__atomic_load_n(word, __ATOMIC_ACQUIRE) != 2u * i) {
+    uint64_t* word = trial_word_for(i);
+    const uint64_t expected = (1ull << 32) | (2ull * i);
+    while (__atomic_load_n(word, __ATOMIC_ACQUIRE) != expected) {
     }
     usleep(200 + (i * 97u) % 500);
     __atomic_store_n(&stored_at, roce_cntvct(), __ATOMIC_RELAXED);
-    __atomic_store_n(word, 2u * i + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(word, expected + 1ull, __ATOMIC_RELEASE);
   }
   return NULL;
 }
@@ -101,13 +102,14 @@ static void* store_trials(void* arg) {
 // the counter readings are out of order. Odd trials are controls, waiting in reference_wait().
 static uint64_t store_trial(uint32_t i) {
   const uint64_t slice = roce_cntfrq() / 1000;
-  uint32_t* word = trial_word_for(i);
-  __atomic_store_n(word, 2u * i, __ATOMIC_RELEASE);
-  while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == 2u * i) {
+  uint64_t* word = trial_word_for(i);
+  const uint64_t expected = (1ull << 32) | (2ull * i);
+  __atomic_store_n(word, expected, __ATOMIC_RELEASE);
+  while (__atomic_load_n(word, __ATOMIC_ACQUIRE) == expected) {
     if (i & 1u) {
       reference_wait(roce_cntvct() + slice);
     } else {
-      roce_wait_change(word, 2u * i, roce_cntvct() + slice);
+      roce_wait_change(word, expected, roce_cntvct() + slice);
     }
   }
   const uint64_t now = roce_cntvct(), at = LOAD(stored_at);
@@ -151,16 +153,20 @@ static void check_wait_change(void) {
   CPU_SET(cpus[0], &one);
   rc = pthread_setaffinity_np(pthread_self(), sizeof(one), &one);
   assert(rc == 0);
-  // A value that already differs returns without parking: the best of three batches of 5000
-  // calls takes far less than 50 ms. Parking on each call would take at least about 0.3 s.
-  uint64_t best = UINT64_MAX;
-  for (int batch = 0; batch < 3; batch++) {
-    uint64_t t0 = roce_cntvct();
-    for (int i = 0; i < 5000; i++) roce_wait_change(&park_word, 4, t0 + f);
-    uint64_t t = roce_cntvct() - t0;
-    best = t < best ? t : best;
+  // A value that already differs returns without parking (both low-32 and high-32 bit diffs):
+  // the best of three batches of 5000 calls takes far less than 50 ms. Parking on each call would
+  // take at least about 0.3 s.
+  for (int hi = 0; hi < 2; hi++) {
+    const uint64_t stale = hi ? ((1ull << 32) | 5ull) : 4ull;
+    uint64_t best = UINT64_MAX;
+    for (int batch = 0; batch < 3; batch++) {
+      uint64_t t0 = roce_cntvct();
+      for (int i = 0; i < 5000; i++) roce_wait_change(&park_word, stale, t0 + f);
+      uint64_t t = roce_cntvct() - t0;
+      best = t < best ? t : best;
+    }
+    assert(best < f / 20);
   }
-  assert(best < f / 20);
   // Background wake interval: reference parks with the proxy's 1 ms deadline.
   const uint64_t wake = median_park(1, slice, 100);
   const int conclusive = wake >= f / 50000;  // at least 20 us
@@ -229,7 +235,7 @@ static void check_wait_change(void) {
 // One proxy context without HCAs: the idle loop's CQ drains and ring service are no-ops.
 typedef struct {
   roce_ctx_t ctx;
-  uint32_t control[ROCE_CTRL_BYTES / sizeof(uint32_t)];
+  _Alignas(8) uint8_t control[ROCE_CTRL_BYTES];
 } idle_rig_t;
 
 static idle_rig_t rig;
@@ -249,11 +255,14 @@ static void* run_proxy(void* arg) { return proxy_main(arg); }
 // releases it with resume(). `ring` only marks a ring context and is never dereferenced:
 // ring_service skips rank 0 (this rank) and origin 1 (ring_relays_origin is zero), and there are
 // no rails; with no HCAs the CQ drains poll nothing. Keep it that way if this fixture grows.
-static pthread_t start_idle(unsigned long long at, int hairpin_pacing, uint8_t* ring) {
+static pthread_t start_idle_seq(unsigned long long at, int hairpin_pacing, uint8_t* ring,
+                                uint64_t initial_seq) {
   memset(&rig, 0, sizeof(rig));
   rig.ctx.world = 2;
   rig.ctx.rank = 0;
-  rig.ctx.region = (uint8_t*)rig.control;
+  rig.ctx.region = rig.control;
+  rig.ctx.last_seq = initial_seq;
+  *ctrl_u64(rig.control, CTRL_SEQ) = initial_seq;
   rig.ctx.hairpin_pacing = hairpin_pacing;
   rig.ctx.ring = ring;
   atomic_init(&rig.ctx.running, 1);
@@ -278,18 +287,26 @@ static pthread_t start_idle(unsigned long long at, int hairpin_pacing, uint8_t* 
   return thread;
 }
 
+static pthread_t start_idle(unsigned long long at, int hairpin_pacing, uint8_t* ring) {
+  return start_idle_seq(at, hairpin_pacing, ring, 0ull);
+}
+
 static void resume(void) { __atomic_store_n(&release_hold, 1, __ATOMIC_RELEASE); }
 
 // Ring the doorbell with an op kind that dispatch rejects (10) while the proxy is held, release it
 // into the wait it selected, and expect it to fail on that op.
-static void ring_rejected_doorbell(pthread_t thread) {
-  rig.control[CTRL_SLOT_KIND + 1] = 10u;
-  __atomic_store_n(&rig.control[CTRL_SEQ], 1u, __ATOMIC_RELEASE);
+static void ring_rejected_doorbell_at(pthread_t thread, uint64_t seq) {
+  ctrl_u32(rig.control, CTRL_SLOT_KIND)[seq & 1ull] = 10u;
+  __atomic_store_n(ctrl_u64(rig.control, CTRL_SEQ), seq, __ATOMIC_RELEASE);
   resume();
   join_within(thread, 5);
   assert(roce_failed(&rig.ctx));
-  assert(strstr(roce_error(&rig.ctx), "unknown op kind 10 at seq 1") != NULL);
+  char expected[64];
+  snprintf(expected, sizeof(expected), "unknown op kind 10 at seq %" PRIu64, seq);
+  assert(strstr(roce_error(&rig.ctx), expected) != NULL);
 }
+
+static void ring_rejected_doorbell(pthread_t thread) { ring_rejected_doorbell_at(thread, 1ull); }
 
 // Clear running while the proxy is held, then release it: it still enters the selected wait
 // once before it sees the flag, and must end without an error.
@@ -368,6 +385,12 @@ int main(void) {
   thread = start_idle(16, 0, &ring_marker);
   expect_wait(0, 0);
   stop(thread);
+
+  // ABI 15 64-bit CTRL_SEQ doorbell dispatch above UINT32_MAX.
+  const uint64_t high_base = 1ull << 32;
+  thread = start_idle_seq(16, 0, NULL, high_base);
+  expect_wait(expect_park, 0);
+  ring_rejected_doorbell_at(thread, high_base + 1ull);
 
   printf("idle wait: %s\n", mode == 1 ? "WFET" : "poll");
   printf("OK\n");

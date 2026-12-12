@@ -2241,16 +2241,16 @@ static inline uint64_t roce_cntfrq(void) {
   __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
   return f;
 }
-// Same sequence as Linux __cmpwait_case_32, with WFET bounded by an absolute CNTVCT deadline.
-static inline void roce_wait_change(volatile uint32_t* p, uint32_t old, uint64_t deadline) {
-  uint32_t tmp;
+// Same sequence as Linux __cmpwait_case_64, with WFET bounded by an absolute CNTVCT deadline.
+static inline void roce_wait_change(volatile uint64_t* p, uint64_t old, uint64_t deadline) {
+  uint64_t tmp;
   __asm__ volatile(
       "mov x9, %[dl]\n\t"
       "sevl\n\t"
       "wfe\n\t"
-      "ldxr %w[tmp], %[v]\n\t"
-      "eor %w[tmp], %w[tmp], %w[old]\n\t"
-      "cbnz %w[tmp], 1f\n\t"
+      "ldxr %x[tmp], %[v]\n\t"
+      "eor %x[tmp], %x[tmp], %x[old]\n\t"
+      "cbnz %x[tmp], 1f\n\t"
       ".inst 0xd5031009\n"  // wfet x9
       "1:"
       : [tmp] "=&r"(tmp), [v] "+Q"(*p)
@@ -2395,7 +2395,7 @@ static void* proxy_main(void* arg) {
 #endif
 #if defined(__aarch64__) && defined(__linux__)
       if (parking) {
-        roce_wait_change(&ctrl[CTRL_SEQ], seq, roce_cntvct() + wfe_slice);
+        roce_wait_change(ctrl_u64(ctrl, CTRL_SEQ), seq, roce_cntvct() + wfe_slice);
         continue;
       }
 #endif
