@@ -5,7 +5,12 @@ from dataclasses import replace
 import pytest
 
 from b12x.attention.paged_decode import _preparation, _tuning
-from b12x.preparation import DetectedDevice, DeviceIdentity, FrozenMapping, autotune_effort
+from b12x.preparation import (
+    DetectedDevice,
+    DeviceIdentity,
+    FrozenMapping,
+    autotune_effort,
+)
 
 
 DEVICE = DeviceIdentity("nvidia", (12, 0), 188, "Synthetic SM120")
@@ -44,7 +49,9 @@ def test_nested_search_and_natural_default_membership(heads, max_q, window, caus
     for effort in ("off", "default", "audit"):
         active = replace(q, autotune_effort=effort)
         space = _tuning.TUNING.parameter_space(active, DEVICE)
-        assignment = FrozenMapping({"head_splits": default.head_splits})
+        assignment = FrozenMapping(
+            {"head_splits": default.head_splits, "split_kv": default.split_kv}
+        )
         space.validate(assignment)
         assert assignment in tuple(space.configurations())
         selected = {cfg for _, cfg in _tuning.TUNING.choices(active, DEVICE)}
@@ -66,7 +73,7 @@ def test_audit_restores_legal_slices_but_keeps_row_capacity():
     space = _tuning.TUNING.parameter_space(q, DEVICE)
     assert {choice["head_splits"] for choice in space.configurations()} == {4, 8, 16}
     with pytest.raises(ValueError, match="correctness"):
-        space.validate(FrozenMapping({"head_splits": 1}))
+        space.validate(FrozenMapping({"head_splits": 1, "split_kv": True}))
 
 
 def test_effort_is_captured_in_query_and_excluded_from_compile_key():
@@ -129,7 +136,11 @@ def test_sm121_defaults_avoid_redundant_kv_head_splits():
         sm_count=48,
     )
     cfg_1024 = _tuning.TUNING.default_config(q_swa1024_b2, gb10)
-    assert (cfg_1024.split_kv, cfg_1024.max_splits, cfg_1024.head_splits) == (True, 6, 1)
+    assert (cfg_1024.split_kv, cfg_1024.max_splits, cfg_1024.head_splits) == (
+        True,
+        6,
+        1,
+    )
 
     q_swa512_b2 = replace(q_swa1024_b2, window_left=512)
     cfg_512 = _tuning.TUNING.default_config(q_swa512_b2, gb10)
@@ -137,7 +148,12 @@ def test_sm121_defaults_avoid_redundant_kv_head_splits():
     assert _tuning.TUNING.default_config(q_swa512_b2, DEVICE).head_splits == 4
 
     # Non-causal speculative drafter keeps head_splits=1 across low/mid/high batches on SM121.
-    for batch, exp_split, sm120_hs in ((1, True, 4), (2, True, 4), (4, True, 1), (16, False, 2)):
+    for batch, exp_split, sm120_hs in (
+        (1, True, 4),
+        (2, True, 4),
+        (4, True, 1),
+        (16, False, 2),
+    ):
         q_nc = query(
             num_q_heads=16,
             num_kv_heads=2,
@@ -155,7 +171,9 @@ def test_sm121_defaults_avoid_redundant_kv_head_splits():
         assert _tuning.TUNING.default_config(q_nc, DEVICE).head_splits == sm120_hs
 
     # DetectedDevice(.identity) wrapper is accepted identically to DeviceIdentity.
-    assert _tuning.TUNING.default_config(q_swa512_b2, DetectedDevice(0, gb10)) == cfg_512
+    assert (
+        _tuning.TUNING.default_config(q_swa512_b2, DetectedDevice(0, gb10)) == cfg_512
+    )
 
     # When head_splits=1 does not fit CTA row capacity in the changed else: (split_kv=False)
     # branch, SM121 falls back to the smallest legal slice (2) while SM120 still picks 4.
@@ -176,10 +194,21 @@ def test_sm121_defaults_avoid_redundant_kv_head_splits():
 
     # Full boundary sweep: default is valid, sole off/default choice, and inside audit choices.
     for kv_dtype in ("bfloat16", "float8_e4m3fn"):
-        for heads, kv_heads, dim in ((16, 2, 256), (32, 4, 128), (32, 8, 128), (64, 1, 128)):
+        for heads, kv_heads, dim in (
+            (16, 2, 256),
+            (32, 4, 128),
+            (32, 8, 128),
+            (64, 1, 128),
+        ):
             for batch in (1, 2, 4, 8, 16):
                 for max_q in (1, 6, 8):
-                    for window, causal in ((-1, True), (128, True), (512, True), (4096, True), (-1, False)):
+                    for window, causal in (
+                        (-1, True),
+                        (128, True),
+                        (512, True),
+                        (4096, True),
+                        (-1, False),
+                    ):
                         q_b = query(
                             kv_dtype=kv_dtype,
                             num_q_heads=heads,
@@ -200,11 +229,17 @@ def test_sm121_defaults_avoid_redundant_kv_head_splits():
                         default = _tuning.TUNING.default_config(q_b, gb10)
                         _tuning.validate_config(q_b, default, gb10)
                         off_set = {
-                            c for _, c in _tuning.TUNING.choices(replace(q_b, autotune_effort="off"), gb10)
+                            c
+                            for _, c in _tuning.TUNING.choices(
+                                replace(q_b, autotune_effort="off"), gb10
+                            )
                         }
                         def_set = {c for _, c in _tuning.TUNING.choices(q_b, gb10)}
                         audit_set = {
-                            c for _, c in _tuning.TUNING.choices(replace(q_b, autotune_effort="audit"), gb10)
+                            c
+                            for _, c in _tuning.TUNING.choices(
+                                replace(q_b, autotune_effort="audit"), gb10
+                            )
                         }
                         assert off_set == {default}
                         assert def_set == {default}

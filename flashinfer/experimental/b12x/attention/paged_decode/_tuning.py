@@ -216,11 +216,25 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     On SM121 (48 SMs, 24 MiB L2, LPDDR5x), head_splits > 1 rereads each KV head
     from DRAM and thrashes L2, so those two branches request head_splits=1 and
     rely on the hs_choices clamp below when a larger slice is required to fit.
+    SM121 also keeps bounded non-causal drafters with at least four KV-head
+    CTAs and bounded per-CTA work (0 <= window_left <= 1023,
+    head_dim_qk <= 128, head_dim_vo <= 128, group_size * max_q_per_req <= 64,
+    and max_batch * num_kv_heads >= 4) as well as single-split budgets
+    (max_splits <= 1) unsplit to eliminate partial buffers and merge launches.
     """
     hs_choices = [hs for hs in _head_split_choices(query) if _rows_fit(query, hs)]
     is_sm121 = _is_sm121(device)
     if not query.causal:
-        if query.max_batch <= 2:
+        if (
+            is_sm121
+            and 0 <= query.window_left <= 1023
+            and query.head_dim_qk <= 128
+            and query.head_dim_vo <= 128
+            and query.group_size * query.max_q_per_req <= 64
+            and query.max_batch * query.num_kv_heads >= 4
+        ):
+            split, hs = False, 1
+        elif query.max_batch <= 2:
             split, hs = True, 1 if is_sm121 else 4
         elif query.max_batch <= 12:
             split, hs = True, 1
@@ -244,6 +258,8 @@ def default_config(query: PagedDecodeQuery, device=None) -> PagedDecodeConfig:
     while stages > 2 and _stage_bytes(query, 16, stages) + 2048 > SMEM_LIMIT:
         stages -= 1
     splits = _split_budget(query, hs) if split else 1
+    if is_sm121 and split and splits <= 1:
+        split = False
     return PagedDecodeConfig(
         split_kv=split,
         max_splits=splits,
@@ -285,13 +301,21 @@ def _validate_query(query, device):
 
 
 def _parameters(query, device):
-    hs = default_config(query, device).head_splits
-    # Short synthetic contexts favor head slices that reread KV at long context.
+    base = default_config(query, device)
+    # Short synthetic contexts favor head slices and unsplit plans that regress
+    # at long context; keep default effort at the calibrated default while
+    # audit exposes all legal head_splits and split_kv choices.
     return ParameterSpace.create(
         TUNING.knobs,
-        values={"head_splits": _head_split_choices(query)},
+        values={
+            "head_splits": _head_split_choices(query),
+            "split_kv": (False, True),
+        },
         predicates=(lambda p: _rows_fit(query, p["head_splits"]),),
-        efficiency_predicates=(lambda p: p["head_splits"] == hs,),
+        efficiency_predicates=(
+            lambda p: p["head_splits"] == base.head_splits,
+            lambda p: p["split_kv"] == base.split_kv,
+        ),
         autotune_effort=query.autotune_effort,
     )
 
@@ -299,10 +323,9 @@ def _parameters(query, device):
 def _materialize(query, device, choice):
     base = default_config(query, device)
     config = {**base.to_dict(), **dict(choice)}
-    if (query.head_dim_vo == 256 or is_nvfp4_kv_format(query.kv_dtype)) and config[
-        "split_kv"
-    ]:
-        config["max_splits"] = _split_budget(query, config["head_splits"])
+    config["max_splits"] = (
+        _split_budget(query, config["head_splits"]) if config["split_kv"] else 1
+    )
     return PagedDecodeConfig(**config)
 
 
@@ -318,8 +341,11 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_config,
     default_config=default_config,
-    knobs=(Knob(name="head_splits", values=None, binding=ParameterBinding.COMPILE),),
-    candidate_contract_version=8,
+    knobs=(
+        Knob(name="head_splits", values=None, binding=ParameterBinding.COMPILE),
+        Knob(name="split_kv", values=(False, True), binding=ParameterBinding.COMPILE),
+    ),
+    candidate_contract_version=9,
     parameters=_parameters,
     materialize=_materialize,
 )
