@@ -22,6 +22,11 @@ _MIXES = 24
 _TF32_MIN_TOKENS = 52
 _LONG_M_TOKENS = 384
 _LAGGED_TMA_MIN_TOKENS = 256
+# Measured SM121 (GB10, 48 SMs) fused-TF32 thresholds across H in {4096, 5120, 7168}.
+_SM121_FUSED_RACE_MIN_TOKENS = 8
+_SM121_FUSED_MIN_TOKENS = 12
+_SM121_FUSED_PIPELINED_MIN_TOKENS = 64
+_SM121_FUSED_K8_MIN_TOKENS = 256
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -225,20 +230,43 @@ def _gram_proj_config(tile_m: int = 16, k_splits: int = 1) -> MhcConfig:
     )
 
 
+def _is_sm121(device: DeviceIdentity | None) -> bool:
+    return device is not None and device.compute_capability == (12, 1)
+
+
+def _sm121_fused_default_config(query: MhcQuery) -> MhcConfig:
+    total_steps = query.hidden_size // 32
+    if query.max_tokens >= _SM121_FUSED_K8_MIN_TOKENS and total_steps % 8 == 0:
+        return _fused_config(query, tile_m=64, k_splits=8)
+    if query.max_tokens >= _SM121_FUSED_PIPELINED_MIN_TOKENS:
+        tile_m = 64 if query.max_tokens >= 128 else 32
+        default_ks = 10 if total_steps % 10 == 0 else 16
+        return _fused_config(query, tile_m=tile_m, k_splits=default_ks)
+    return _fused_config(query, tile_m=16)
+
+
 def _default_config(query, device):
     if _fused_eligible(query) and _tf32_pin(query) is None:
-        if query.lagged_mix and (
-            not _tf32_eligible(query)
-            or query.max_tokens < _LAGGED_TMA_MIN_TOKENS
-            or (query.max_tokens >= 1024 and mhc_wave_align_enabled(query, device))
-        ):
-            tile_m = 64 if query.max_tokens >= 1024 else 16
-            return _fused_config(query, tile_m=tile_m)
-        if not query.lagged_mix and query.max_tokens >= _TF32_MIN_TOKENS:
-            tile_m = (
-                64 if query.max_tokens >= 256 else 32 if query.max_tokens >= 128 else 16
-            )
-            return _fused_config(query, tile_m=tile_m)
+        if _is_sm121(device):
+            if query.lagged_mix or query.max_tokens >= _SM121_FUSED_MIN_TOKENS:
+                return _sm121_fused_default_config(query)
+        else:
+            if query.lagged_mix and (
+                not _tf32_eligible(query)
+                or query.max_tokens < _LAGGED_TMA_MIN_TOKENS
+                or (query.max_tokens >= 1024 and mhc_wave_align_enabled(query, device))
+            ):
+                tile_m = 64 if query.max_tokens >= 1024 else 16
+                return _fused_config(query, tile_m=tile_m)
+            if not query.lagged_mix and query.max_tokens >= _TF32_MIN_TOKENS:
+                tile_m = (
+                    64
+                    if query.max_tokens >= 256
+                    else 32
+                    if query.max_tokens >= 128
+                    else 16
+                )
+                return _fused_config(query, tile_m=tile_m)
     config = _projection_default_config(query, device)
     threshold = int(query.controls.get("B12X_MHC_PREFILL_MIN_TOKENS", "96"))
     prepared = query.lagged_mix and config.backend == "native"
@@ -413,6 +441,9 @@ def _fused_k_splits_legal(
 def _fused_k_splits_candidates(query, device=None):
     total_steps = query.hidden_size // 32
     if query.max_tokens < 512:
+        if _is_sm121(device) and query.max_tokens >= _SM121_FUSED_PIPELINED_MIN_TOKENS:
+            cands = tuple(ks for ks in (8, 10, 16, 20) if total_steps % ks == 0)
+            return (*cands, total_steps) if cands else (total_steps,)
         return (total_steps,)
     # At M >= 1024 on >=128-SM GPUs, cap k_splits <= 20 so hot-L2 Stage 1 never picks ks=40/80
     # (12.8-25.6 MB partial scratch that thrashes cold L2 and inflates scratch).
@@ -546,6 +577,12 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
             )
             if gram_proj_ok:
                 backends += ("tf32_gram_proj",)
+        elif _is_sm121(device) and query.max_tokens >= _SM121_FUSED_RACE_MIN_TOKENS:
+            backends = (
+                ("native", "tf32_tma", "tf32_fused")
+                if tf32
+                else ("native", "tf32_fused")
+            )
         else:
             backends = ("native", "tf32_tma") if tf32 else ("native",)
     else:
@@ -565,11 +602,21 @@ def _tuning_parameters(query: MhcQuery, device: DeviceIdentity | None):
     values = {
         "backend": backends,
         "fused_tile_m": (
-            (16,)
-            if query.max_tokens < 128
-            else (16, 32)
-            if query.max_tokens < 256
-            else (16, 32, 64)
+            (
+                (16,)
+                if query.max_tokens < 32
+                else (16, 32)
+                if query.max_tokens < 64
+                else (16, 32, 64)
+            )
+            if _is_sm121(device)
+            else (
+                (16,)
+                if query.max_tokens < 128
+                else (16, 32)
+                if query.max_tokens < 256
+                else (16, 32, 64)
+            )
         ),
         "fused_k_splits": _fused_k_splits_candidates(query, device),
         "lagged_prepare": (False, True) if query.lagged_mix else (False,),
@@ -786,7 +833,7 @@ TUNING = TuningContract(
     default_config=_default_config,
     validate_query=_validate_query,
     validate_config=_validate,
-    candidate_contract_version=44,
+    candidate_contract_version=45,
     knobs=(
         Knob(
             name="backend",

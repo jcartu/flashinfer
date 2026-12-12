@@ -257,3 +257,129 @@ def test_nonlagged_decode_races_both_backends():
         "native",
         "tf32_tma",
     }
+
+
+@pytest.mark.parametrize("effort", ["off", "default", "audit"])
+@pytest.mark.parametrize("hidden", [4096, 5120, 7168])
+@pytest.mark.parametrize(
+    "tokens", [1, 6, 8, 12, 16, 32, 48, 64, 128, 256, 384, 512, 1024, 2048]
+)
+@pytest.mark.parametrize("lagged_mix", [False, True])
+@pytest.mark.parametrize("operation", ["post_pre", "pre"])
+@pytest.mark.parametrize("has_norm", [False, True])
+def test_sm121_heuristic_naturally_survives_and_roundtrips(
+    effort, hidden, tokens, lagged_mix, operation, has_norm
+):
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
+    q = replace(
+        query(tokens=tokens, hidden=hidden, effort=effort),
+        operation=operation,
+        expanded_residual=operation == "pre",
+        lagged_mix=lagged_mix,
+        has_norm_weight=has_norm,
+    )
+    config = _tuning.TUNING.default_config(q, sm121)
+    _tuning.TUNING.validate_config(q, config, sm121)
+    if effort == "off":
+        configuration = _tuning.TUNING.configure(q, device=sm121)
+        [(choice, yielded)] = list(_tuning.TUNING.iterate(configuration))
+        assert yielded == config
+        assert _tuning.TUNING.lower(q, sm121, choice) == config
+    else:
+        _tuning.TUNING.parameter_space(q, sm121).validate(assignment(config))
+
+
+def test_sm121_fused_defaults_and_reachability_preserve_non_sm121():
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "synthetic SM103")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
+
+    # Small non-lagged decode stays native below M=12, switches to tf32_fused(16) at M=12..48.
+    for hidden in (4096, 5120, 7168):
+        total_steps = hidden // 32
+        expected_mid_ks = 10 if total_steps % 10 == 0 else 16
+        for tokens, exp_backend, exp_tm, exp_ks in (
+            (6, "native", None, None),
+            (8, "native", None, None),
+            (12, "tf32_fused", 16, total_steps),
+            (32, "tf32_fused", 16, total_steps),
+            (64, "tf32_fused", 32, expected_mid_ks),
+            (128, "tf32_fused", 64, expected_mid_ks),
+            (256, "tf32_fused", 64, 8),
+            (512, "tf32_fused", 64, 8),
+            (1024, "tf32_fused", 64, 8),
+            (2048, "tf32_fused", 64, 8),
+        ):
+            q = replace(query(tokens=tokens, hidden=hidden), lagged_mix=False)
+            cfg = _tuning.TUNING.default_config(q, sm121)
+            assert cfg.backend == exp_backend
+            if exp_backend == "tf32_fused":
+                assert cfg.projection_tile_m == exp_tm
+                assert cfg.projection_k_splits == exp_ks
+
+        # Lagged mHC on SM121 stays on tf32_fused for M >= 256 instead of falling back to tf32_tma.
+        for tokens, exp_tm, exp_ks in (
+            (16, 16, total_steps),
+            (64, 32, expected_mid_ks),
+            (128, 64, expected_mid_ks),
+            (256, 64, 8),
+            (512, 64, 8),
+            (1024, 64, 8),
+            (2048, 64, 8),
+        ):
+            q_lag = query(tokens=tokens, hidden=hidden)
+            cfg_lag = _tuning.TUNING.default_config(q_lag, sm121)
+            assert cfg_lag.backend == "tf32_fused"
+            assert cfg_lag.projection_tile_m == exp_tm
+            assert cfg_lag.projection_k_splits == exp_ks
+
+    # Autotuner reachability on SM121: M=8 exposes tf32_fused alongside native/tf32_tma,
+    # M=64 exposes tile_m in (16, 32, 64) and pipelined k_splits alongside total_steps.
+    q8 = replace(query(tokens=8, hidden=5120), lagged_mix=False)
+    backends_8_sm121 = {cfg.backend for _, cfg in _tuning.TUNING.choices(q8, sm121)}
+    assert {"native", "tf32_tma", "tf32_fused"} <= backends_8_sm121
+    for other in (None, sm103, sm120):
+        backends_8_other = {cfg.backend for _, cfg in _tuning.TUNING.choices(q8, other)}
+        assert "tf32_fused" not in backends_8_other
+
+    q64 = replace(query(tokens=64, hidden=5120), lagged_mix=False)
+    fused_64_sm121 = [
+        cfg
+        for _, cfg in _tuning.TUNING.choices(q64, sm121)
+        if cfg.backend == "tf32_fused"
+    ]
+    assert {cfg.projection_tile_m for cfg in fused_64_sm121} == {16, 32, 64}
+    assert {8, 10, 16, 20, 160} <= {cfg.projection_k_splits for cfg in fused_64_sm121}
+
+    # Non-SM121 targets keep unchanged defaults and parameter spaces at M=32, 64, 256, 512.
+    for other in (None, sm103, sm120):
+        assert (
+            _tuning.TUNING.default_config(
+                replace(query(tokens=32, hidden=5120), lagged_mix=False), other
+            ).backend
+            == "native"
+        )
+        cfg_64_other = _tuning.TUNING.default_config(
+            replace(query(tokens=64, hidden=5120), lagged_mix=False), other
+        )
+        assert cfg_64_other.backend == "tf32_fused"
+        assert cfg_64_other.projection_tile_m == 16
+        assert cfg_64_other.projection_k_splits == 160
+        assert (
+            _tuning.TUNING.default_config(query(tokens=512, hidden=5120), other).backend
+            == "tf32_tma"
+        )
+
+    # Explicit pins still override SM121 fused defaults.
+    assert (
+        _tuning.TUNING.default_config(
+            query(tokens=512, hidden=5120, pin=False), sm121
+        ).backend
+        == "native"
+    )
+    assert (
+        _tuning.TUNING.default_config(
+            query(tokens=512, hidden=5120, pin=True), sm121
+        ).backend
+        == "tf32_tma"
+    )

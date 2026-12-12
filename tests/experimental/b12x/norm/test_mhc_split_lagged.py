@@ -237,17 +237,20 @@ def test_split_lagged_mhc_matches_reference_and_emits_bit_exact_mxfp8(
     assert torch.equal(a_scales, as_ref)
 
     # Feeding the exact reference residual_out proves ReadOnlyFnPartial + _SplitFinalize
-    # matches _FusedPartial + _FusedFinalize to 0 ULP when one CTA per K-tile is launched
-    # (M > 8 and wide_grid_ctas == hidden // 32), and within <= 1e-5 when CTAs fold multiple
-    # K-tiles (M <= 8 k-split or small-SM GPUs with sm_count <= 64).
+    # matches _FusedPartial + _FusedFinalize to 0 ULP when both launch one CTA per K-tile
+    # (M > 8, wide_grid_ctas == hidden // 32, and reference projection_k_splits == hidden // 32),
+    # and within <= 1e-5 when either side folds multiple K-tiles per CTA.
     sm_count = _split_lagged_mod._available_sm_count(ordinal)
     if sm_count is None:
         sm_count = int(torch.cuda.get_device_properties(device).multi_processor_count)
     full_k_tiles = hidden // 32
     uses_full_wide_grid = readonly_fn_wide_grid_ctas(hidden, sm_count) == full_k_tiles
+    ref_full_k_tiles = (
+        plan._prepared.selection.config.projection_k_splits == full_k_tiles
+    )
     fn_sink_runner(out_ref, fn, scale, bias, partials, pre_new, post_new, comb_new)
     torch.cuda.synchronize()
-    if tokens > 8 and uses_full_wide_grid:
+    if tokens > 8 and uses_full_wide_grid and ref_full_k_tiles:
         assert torch.equal(pre_new, pre_ref)
         assert torch.equal(post_new, post_ref)
         assert torch.equal(comb_new, comb_ref)
@@ -255,7 +258,7 @@ def test_split_lagged_mhc_matches_reference_and_emits_bit_exact_mxfp8(
         torch.testing.assert_close(pre_new, pre_ref, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(post_new, post_ref, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(comb_new, comb_ref, atol=1e-5, rtol=1e-5)
-        if tokens > 8:
+        if tokens > 8 and ref_full_k_tiles:
             partials_full = torch.empty(
                 split_lagged_partials_shape(tokens, hidden, k_steps=1),
                 dtype=torch.float32,
@@ -680,7 +683,7 @@ def test_readonly_fn_wide_grid_cap_and_lagged_tma_threshold():
     from b12x.norm.mhc import _tuning as mhc_tuning
 
     assert mhc_tuning._LAGGED_TMA_MIN_TOKENS == 256
-    assert mhc_tuning.TUNING.candidate_contract_version == 44
+    assert mhc_tuning.TUNING.candidate_contract_version == 45
 
     for hidden in (4096, 5120, 7168):
         assert split_lagged.readonly_fn_wide_grid_ctas(hidden, 48) == 40

@@ -445,3 +445,114 @@ def test_fused_tf32_preparation_carries_resolved_pdl_and_separates_cache(monkeyp
         _prepared="F",
     )
     assert launched == ["P", "F"]
+
+
+@pytest.mark.parametrize(
+    ("phase", "lagged_mix", "rows", "expected_tm", "expected_ks"),
+    [
+        ("post_pre", False, 16, 16, 160),
+        ("post_pre", False, 64, 32, 10),
+        ("post_pre", False, 128, 64, 10),
+        ("post_pre", False, 256, 64, 8),
+        ("post_pre", True, 64, 32, 10),
+        ("post_pre", True, 256, 64, 8),
+        ("pre", False, 64, 32, 10),
+        ("pre", True, 256, 64, 8),
+    ],
+)
+def test_default_config_fused_tf32_graph_parity(
+    phase, lagged_mix, rows, expected_tm, expected_ks, mhc_session
+):
+    device = require_sm120()
+    hidden = 5120
+    residual, x, fn, scale, bias = make_inputs(
+        tokens=rows, hidden_size=hidden, seed=9137, device=device
+    )
+    incoming = (
+        torch.tensor([0.75, -0.5, 0.25, 0.125], device=device)
+        .expand(rows, -1)
+        .contiguous()
+    )
+    norm = torch.linspace(0.5, 1.5, hidden, device=device).bfloat16()
+    options = dict(
+        norm_weight=norm,
+        norm_eps=1e-20,
+        rms_eps=1e-20,
+        hc_eps=1e-6,
+        sinkhorn_iters=20,
+    )
+    if lagged_mix:
+        options["pre_mix"] = incoming
+    _, prev_post, prev_comb = pre_reference(
+        residual, fn, scale, bias, rms_eps=1e-20, hc_eps=1e-6, sinkhorn_iters=20
+    )
+    args = (
+        (residual, fn, scale, bias)
+        if phase == "pre"
+        else (
+            x,
+            residual,
+            prev_post.contiguous(),
+            prev_comb.contiguous(),
+            fn,
+            scale,
+            bias,
+        )
+    )
+    plan = prepare(mhc_session, phase, args, options)
+    if torch.cuda.get_device_capability(device) == (12, 1):
+        cfg = plan.prepared.selection.config
+        assert cfg.backend == "tf32_fused"
+        assert cfg.projection_tile_m == expected_tm
+        assert cfg.projection_k_splits == expected_ks
+    predicted = torch.empty_like(incoming) if lagged_mix else None
+    binding = bind(plan, pre_out=predicted)
+    run = getattr(mhc, "run_" + phase)
+    actual = run(*args, binding=binding, **options)
+    torch.cuda.synchronize()
+    mhc_session.freeze()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run(*args, binding=binding, **options)
+    for factor in (1.0, 0.5):
+        residual.mul_(factor)
+        binding.partials.fill_(float("nan"))
+        binding.y.fill_(float("nan"))
+        if predicted is not None:
+            predicted.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        expected_residual = (
+            residual
+            if phase == "pre"
+            else post_reference(x, residual, prev_post, prev_comb)
+        )
+        torch.testing.assert_close(actual[0], expected_residual, rtol=0, atol=8e-3)
+        if lagged_mix:
+            post, comb, y, pre = _lagged_reference(
+                actual[0], fn, scale, bias, incoming, norm
+            )
+            for got, expected in (
+                (actual[1], post),
+                (actual[2], comb),
+                (predicted, pre),
+            ):
+                torch.testing.assert_close(got, expected, rtol=2e-5, atol=4e-5)
+            torch.testing.assert_close(actual[3], y, rtol=1e-2, atol=8e-3)
+        else:
+            mixed, post_exp, comb_exp = pre_reference(
+                actual[0],
+                fn,
+                scale,
+                bias,
+                rms_eps=1e-20,
+                hc_eps=1e-6,
+                sinkhorn_iters=20,
+            )
+            for got, expected in ((actual[1], post_exp), (actual[2], comb_exp)):
+                torch.testing.assert_close(got, expected, rtol=2e-5, atol=4e-5)
+            inv_rms = torch.rsqrt(
+                mixed.float().square().mean(dim=-1, keepdim=True) + 1e-20
+            )
+            y_exp = (mixed.float() * inv_rms * norm.float()).to(torch.bfloat16)
+            torch.testing.assert_close(actual[3], y_exp, rtol=1e-2, atol=8e-3)
