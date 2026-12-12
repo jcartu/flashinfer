@@ -168,15 +168,12 @@ def attention_reference(
         )
     else:
         scores_for_lse = scores
-    probs = torch.softmax(scores, dim=-1)
+    lse = torch.logsumexp(scores_for_lse, dim=-1)
+    # A fully masked row has no value contribution. A positive infinite
+    # sink likewise owns all probability mass but has no value vector.
+    probs = torch.softmax(scores_for_lse, dim=-1)[..., :seqlen_k]
+    probs.masked_fill_(lse.isinf().unsqueeze(-1), 0.0)
     out = torch.matmul(probs, v_f).permute(0, 2, 1, 3).to(q.dtype)
-    if attention_sink_bias is not None:
-        denom = torch.exp(
-            scores_for_lse - torch.logsumexp(scores_for_lse, dim=-1, keepdim=True)
-        )
-        value_probs = denom[..., :seqlen_k]
-        out = torch.matmul(value_probs, v_f).permute(0, 2, 1, 3).to(q.dtype)
-    lse = torch.logsumexp(scores_for_lse, dim=-1).to(torch.float32)
 
     if squeeze_batch:
         out = out.squeeze(0)

@@ -1001,7 +1001,7 @@ class PagedVerifyGraphCapacity:
 
 @dataclass(frozen=True)
 class PagedExtendGraphCapacity:
-    """Fixed capacity for one multi-token extend graph bucket.
+    """Fixed capacity for one extend graph bucket, including single-token turns.
 
     Total query capacity and request count are capture-time geometry. Live
     per-request query/cache lengths are intentionally absent; the replay
@@ -1516,6 +1516,17 @@ def plan_decode_graph_capacity(
     )
 
 
+def _check_extend_indices(total_q, q_heads, kv_heads, width, page_size):
+    # Forward grid.y is the KV head. Worklist coordinates, token bounds
+    # and the persistent merge's flattened (row, head) index are int32.
+    if kv_heads > 65535:
+        raise ValueError("extend KV head count exceeds grid.y limit")
+    if width <= 0 or width * page_size + page_size - 1 > (1 << 31) - 1:
+        raise ValueError("extend page table width exceeds int32 token range")
+    if total_q * q_heads > (1 << 31) - 1:
+        raise ValueError("extend row and head product exceeds int32 range")
+
+
 def plan_extend_graph_capacity(
     *,
     device: torch.device | str,
@@ -1571,6 +1582,9 @@ def plan_extend_graph_capacity(
         )
 
     gqa_group_size = num_q_heads // num_kv_heads
+    _check_extend_indices(
+        total_q_capacity, num_q_heads, num_kv_heads, max_cache_page_count, page_size
+    )
     max_q_len = total_q_capacity - batch + 1
     max_effective_kv_pages = max_cache_page_count
     if window_left >= 0:
@@ -1628,15 +1642,20 @@ def plan_extend_graph_capacity(
         _extend_supports_split_kv(q_dtype=q_dtype, head_dim_vo=head_dim_vo)
         and max_effective_kv_pages > min_kv_chunk_size
         and total_num_qo_tiles < wave_work_items
+        and max_work_items >= 2 * _ceil_div(gqa_group_size, cta_tile_q)
     )
     max_partial_rows = 0
     if split_kv:
-        rows_per_qo_tile = _ceil_div(cta_tile_q, gqa_group_size)
+        # Each partial needs a full GQA group of packed rows. A work item
+        # cannot contain more live tokens than the entire graph bucket.
         max_chunks_by_pages = _ceil_div(max_effective_kv_pages, min_kv_chunk_size)
         max_partial_rows = min(
-            max(total_q_capacity, max_work_items * rows_per_qo_tile),
-            total_q_capacity * max_chunks_by_pages,
+            max_work_items * cta_tile_q // gqa_group_size,
+            total_q_capacity * min(max_work_items, max_chunks_by_pages),
         )
+        if max_partial_rows < 2:
+            split_kv = False
+            max_partial_rows = 0
     return PagedExtendGraphCapacity(
         graph_ctas_per_sm=int(resolved_graph_ctas_per_sm),
         cta_tile_q=int(cta_tile_q),
@@ -2001,6 +2020,10 @@ def create_paged_plan(
         raise ValueError(
             f"primary paged backend expects page_size=64 or page_size=128, got {page_size}"
         )
+    if batch <= 0 or total_q <= 0 or num_q_heads <= 0 or num_kv_heads <= 0:
+        raise ValueError(
+            "paged attention requires positive batch, rows and head counts"
+        )
     if num_q_heads % num_kv_heads != 0:
         raise ValueError("num_q_heads must be divisible by num_kv_heads")
     if tuple(cache_seqlens.shape) != (batch,):
@@ -2090,10 +2113,19 @@ def create_paged_plan(
         # The graph chunk LUT is currently tuned and defined for BF16 Q.
         and q.dtype == torch.bfloat16
     )
-    if force_split_kv is None:
+    normalized_force_split = None if force_split_kv is None else bool(force_split_kv)
+    if mode == "extend":
+        _check_extend_indices(
+            total_q, num_q_heads, num_kv_heads, max_pages_per_request, page_size
+        )
+        if disable_split_kv and normalized_force_split is True:
+            raise ValueError("cannot both force and disable extend split-kv")
+        if normalized_force_split is False:
+            disable_split_kv = True
+    if normalized_force_split is None:
         force_split_kv = mode == "verify" or (msa_block_sparse and mode == "decode")
     else:
-        force_split_kv = bool(force_split_kv)
+        force_split_kv = normalized_force_split
     if plan_budget is not None:
         if plan_budget.max_total_q is not None and total_q > int(
             plan_budget.max_total_q
@@ -2380,16 +2412,20 @@ def create_paged_plan(
             if plan_budget is not None and plan_budget.max_partial_rows is not None
             else None
         )
+        # Compact replay always schedules at least one partial per live row,
+        # even if the seed used fewer rows than the declared graph capacity.
         budget_allows_split = (
-            partial_rows_limit is None or partial_rows_limit >= total_q
+            partial_rows_limit is None or partial_rows_limit >= capacity_total_q
         )
         if force_split_kv and not budget_allows_split:
             raise ValueError(
-                "forced extend split-kv requires partial-row budget >= total_q"
+                "forced extend split-kv requires partial-row budget >= total_q capacity"
             )
         underfills_wave = (
             capacity_qo_tiles < wave_work_items
             and required_kv_chunk_size_pages > min_kv_chunk_size
+            and max_work_limit >= 2 * _ceil_div(gqa_group_size, cta_tile_q)
+            and (partial_rows_limit is None or partial_rows_limit >= 2)
         )
         explicit_fixed_split = (
             fixed_split_size > 0
@@ -2415,7 +2451,8 @@ def create_paged_plan(
             if fixed_split_size > 0:
                 if fixed_split_size < required_kv_chunk_size_pages:
                     raise ValueError(
-                        "extend fixed_split_size must cover the full effective KV span when split-kv is disabled"
+                        "extend fixed_split_size must cover the full effective KV span "
+                        "when split-kv is disabled (disable_split_kv=True or force_split_kv=False)"
                     )
                 kv_chunk_size_pages = fixed_split_size
             else:
@@ -2621,6 +2658,12 @@ def create_paged_plan(
             for kv_len in effective_kv_len_arr
         )
 
+    if mode == "extend":
+        if max(fixed_split_size, kv_chunk_size_pages) * page_size > (1 << 31) - 1:
+            raise ValueError("extend chunk size exceeds int32 token range")
+        if enable_cuda_graph and padded_batch_size > (1 << 31) - 1:
+            raise ValueError("extend work grid exceeds int32 range")
+
     request_indices: list[int] = []
     qo_tile_indices: list[int] = []
     kv_tile_indices: list[int] = []
@@ -2638,6 +2681,11 @@ def create_paged_plan(
             if disable_split_kv and not force_split_kv
             else _ceil_div(max(kv_len, 1), kv_chunk_size_pages)
         )
+        if mode == "extend" and (
+            new_batch_size + num_tiles_q * num_chunks_kv > (1 << 31) - 1
+            or o_indptr[-1] + qo_len * num_chunks_kv > (1 << 31) - 1
+        ):
+            raise ValueError("extend work or merge prefix exceeds int32 range")
         request_num_chunks_kv.append(int(num_chunks_kv))
         if not disable_split_kv or force_split_kv:
             split_kv = split_kv or num_chunks_kv > 1

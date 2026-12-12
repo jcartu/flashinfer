@@ -98,6 +98,20 @@ def _torch_to_cutlass_storage_dtype(dtype: torch.dtype) -> type[cutlass.Numeric]
     return _torch_to_cutlass_dtype(dtype)
 
 
+def _leading_dim(tensor: torch.Tensor) -> int | None:
+    """Return the innermost unit-stride axis for CuTe dynamic-layout binding.
+
+    Scanning from the trailing axis preserves the row-major leading dimension
+    when the innermost extent is 1 (for example ``lse`` with shape
+    ``(num_heads, 1)`` and strides ``(1, 1)``), so a single-row compilation
+    keeps ``stride[0]`` dynamic and matches multi-row cache hits.
+    """
+    for idx in range(tensor.ndim - 1, -1, -1):
+        if tensor.stride(idx) == 1:
+            return idx
+    return None
+
+
 def _to_kernel_tensor(
     tensor: torch.Tensor | None,
     dtype: type[cutlass.Numeric],
@@ -108,10 +122,7 @@ def _to_kernel_tensor(
     if compile_only_launches_enabled() and hasattr(tensor, "fake_mode"):
         from cutlass.cute.runtime import make_fake_tensor
 
-        leading_dim = next(
-            (idx for idx, stride in enumerate(tensor.stride()) if stride == 1),
-            None,
-        )
+        leading_dim = _leading_dim(tensor)
         if tensor.numel() == 0:
             # DLPack preserves the native empty optional-tensor ABI, which the
             # CuTe fake-layout constructor cannot represent (positive extents only).
@@ -142,9 +153,7 @@ def _to_kernel_tensor(
         return None
     cute_tensor = from_dlpack(tensor, assumed_align=assumed_align)
     cute_tensor.element_type = dtype
-    leading_dim = next(
-        (idx for idx, stride in enumerate(tensor.stride()) if stride == 1), None
-    )
+    leading_dim = _leading_dim(tensor)
     if leading_dim is not None and tensor.ndim >= 2:
         cute_tensor = cute_tensor.mark_layout_dynamic(leading_dim=leading_dim)
     elif dynamic_rank1 and tensor.ndim == 1:
@@ -1341,6 +1350,32 @@ def paged_attention_forward(
                 union_counts=msa_union_counts,
                 _prepared=None if _launchers is None else _launchers.metadata,
             )
+    if plan.mode == "extend":
+        descriptors = getattr(workspace, "_compile_operand_descriptors", None)
+        checked_tensors = [("q", q), ("k_cache", k_cache), ("v_cache", v_cache)]
+        if not plan.split_kv:
+            checked_tensors.append(("output", output))
+        for name, tensor in checked_tensors:
+            address = (
+                int(descriptors[name]["alignment"])
+                if descriptors is not None
+                else tensor.data_ptr()
+            )
+            if (
+                address % 16
+                or (tensor.shape[-1] > 1 and tensor.stride(-1) != 1)
+                or any(
+                    size > 1 and stride * tensor.element_size() % 16
+                    for size, stride in zip(tensor.shape[:-1], tensor.stride()[:-1])
+                )
+            ):
+                raise ValueError(f"extend {name} requires 16-byte aligned rows")
+        if (
+            not plan.split_kv
+            and output.dtype == torch.bfloat16
+            and not output.is_contiguous()
+        ):
+            raise ValueError("direct extend bfloat16 output must be contiguous")
     q_arg = _to_kernel_tensor(q, _torch_to_cutlass_dtype(q.dtype))
     k_cache_arg = (
         _to_kernel_tensor(k_cache.view(torch.uint8), cutlass.Uint8)
@@ -1863,6 +1898,10 @@ def paged_attention_forward(
             _as_int32_tensor(cache_seqlens), cutlass.Int32, assumed_align=4
         )
         merge_vector_output = _merge_vector_output_ok(output)
+        if plan.mode == "extend" and descriptors is not None:
+            # FakeTensor pointers carry no information about a caller's
+            # storage offset. Select the scalar merge for a sliced output.
+            merge_vector_output &= int(descriptors["output"]["alignment"]) % 8 == 0
         output_align = 8 if merge_vector_output else output.element_size()
         output_arg = _to_kernel_tensor(
             output,

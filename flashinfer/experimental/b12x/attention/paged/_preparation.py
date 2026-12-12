@@ -148,6 +148,10 @@ def _query_from_caps(
         if caps.msa_block_sparse and caps.mode == "verify"
         else (bool(extend_split_capable) if caps.mode == "extend" else None)
     )
+    raw_force_split = invocation.get("force_split_kv")
+    force_split_kv = (
+        default_force_split if raw_force_split is None else bool(raw_force_split)
+    )
     return GqaQuery(
         device=caps.device,
         mode=caps.mode,
@@ -181,7 +185,7 @@ def _query_from_caps(
         abi=FrozenMapping(invocation.get("operands", FrozenMapping())),
         controls=FrozenMapping(invocation["controls"]),
         requested_max_partial_rows=requested_max_partial_rows,
-        force_split_kv=invocation.get("force_split_kv", default_force_split),
+        force_split_kv=force_split_kv,
     )
 
 
@@ -246,7 +250,7 @@ def compile_paged(caps_payload, config_payload, invocation, ordinal, identity_pa
     return launchers
 
 
-def _memory(caps, config, device):
+def _memory(caps, config, device, *, owner=None):
     selected = _restore_caps(_caps_payload(caps), config, device.ordinal)
     # Plan-owned replay schedule and chunk LUT; numerical scratch is shared.
     metadata_ints = (
@@ -275,22 +279,26 @@ def _memory(caps, config, device):
         + (4 * metadata_ints if selected.use_cuda_graph else 0)
     )
     resident = 0
-    state = current_prepared_state()
+    if owner is None:
+        owner = current_plan()
+        state = current_prepared_state()
+    else:
+        state = None
     if isinstance(state, _PagedState):
-        owner = state.scratch_plan
+        scratch_owner = state.scratch_plan
         tensors = [
-            owner._plan_q,
-            owner._plan_output,
-            owner._plan_k_cache,
-            owner._plan_v_cache,
-            owner._decode_graph_chunk_pages_lut,
+            scratch_owner._plan_q,
+            scratch_owner._plan_output,
+            scratch_owner._plan_k_cache,
+            scratch_owner._plan_v_cache,
+            scratch_owner._decode_graph_chunk_pages_lut,
         ]
-        if owner._plan_metadata_cache is not None:
+        if scratch_owner._plan_metadata_cache is not None:
             tensors.extend(
                 value
-                for item in fields(owner._plan_metadata_cache)
+                for item in fields(scratch_owner._plan_metadata_cache)
                 if isinstance(
-                    value := getattr(owner._plan_metadata_cache, item.name),
+                    value := getattr(scratch_owner._plan_metadata_cache, item.name),
                     torch.Tensor,
                 )
             )
@@ -305,7 +313,7 @@ def _memory(caps, config, device):
         scratch=paged_attention_scratch_specs(selected),
         persistent=(
             PersistentMemory(
-                key=("attention.gqa.prepared", current_plan()),
+                key=("attention.gqa.prepared", owner),
                 required_nbytes=persistent,
                 resident_nbytes=resident,
             ),
@@ -313,15 +321,34 @@ def _memory(caps, config, device):
     )
 
 
-def memory_requirements(caps, *, invocation, override=None):
-    """Bound all eligible native choices before the serving KV pool is published."""
-    invocation = FrozenMapping(
+def _invocation_caps(caps, invocation):
+    raw_force = invocation.get("force_split_kv")
+    force_split = None if raw_force is None else bool(raw_force)
+    disable_split = bool(invocation.get("disable_split_kv", False))
+    if caps.mode == "extend" and (disable_split or force_split is False):
+        if force_split is True:
+            raise ValueError("cannot both force and disable extend split-kv")
+        # Carry the direct-only choice through compile, sizing and replay
+        # installation, even when the caller supplied a shared split budget.
+        return replace(caps, max_partial_rows=0)
+    return caps
+
+
+def _resolve_caps_and_invocation(caps, invocation):
+    resolved_caps = _invocation_caps(caps, invocation)
+    resolved_invocation = FrozenMapping(
         {
             **dict(invocation),
             "controls": FrozenMapping(snapshot_paged_controls()),
-            "caps": _caps_payload(caps),
+            "caps": _caps_payload(resolved_caps),
         }
     )
+    return resolved_caps, resolved_invocation
+
+
+def memory_requirements(caps, *, invocation, override=None):
+    """Bound all eligible native choices before the serving KV pool is published."""
+    caps, invocation = _resolve_caps_and_invocation(caps, invocation)
     device = detect_device(caps.device)
     configured = TUNING.configure(
         _query_from_caps(caps, invocation), device=device.identity, override=override
@@ -331,8 +358,9 @@ def memory_requirements(caps, *, invocation, override=None):
         if configured.pinned is not None
         else (configured.default, *(config for _, config in TUNING.iterate(configured)))
     )
+    owner = object()
     return MemoryRequirements.sequential(
-        _memory(caps, config, device) for config in configs
+        _memory(caps, config, device, owner=owner) for config in configs
     )
 
 
@@ -489,9 +517,7 @@ def _install_graph_replay_state(
             total_q_capacity=caps.max_total_q,
             graph_ctas_per_sm=graph_ctas_per_sm,
         )
-        cu_seqlens_q = torch.arange(
-            caps.max_batch + 1, dtype=torch.int32, device="cpu"
-        )
+        cu_seqlens_q = torch.arange(caps.max_batch + 1, dtype=torch.int32, device="cpu")
         cu_seqlens_q[-1] = caps.max_total_q
         active_total_q = caps.max_total_q
         host_q_lengths = (1,) * (caps.max_batch - 1) + (
@@ -522,13 +548,7 @@ def plan(
     """Declare one prepared paged-attention plan without CUDA work."""
     if not isinstance(caps, B12XPagedAttentionScratchCaps):
         raise TypeError("plan requires B12XPagedAttentionScratchCaps")
-    invocation = FrozenMapping(
-        {
-            **dict(invocation),
-            "controls": FrozenMapping(snapshot_paged_controls()),
-            "caps": _caps_payload(caps),
-        }
-    )
+    caps, invocation = _resolve_caps_and_invocation(caps, invocation)
     if "operands" not in invocation:
         raise ValueError("paged declarations require invocation_from_tensors metadata")
 

@@ -126,6 +126,11 @@ class B12XPagedAttentionScratchCaps:
     config: GqaConfig | None = None
 
     def __post_init__(self) -> None:
+        if self.mode == "extend":
+            if min(self.max_total_q, self.max_batch, self.max_page_table_width) <= 0:
+                raise ValueError("extend requires positive rows, batch and table width")
+            if max(self.max_work_items, self.max_partial_rows) >= 1 << 31:
+                raise ValueError("extend work and partial capacities must fit int32")
         object.__setattr__(self, "msa_block_sparse", bool(self.msa_block_sparse))
         if self.msa_block_sparse and os.environ.get("B12X_PAGED_MSA") == "0":
             raise RuntimeError(
@@ -2133,8 +2138,12 @@ class B12XPagedAttentionScratchPlan:
         else:
             active_total_q = int(active_total_q)
         inferred_mode = _infer_mode_from_host_total(cu_seqlens_q, active_total_q)
-        if inferred_mode != self.caps.mode and not (
-            self.caps.mode == "verify" and inferred_mode == "extend"
+        # A one-row-per-request bucket is also a valid explicit extend graph.
+        # Keep its extend worklist and merge ABI, just as in scratch.prepare().
+        if (
+            inferred_mode != self.caps.mode
+            and not (self.caps.mode == "extend" and inferred_mode == "decode")
+            and not (self.caps.mode == "verify" and inferred_mode == "extend")
         ):
             raise ValueError(
                 f"scratch mode {self.caps.mode} does not match prepared mode "
@@ -2566,12 +2575,15 @@ def _contiguous_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
 def _fake_compile_view(tensor: _CompileTensor, *, fake_mode=None) -> torch.Tensor:
     """Create a CUDA-labelled FakeTensor without allocating CUDA storage."""
 
-    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch._subclasses.fake_tensor import FakeTensorMode, unset_fake_temporarily
 
     fake_mode = FakeTensorMode() if fake_mode is None else fake_mode
-    meta = torch.empty_strided(
-        tensor.shape, tensor.strides, dtype=tensor.dtype, device="meta"
-    )
+    # Scratch materialization already runs in fake mode. The converter
+    # requires raw meta storage, not a second FakeTensor wrapper.
+    with unset_fake_temporarily():
+        meta = torch.empty_strided(
+            tensor.shape, tensor.strides, dtype=tensor.dtype, device="meta"
+        )
     return fake_mode.fake_tensor_converter.from_meta_and_device(
         fake_mode, meta, tensor.device
     )
@@ -2920,9 +2932,15 @@ def paged_attention_scratch_specs(
 ) -> tuple[ScratchBufferSpec, ...]:
     """Return the exact caller-owned arena requirement without CUDA allocation."""
     layout = _paged_attention_scratch_layout(caps)
+    # Internal sub-regions are padded to SCRATCH_ALIGN_BYTES, while the base
+    # arena only requires 16-byte alignment for vectorized scratch accesses
+    # (staying within PyTorch's 512-byte CUDA / 64-byte CPU allocators).
     return (
         scratch_buffer_spec(
-            "paged_attention.scratch", nbytes=int(layout.nbytes), device=caps.device
+            "paged_attention.scratch",
+            nbytes=int(layout.nbytes),
+            device=caps.device,
+            alignment=16,
         ),
     )
 

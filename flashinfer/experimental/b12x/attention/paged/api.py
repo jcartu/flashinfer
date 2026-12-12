@@ -44,7 +44,13 @@ from .workspace import PagedAttentionWorkspace as Workspace
 
 
 def plan(caps, *, invocation=None, override=None):
-    """Declare session preparation, or size heuristic scratch without metadata."""
+    """Declare session preparation, or size heuristic scratch without metadata.
+
+    Explicit ``mode="extend"`` accepts one query per request. For a direct
+    (one split) baseline set ``disable_split_kv=True`` in the invocation.
+    Otherwise dense BF16 extend can use the caller's partial-row budget to
+    split long prefixes. Use the selected plan's scratch specs for binding.
+    """
     if invocation is not None:
         return _plan(caps, invocation=invocation, override=override)
     if override is not None:
