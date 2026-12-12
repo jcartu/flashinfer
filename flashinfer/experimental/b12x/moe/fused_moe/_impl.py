@@ -4424,14 +4424,45 @@ def _heuristic_moe_decode_config(
             and query.intermediate_size % 128 == 64
             and is_gated_moe_activation(query.activation)
         )
+        # On SM121 (GB10, 48 SMs, 273 GB/s LPDDR5X), gated W4A8-MX prefill runs
+        # the split-materialized phase kernels where source_tile_m=128 uses
+        # 3-stage M128xN64 / M128xK64 pipelines with dynamic valid-row narrowing
+        # (16..128), halving expert-weight DRAM traffic relative to the 2-stage
+        # M64 kernels and avoiding M16 weight re-streaming on compact-N64.
+        sm121_w4a8_mx_m128_eligible = bool(
+            device is not None
+            and device.compute_capability == (12, 1)
+            and query.quant_mode == "w4a8_mx"
+            and query.source_format == "fp4_e8m0_k32"
+            and query.activation in {"silu", SITU}
+            and query.output_layout == "token"
+            and not query.apply_router_weight_on_input
+            and not (
+                query.csf_inline_scales
+                and compact_n64_pipeline
+                and query.activation == "silu"
+            )
+            and query.hidden_size % 256 == 0
+            and query.intermediate_size % 32 == 0
+            and query.controls.get("dynamic_tile_mn") is None
+            and query.controls.get("dynamic_work_source") != "ready_queue"
+        )
         if compact_n64_pipeline:
             # Larger compact launches use the split-materialized M16 kernels
             # through 128 tokens (including pre-quantized MXFP8 inputs). Wider
             # pre-quantized prefill batches use dense shared-input repacked
             # routing: M64 for moderate prefill densities and M128 (with exact
             # N64 Phase 1 and K64 Phase 2) once average expert occupancy reaches
-            # >= 48 rows.
-            if query.prequantized_input and query.num_tokens > 128:
+            # >= 48 rows. On SM121, M128 beats both M16 and M64 once average
+            # expert occupancy reaches >= 16 routed rows/expert for both BF16
+            # and pre-quantized MXFP8 inputs.
+            if (
+                sm121_w4a8_mx_m128_eligible
+                and query.num_tokens > 128
+                and query.routed_rows >= 16 * query.num_experts
+            ):
+                dynamic_tile_m = 128
+            elif query.prequantized_input and query.num_tokens > 128:
                 dynamic_tile_m = (
                     128 if query.routed_rows >= 48 * query.num_experts else 64
                 )
@@ -4468,6 +4499,8 @@ def _heuristic_moe_decode_config(
                 and query.routed_rows >= 48 * query.num_experts
                 and (device is None or device.compute_capability != (12, 1))
             ):
+                dynamic_tile_m = 128
+            if sm121_w4a8_mx_m128_eligible and dynamic_tile_m == 64:
                 dynamic_tile_m = 128
             if str(
                 query.source_format
