@@ -323,11 +323,20 @@ def default_config(query, device):
                     eligible_splits[-1],
                 )
                 return GemvConfig(backend="tc", split_k=best_sk)
-        if sm121 and not k5120_router:
-            if 32 <= query.out_features <= 128 and 4 <= query.max_rows <= 8:
-                return GemvConfig(backend="tc", split_k=_preferred_split(tc_splits, 4))
+        if sm121:
             if (
-                129 <= query.out_features <= 4096
+                not k5120_router
+                and 32 <= query.out_features <= 128
+                and 4 <= query.max_rows <= 8
+            ):
+                return GemvConfig(backend="tc", split_k=_preferred_split(tc_splits, 4))
+            if k5120_router and 5 <= query.max_rows <= 8:
+                return GemvConfig(
+                    backend="tc", split_k=_preferred_split(tc_splits, 4, 2, 1)
+                )
+            if (
+                not k5120_router
+                and 129 <= query.out_features <= 4096
                 and 6 <= query.max_rows <= 8
                 and not (
                     query.output_dtype == "bfloat16"
@@ -375,6 +384,19 @@ def default_config(query, device):
             )
         )
         return GemvConfig(backend="prefill", prefill_tile=opt_tile)
+    # On SM121 (48 SMs), single-launch TC-GEMV beats 2-kernel cuBLASLt on
+    # narrow router-width projections (32..256 outputs, M=17..48) while keeping
+    # backend="torch" unpruned in TUNING.choices.
+    if (
+        sm121
+        and _tc_eligible(query)
+        and 32 <= query.out_features <= 256
+        and query.in_features >= 2048
+        and (query.out_features >= 128 or query.in_features >= 4096)
+        and 17 <= query.max_rows <= 48
+    ):
+        tc_splits = _tc_split_k_candidates(query, device)
+        return GemvConfig(backend="tc", split_k=_preferred_split(tc_splits, 4, 2, 1))
     if (
         _torch_eligible(query)
         and query.max_rows > 8

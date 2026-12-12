@@ -231,7 +231,8 @@ def test_sm121_wide_n_decode_defaults_to_256_simt_threads():
         backend="simt", rows_per_tile=8, block_threads=128
     )
     narrow = replace(wide, out_features=384)
-    assert TUNING.default_config(narrow, gb10) == GemvConfig(
+    assert TUNING.default_config(narrow, gb10) == GemvConfig(backend="tc", split_k=4)
+    assert TUNING.default_config(replace(narrow, max_rows=4), gb10) == GemvConfig(
         backend="simt", rows_per_tile=4, block_threads=128
     )
 
@@ -578,7 +579,19 @@ def test_low_sm_and_none_default_membership_across_tc_pruned_regime():
                         tc_splits = _tc_split_k_candidates(q, device)
                         assert default == GemvConfig(backend="tc", split_k=tc_splits[0])
                 elif rows > 8 and _torch_eligible(q):
-                    assert default == GemvConfig(backend="torch")
+                    sm121_narrow_router = (
+                        _device_compute_capability(device) == (12, 1)
+                        and _tc_eligible(q)
+                        and 32 <= n <= 256
+                        and k >= 2048
+                        and (n >= 128 or k >= 4096)
+                        and 17 <= rows <= 48
+                    )
+                    if sm121_narrow_router:
+                        assert default.backend == "tc"
+                        assert GemvConfig(backend="torch") in selected
+                    else:
+                        assert default == GemvConfig(backend="torch")
                     assert default in selected
 
     # Spot-check exact splits on GB10 and device=None (including N <= 496 where 1 not in tc_splits).
@@ -603,9 +616,17 @@ def test_low_sm_and_none_default_membership_across_tc_pruned_regime():
         assert TUNING.default_config(q_wide, device) == GemvConfig(
             backend="tc", split_k=1
         )
-        # M <= 8 defaults remain SIMT on <96-SM / None.
-        assert TUNING.default_config(replace(q_router, max_rows=8), device) == (
+        # K=5120 routers use TC at M=5..8 on SM121 and keep SIMT for M<=4 / device=None.
+        assert TUNING.default_config(replace(q_router, max_rows=4), device) == (
             GemvConfig(backend="simt", rows_per_tile=4, block_threads=128)
+        )
+        expected_m8 = (
+            GemvConfig(backend="tc", split_k=4)
+            if device == gb10
+            else GemvConfig(backend="simt", rows_per_tile=4, block_threads=128)
+        )
+        assert (
+            TUNING.default_config(replace(q_router, max_rows=8), device) == expected_m8
         )
 
 
@@ -1111,16 +1132,19 @@ def test_sm121_small_and_medium_n_decode_defaults():
             backend="simt", rows_per_tile=8, block_threads=128
         )
 
-    # K=5120 router override remains preserved on SM121.
+    # K=5120 routers keep SIMT for M<=4 and use TC at M=5..8 on SM121 (SM120 keeps SIMT).
     for router_n in (32, 384, 512):
-        q_router = replace(
+        q_router_small = replace(
             query(),
-            max_rows=6,
+            max_rows=4,
             in_features=5120,
             out_features=router_n,
             autotune_effort="default",
         )
-        assert TUNING.default_config(q_router, gb10).backend == "simt"
+        assert TUNING.default_config(q_router_small, gb10).backend == "simt"
+        q_router_mid = replace(q_router_small, max_rows=6)
+        assert TUNING.default_config(q_router_mid, gb10).backend == "tc"
+        assert TUNING.default_config(q_router_mid, rtx_5080).backend == "simt"
 
     # Full SM121 boundary sweep: default is valid, inside choices, and sole off-effort choice.
     for n in (1, 16, 17, 32, 48, 64, 128, 129, 256, 512, 1024, 2048, 4096):
