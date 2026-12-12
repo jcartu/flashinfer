@@ -1355,6 +1355,54 @@ def _csf_default_config(query, config, device):
     return result
 
 
+def _sm121_nvfp4_prefill_tile_m(
+    query: MoeDecodeQuery,
+    config: MoeDecodeConfig,
+    device: DeviceIdentity | None,
+) -> int | None:
+    """Return SM121 dynamic tile M override for NVFP4 and W4A8-NVFP4 prefill.
+
+    On GB10 (SM121, 48 SMs, 273 GB/s LPDDR5X):
+    - Monolithic gated NVFP4 (with split-intermediate materialization disabled)
+      amortizes FP4 weight reads with M128 once per-expert occupancy reaches
+      >= 256 rows/expert (I >= 768) or >= 128 rows/expert for E <= 64 (I >= 1024).
+    - Monolithic SiLU W4A8-NVFP4 benefits from M32 across moderate prefill
+      occupancy (36..95 rows/expert, 256 <= I <= 640) to curb M-tile padding and
+      register pressure, and from M128 at high occupancy (>= 256 rows/expert,
+      I >= 384).
+    """
+    if (
+        device is None
+        or device.compute_capability != (12, 1)
+        or config.backend != "dynamic"
+        or config.dynamic_route_mode != "grouped"
+        or query.output_layout != "token"
+        or query.apply_router_weight_on_input
+        or query.split_fc1_scales
+        or query.prequantized_input
+        or query.controls.get("dynamic_tile_mn") is not None
+        or query.intermediate_size % 128 != 0
+    ):
+        return None
+    rows = query.routed_rows
+    experts = query.num_experts
+    n = query.intermediate_size
+    if query.quant_mode == "nvfp4" and is_gated_moe_activation(query.activation):
+        if config.dynamic_tile_m == 64 and (
+            (n >= 768 and rows >= 256 * experts)
+            or (n >= 1024 and experts <= 64 and rows >= 128 * experts)
+        ):
+            return 128
+        return None
+    if query.quant_mode == "w4a8_nvfp4" and query.activation == "silu":
+        if config.dynamic_tile_m == 64:
+            if n >= 384 and rows >= 256 * experts:
+                return 128
+            if 256 <= n <= 640 and 36 * experts <= rows < 96 * experts:
+                return 32
+    return None
+
+
 def _default_config(
     query: MoeDecodeQuery, device: DeviceIdentity | None
 ) -> MoeDecodeConfig:
@@ -1390,7 +1438,19 @@ def _default_config(
             and query.shared_input_scales
         ),
     )
+    sm121_tile_m = _sm121_nvfp4_prefill_tile_m(query, config, device)
+    if sm121_tile_m is not None:
+        config = replace(config, dynamic_tile_m=sm121_tile_m)
     config = _csf_default_config(query, config, device)
+    # On SM121 (GB10, 273 GB/s LPDDR5X), split-intermediate materialization adds
+    # a full FP4 DRAM round-trip that regresses NVFP4 M128 by 2.0x-2.7x; default
+    # to monolithic execution unless explicitly forced via controls while keeping
+    # materialized execution reachable in TUNING.choices.
+    sm121_unmaterialized = (
+        device is not None
+        and device.compute_capability == (12, 1)
+        and query.controls.get("dynamic_nvfp4_materialized") is not True
+    )
     config = replace(
         config,
         nvfp4_materialize_intermediate=bool(
@@ -1398,6 +1458,7 @@ def _default_config(
             and not query.split_fc1_scales
             and _nvfp4_materialization_eligible(query, config)
             and query.controls.get("dynamic_nvfp4_materialized") is not False
+            and not sm121_unmaterialized
         ),
     )
     return config
