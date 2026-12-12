@@ -2383,19 +2383,37 @@ def test_skipping_priming_preserves_program_checks_and_failure_cleanup(tmp_path)
     from b12x._lib.compile_plan import ProgramKey, record_program
 
     events = []
+    declared = ProgramKey("cute", "0" * 64, "expand")
+
+    def bind_scales(state):
+        record_program(declared)
+        return PreparedCall(run=lambda: state.value)
 
     def bind(state):
-        record_program(ProgramKey("cute", "a" * 64, "undeclared"))
+        record_program(declared)
+        record_program(ProgramKey("cute", "b" * 64, "expand"))
+        record_program(ProgramKey("cute", "a" * 64, "expand"))
         return PreparedCall(
             run=lambda: pytest.fail("selected call must not prime"),
             restore=lambda: events.append("restore"),
             close=lambda: events.append("close"),
         )
 
-    req = replace(request(name="undeclared"), prepare_call=bind)
+    scales = declaration(pin=Config(2)).request(name="scales", prepare_call=bind_scales)
+    req = declaration().request(
+        name="experts", prepare_call=bind, dependencies=("scales",)
+    )
     with session(tmp_path, prime=False) as engine:
-        with pytest.raises(RuntimeError, match="preparation used undeclared programs"):
-            engine.prepare((req,))
+        engine.prepare((scales,), autotune=False)
+        with pytest.raises(
+            RuntimeError, match="preparation used undeclared programs for experts"
+        ) as error:
+            engine.prepare((scales, req))
+        message = str(error.value)
+        assert declared.key not in message
+        assert message.index(f"cute:expand ({'a' * 64})") < message.index(
+            f"cute:expand ({'b' * 64})"
+        )
         assert req.plan.prepared is None
         assert events == ["restore", "close"]
     assert events == ["restore", "close"]

@@ -2780,9 +2780,13 @@ class PreparationJob:
                 continue
             if compile_directly:
                 expected.update(used)
-            if used - expected:
+            elif not used.issubset(expected):
+                undeclared = sorted(used - expected, key=lambda p: (p.dialect, p.key))
+                details = ", ".join(
+                    f"{p.dialect}:{p.name} ({p.key})" for p in undeclared
+                )
                 raise RuntimeError(
-                    f"preparation used undeclared programs for {request.name}"
+                    f"preparation used undeclared programs for {request.name}: {details}"
                 )
             return state, call, guard, retained
         raise AssertionError("unreachable")
