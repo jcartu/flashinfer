@@ -850,7 +850,10 @@ def compile_compressed_sparse_mla(query_payload, config_payload, ordinal):
     config = SparseMlaConfig.from_config(FrozenMapping(config_payload))
     TUNING.validate_query(query, None)
     if query.compute_mode != "auto":
-        TUNING.validate_config(query, config, None)
+        from b12x.preparation.device import detect_device
+
+        device_identity = detect_device(torch.device("cuda", ordinal)).identity
+        TUNING.validate_config(query, config, device_identity)
     launch = _lower_launch(query, config, ordinal)
     mapper = _lower_indexed_mapper(query, config, ordinal)
     programs = _CompressedSparseMlaPrograms(launch, mapper)

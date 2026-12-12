@@ -148,6 +148,38 @@ class SparseMlaConfig:
         )
 
 
+def _sm121_decode_single_pass_supported(
+    query: SparseMlaQuery, device: DeviceIdentity | None
+) -> bool:
+    from b12x.attention._shared.mla.compressed_api import (
+        _supports_sm121_single_pass_decode,
+    )
+
+    if (
+        device is None
+        or query.mode != "decode"
+        or query.cache_format
+        not in (
+            "deepseek_v4",
+            "deepseek_v41",
+        )
+    ):
+        return False
+    return _supports_sm121_single_pass_decode(
+        rows=query.query_rows,
+        heads=query.num_q_heads,
+        swa_width=query.swa_width,
+        indexed_width=query.indexed_width,
+        swa_page_size=query.swa_page_size,
+        indexed_page_size=query.indexed_page_size
+        if query.indexed_cache_present
+        else None,
+        compute_capability=device.compute_capability,
+        cache_format=query.cache_format,
+        indexed_cache_present=query.indexed_cache_present,
+    )
+
+
 def _single_pass(query: SparseMlaQuery, device: DeviceIdentity | None) -> bool:
     from b12x.attention._shared.mla.compressed_api import (
         _should_use_sm121_single_pass_decode,
@@ -168,6 +200,7 @@ def _single_pass(query: SparseMlaQuery, device: DeviceIdentity | None) -> bool:
         if query.indexed_cache_present
         else None,
         compute_capability=(0, 0) if device is None else device.compute_capability,
+        cache_format=query.cache_format,
     )
 
 
@@ -343,7 +376,9 @@ def _validate_config(
         raise ValueError("compressed MLA split capacity exceeds the production limit")
     if config.split_chunk_size <= 0:
         raise ValueError("compressed MLA split chunk size must be positive")
-    if config.single_pass != _single_pass(query, device):
+    if not _sm121_decode_single_pass_supported(
+        query, device
+    ) and config.single_pass != _single_pass(query, device):
         raise ValueError("compressed MLA config path does not match the declared query")
     if config.v41_compute_mode not in ("bf16", "fp8"):
         raise ValueError("v41_compute_mode must be 'bf16' or 'fp8'")
@@ -389,6 +424,11 @@ def _validate_config(
 
 def _parameters(query: SparseMlaQuery, device: DeviceIdentity | None) -> ParameterSpace:
     default = _default_config(query, device)
+    single_pass_values = (
+        (False, True)
+        if _sm121_decode_single_pass_supported(query, device)
+        else (default.single_pass,)
+    )
     if query.cache_format == "deepseek_v4":
         modes = (default.v41_compute_mode,)
         head_blocks = (default.v41_heads_per_block,)
@@ -400,24 +440,35 @@ def _parameters(query: SparseMlaQuery, device: DeviceIdentity | None) -> Paramet
         head_blocks = (8, 16)
         swa32_pipes = (
             (False, True)
-            if (default.single_pass and query.num_q_heads % 32 == 0 and "bf16" in modes)
+            if (
+                True in single_pass_values
+                and query.num_q_heads % 32 == 0
+                and "bf16" in modes
+            )
             else (False,)
         )
 
     def geometries(limits):
-        if default.single_pass:
-            return frozenset({(1, 1)})
-        return frozenset(
-            (split.num_chunks, split.chunk_size)
-            for limit in limits
-            for split in (_split_config(query, limit),)
-        )
+        result = set()
+        if True in single_pass_values:
+            result.add((True, 1, 1))
+        if False in single_pass_values:
+            result.update(
+                (False, split.num_chunks, split.chunk_size)
+                for limit in limits
+                for split in (_split_config(query, limit),)
+            )
+        return frozenset(result)
 
     legal = geometries((*range(1, 33), *range(40, 257, 8)))
     raced = geometries(powers_of_two(256))
 
-    def pair(choice):
-        return choice["max_chunks_per_row"], choice["split_chunk_size"]
+    def triple(choice):
+        return (
+            choice["single_pass"],
+            choice["max_chunks_per_row"],
+            choice["split_chunk_size"],
+        )
 
     def swa32_valid(choice):
         if not choice["swa32_pipe"]:
@@ -432,15 +483,15 @@ def _parameters(query: SparseMlaQuery, device: DeviceIdentity | None) -> Paramet
     return ParameterSpace.create(
         TUNING.knobs,
         values={
-            "max_chunks_per_row": tuple(sorted({capacity for capacity, _ in legal})),
-            "split_chunk_size": tuple(sorted({chunk for _, chunk in legal})),
-            "single_pass": (default.single_pass,),
+            "max_chunks_per_row": tuple(sorted({capacity for _, capacity, _ in legal})),
+            "split_chunk_size": tuple(sorted({chunk for _, _, chunk in legal})),
+            "single_pass": single_pass_values,
             "v41_compute_mode": modes,
             "v41_heads_per_block": head_blocks,
             "swa32_pipe": swa32_pipes,
         },
-        predicates=(lambda choice: pair(choice) in legal, swa32_valid),
-        efficiency_predicates=(lambda choice: pair(choice) in raced,),
+        predicates=(lambda choice: triple(choice) in legal, swa32_valid),
+        efficiency_predicates=(lambda choice: triple(choice) in raced,),
         autotune_effort=query.autotune_effort,
     )
 
@@ -475,7 +526,7 @@ TUNING = TuningContract(
         Knob(name="v41_heads_per_block", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="swa32_pipe", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=8,
+    candidate_contract_version=9,
     parameters=_parameters,
     materialize=_materialize,
     equivalence_key=lambda query, _device, config: (

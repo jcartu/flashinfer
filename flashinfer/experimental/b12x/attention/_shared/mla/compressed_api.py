@@ -27,6 +27,50 @@ from .compressed_reference import (
 _LN2 = math.log(2.0)
 
 
+from .prefill import _DSV4_MG_TOPK_EXACT as _DSV4_SINGLE_PASS_EXACT_TOPK
+
+
+def _supports_sm121_single_pass_decode(
+    *,
+    rows: int,
+    heads: int,
+    swa_width: int,
+    indexed_width: int,
+    swa_page_size: int,
+    indexed_page_size: int | None,
+    compute_capability: tuple[int, int] | None = None,
+    cache_format: str | None = None,
+    indexed_cache_present: bool | None = None,
+) -> bool:
+    """Return whether an SM121 decode query can legally run single-pass MG prefill."""
+
+    if compute_capability is None:
+        if not torch.cuda.is_available():
+            return False
+        compute_capability = tuple(torch.cuda.get_device_capability())
+    if compute_capability != (12, 1):
+        return False
+    rows_i = int(rows)
+    heads_i = int(heads)
+    swa_w = int(swa_width)
+    idx_w = int(indexed_width)
+    has_indexed = (
+        bool(indexed_cache_present) if indexed_cache_present is not None else idx_w > 0
+    )
+    if rows_i <= 0 or swa_w <= 0 or int(swa_page_size) != 64:
+        return False
+    if has_indexed and int(indexed_page_size or 0) != 64:
+        return False
+    if heads_i < 8 or heads_i % 8 != 0:
+        return False
+    # DeepSeek-V4 single-pass MG prefill only dispatches exact DSV4 widths
+    # ({128, 512, 1024, 2048}) without runtime pad() widening; keep all other
+    # non-V4.1 SWA widths (including GLM-only 2051/2112) on split decode.
+    if cache_format != "deepseek_v41" and swa_w not in _DSV4_SINGLE_PASS_EXACT_TOPK:
+        return False
+    return True
+
+
 def _should_use_sm121_single_pass_decode(
     *,
     rows: int,
@@ -36,21 +80,44 @@ def _should_use_sm121_single_pass_decode(
     swa_page_size: int,
     indexed_page_size: int | None,
     compute_capability: tuple[int, int] | None = None,
+    cache_format: str | None = None,
 ) -> bool:
-    """Select the 32-head final-output kernel for Spark's one-wave decode."""
+    """Select single-pass MG prefill for SM121 (GB10) decode when it avoids split-K overhead.
 
-    if compute_capability is None:
-        if not torch.cuda.is_available():
-            return False
-        compute_capability = tuple(torch.cuda.get_device_capability())
-    if compute_capability != (12, 1):
+    Single-partition MG head counts (``heads == 16`` or multiples of 32: 32, 64, 128)
+    launch one final-output kernel with 32 heads/CTA (for ``heads % 32 == 0``) and
+    zero FP32 split-K partials or merge passes. On 48-SM GB10 (SM121):
+    - Dual-cache DeepSeek-V4.1 (``indexed_width > 0``, 288 B/tok indexed cache)
+      crosses over at ``rows * heads >= 512`` across all widths.
+    - DeepSeek-V4 (584 B/tok) and SWA-only plans (528 B/tok) cross over at
+      ``rows * heads >= 1024`` across all widths, while preserving the existing
+      ``heads == 32, rows >= 16, chunks <= 10`` regime.
+    """
+
+    if not _supports_sm121_single_pass_decode(
+        rows=rows,
+        heads=heads,
+        swa_width=swa_width,
+        indexed_width=indexed_width,
+        swa_page_size=swa_page_size,
+        indexed_page_size=indexed_page_size,
+        compute_capability=compute_capability,
+        cache_format=cache_format,
+    ):
         return False
-    if rows < 16 or heads != 32 or int(swa_page_size) != 64:
+    rows_i = int(rows)
+    heads_i = int(heads)
+    swa_w = int(swa_width)
+    idx_w = int(indexed_width)
+    if not (heads_i == 16 or (heads_i >= 32 and heads_i % 32 == 0)):
         return False
-    if indexed_width and int(indexed_page_size or 0) != 64:
-        return False
-    chunks = (int(swa_width) + 63) // 64 + (int(indexed_width) + 63) // 64
-    return chunks <= 10
+    row_heads = rows_i * heads_i
+    if cache_format == "deepseek_v41" and idx_w > 0:
+        return row_heads >= 512
+    if row_heads >= 1024:
+        return True
+    chunks = (swa_w + 63) // 64 + (idx_w + 63) // 64
+    return heads_i == 32 and rows_i >= 16 and chunks <= 10
 
 
 def compressed_sparse_mla_decode_forward(

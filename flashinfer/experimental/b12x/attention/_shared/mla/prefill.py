@@ -103,7 +103,8 @@ def _mg_head_partitions(heads: int, hpb: int = 16) -> tuple[tuple[int, int, int]
 
 
 _TOPK_CONTAINERS = (512, 1024, 2048)
-_TOPK_EXACT = frozenset({128, 512, 1024, 2048, 2051, 2112})
+_DSV4_MG_TOPK_EXACT = frozenset({128, 512, 1024, 2048})
+_TOPK_EXACT = _DSV4_MG_TOPK_EXACT | frozenset({2051, 2112})
 
 
 def _topk_container(model_type: int, topk: int) -> int:
