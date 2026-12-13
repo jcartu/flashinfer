@@ -16,9 +16,9 @@ copying resident weights into staging buffers:
 1. ``b12x::nvfp4_prefill_direct_pool_prepare``: zeroes the BF16 output and
    histogram scratch, counts valid routes per expert, computes the compact
    ``expert_tile_base[E + 1]`` prefix sum, populates ``task_expert`` and
-   ``task_valid_rows``, zero-pads partial tail rows, and quantizes BF16 token
-   activations into expert-major NVFP4 E2M1 payload + F8_128x4-swizzled E4M3
-   scales.
+   ``task_valid_rows``, and quantizes BF16 token activations into unpadded
+   expert-major NVFP4 E2M1 payload + F8_128x4-swizzled E4M3 scales. Partial
+   FC1 tiles share a single zero atom. Token maps and FC2 stay tile-padded.
 2. ``b12x::nvfp4_prefill_direct_pool_wave``: executes materialized Phase 1
    (FC1 + SiLU + NVFP4 intermediate requantization) and Phase 2 (FC2 +
    BF16x2 atomic scatter-add into ``output``) for all active experts whose
@@ -141,6 +141,12 @@ def nvfp4_prefill_direct_pool_geometry(
     return max_tiles, rows_capacity
 
 
+def _input_rows(m: int, top_k: int) -> int:
+    # Atom zero supplies the masked rows of every M64 load. The remaining
+    # atoms have one row per route, rounded just once for the SFA swizzle.
+    return 128 + ((int(m) * int(top_k) + 127) // 128) * 128
+
+
 def nvfp4_prefill_direct_pool_scratch_layout(
     m: int,
     k: int,
@@ -155,6 +161,7 @@ def nvfp4_prefill_direct_pool_scratch_layout(
     )
     inter_tiles = int(inter) // 128
     k64_tiles = int(k) // 64
+    input_rows = _input_rows(m, top_k)
     cursor = 0
     layout: dict[str, tuple[int, int]] = {}
     for name, nbytes in (
@@ -164,8 +171,10 @@ def nvfp4_prefill_direct_pool_scratch_layout(
         ("task_valid_rows", max_tiles * inter_tiles * 4),
         ("token_map", rows_capacity * 4),
         ("token_weights", rows_capacity * 4),
-        ("packed_a_u32", rows_capacity * (int(k) // 2)),
-        ("scale_storage", (rows_capacity // 128) * k64_tiles * 512),
+        # FC1 takes this aligned header and the payload as one input packet.
+        ("expert_padding", int(num_experts) * 4),
+        ("packed_a_u32", input_rows * (int(k) // 2)),
+        ("scale_storage", (input_rows // 128) * k64_tiles * 512),
         ("intermediate_u32", rows_capacity * inter_tiles * 18 * 4),
     ):
         off = _align256(cursor)
@@ -323,7 +332,7 @@ class Nvfp4PrefillCount:
 
 
 class Nvfp4PrefillPrefix:
-    """Single-warp exclusive prefix sum of per-expert tile counts."""
+    """Exclusive scans of source tiles and the rows lost to tile padding."""
 
     def __init__(self, num_experts: int, source_tile_m: int):
         self.num_experts = int(num_experts)
@@ -334,9 +343,10 @@ class Nvfp4PrefillPrefix:
         self,
         expert_counts: cute.Pointer,
         expert_tile_base: cute.Pointer,
+        expert_padding: cute.Pointer,
         stream: cuda.CUstream,
     ):
-        self.kernel(expert_counts, expert_tile_base).launch(
+        self.kernel(expert_counts, expert_tile_base, expert_padding).launch(
             grid=(1, 1, 1),
             block=(32, 1, 1),
             stream=stream,
@@ -347,38 +357,45 @@ class Nvfp4PrefillPrefix:
         self,
         expert_counts: cute.Pointer,
         expert_tile_base: cute.Pointer,
+        expert_padding: cute.Pointer,
     ):
         tid, _, _ = cute.arch.thread_idx()
         lane = Int32(tid)
         cnt_t = _flat(expert_counts)
         base_t = _flat(expert_tile_base)
+        pad_t = _flat(expert_padding)
 
         tile_acc = Int32(0)
+        pad_acc = Int32(0)
         expert_chunk = Int32(0)
         while expert_chunk < Int32(self.num_experts):
             e = expert_chunk + lane
-            tiles = Int32(0)
+            cnt = Int32(0)
             if e < Int32(self.num_experts):
                 cnt = Int32(cnt_t[Int64(e)])
-                tiles = (cnt + Int32(self.source_tile_m - 1)) // Int32(
-                    self.source_tile_m
-                )
+            tiles = (cnt + Int32(self.source_tile_m - 1)) // Int32(self.source_tile_m)
+            padding = tiles * Int32(self.source_tile_m) - cnt
             prefix = tiles
+            pad_prefix = padding
             for shift in cutlass.range_constexpr(5):
                 offset = Int32(1 << shift)
                 preceding = cute.arch.shuffle_sync(prefix, lane - offset)
+                preceding_pad = cute.arch.shuffle_sync(pad_prefix, lane - offset)
                 if lane >= offset:
                     prefix += preceding
+                    pad_prefix += preceding_pad
             if e < Int32(self.num_experts):
                 base_t[Int64(e)] = tile_acc + prefix - tiles
+                pad_t[Int64(e)] = pad_acc + pad_prefix - padding
             tile_acc += cute.arch.shuffle_sync(prefix, Int32(31))
+            pad_acc += cute.arch.shuffle_sync(pad_prefix, Int32(31))
             expert_chunk += Int32(32)
         if lane == Int32(0):
             base_t[Int64(self.num_experts)] = tile_acc
 
 
 class Nvfp4PrefillBuildTasksAndZeroTails:
-    """Populate task metadata per source tile and zero-pad partial tail rows."""
+    """Publish task metadata and initialize the one shared zero atom."""
 
     def __init__(self, k: int, inter: int, num_experts: int, source_tile_m: int):
         self.k = int(k)
@@ -386,9 +403,6 @@ class Nvfp4PrefillBuildTasksAndZeroTails:
         self.num_experts = int(num_experts)
         self.source_tile_m = int(source_tile_m)
         self.inter_tiles = self.inter // 128
-        self.k_bytes = self.k // 2
-        self.k_vecs = self.k_bytes // 16
-        self.k64_tiles = self.k // 64
         self.threads = 128
 
     @cute.jit
@@ -452,51 +466,36 @@ class Nvfp4PrefillBuildTasksAndZeroTails:
                 tv_t[Int64(meta_slot)] = valid
                 t += Int32(self.threads)
 
-            # Zero-pad any partial M64 chunk in the expert's final source tile so
-            # Phase 1 never reads uninitialized activations or scales on tail rows.
-            tail_rem = cnt % Int32(self.source_tile_m)
-            if tail_rem > Int32(0):
-                pad_end = ((tail_rem + Int32(63)) // Int32(64)) * Int32(64)
-                pad_rows = pad_end - tail_rem
-                if pad_rows > Int32(0):
-                    last_tile_row = (tile_end - Int32(1)) * Int32(self.source_tile_m)
-                    packed_base = Int64(packed_a_u32.toint())
-                    scale_base = Int64(scale_storage.toint())
-                    zero = Uint32(0)
+        # All CTAs cooperate, even those with no routes. The first 64 rows
+        # of atom zero supply payloads; their swizzled scales span the atom.
+        zero = Uint32(0)
+        stride = Int32(self.num_experts * self.threads)
+        start = e * Int32(self.threads) + tid
+        v = start
+        while v < Int32(64 * (self.k // 2) // 16):
+            st_global_v4_u32(
+                Int64(packed_a_u32.toint()) + Int64(v) * Int64(16),
+                zero,
+                zero,
+                zero,
+                zero,
+            )
+            v += stride
+        v = start
+        while v < Int32(128 * (self.k // 16) // 16):
+            st_global_v4_u32(
+                Int64(scale_storage.toint()) + Int64(v) * Int64(16),
+                zero,
+                zero,
+                zero,
+                zero,
+            )
+            v += stride
 
-                    total_vecs = pad_rows * Int32(self.k_vecs)
-                    vi = tid
-                    while vi < total_vecs:
-                        r_off = vi // Int32(self.k_vecs)
-                        v_col = vi % Int32(self.k_vecs)
-                        phys_row = last_tile_row + tail_rem + r_off
-                        st_global_v4_u32(
-                            packed_base
-                            + Int64(phys_row) * Int64(self.k_bytes)
-                            + Int64(v_col) * Int64(16),
-                            zero,
-                            zero,
-                            zero,
-                            zero,
-                        )
-                        vi += Int32(self.threads)
 
-                    total_sf_words = pad_rows * Int32(self.k64_tiles)
-                    si = tid
-                    while si < total_sf_words:
-                        r_off = si // Int32(self.k64_tiles)
-                        k64 = si % Int32(self.k64_tiles)
-                        phys_row = last_tile_row + tail_rem + r_off
-                        sf_atom = phys_row >> Int32(7)
-                        sf_row = phys_row & Int32(127)
-                        sf_off = (
-                            Int64(sf_atom) * Int64(self.k64_tiles) * Int64(512)
-                            + Int64(k64) * Int64(512)
-                            + Int64((sf_row & Int32(31)) * Int32(16))
-                            + Int64((sf_row >> Int32(5)) * Int32(4))
-                        )
-                        st_global_u32(scale_base + sf_off, zero)
-                        si += Int32(self.threads)
+def _sfa_row_byte(row, k64_tiles):
+    """Byte of the first scale word for a row in the F8_128x4 plane."""
+    return (row >> 7) * k64_tiles * 512 + (row & 31) * 16 + ((row >> 5) & 3) * 4
 
 
 class Nvfp4PrefillQuantAndPack:
@@ -550,6 +549,7 @@ class Nvfp4PrefillQuantAndPack:
         num_valid_tokens: cute.Pointer,
         a1_gscale: cute.Pointer,
         expert_tile_base: cute.Pointer,
+        expert_padding: cute.Pointer,
         expert_write_rows: cute.Pointer,
         token_map: cute.Pointer,
         token_weights: cute.Pointer,
@@ -564,6 +564,7 @@ class Nvfp4PrefillQuantAndPack:
             num_valid_tokens,
             a1_gscale,
             expert_tile_base,
+            expert_padding,
             expert_write_rows,
             token_map,
             token_weights,
@@ -584,6 +585,7 @@ class Nvfp4PrefillQuantAndPack:
         num_valid_tokens: cute.Pointer,
         a1_gscale: cute.Pointer,
         expert_tile_base: cute.Pointer,
+        expert_padding: cute.Pointer,
         expert_write_rows: cute.Pointer,
         token_map: cute.Pointer,
         token_weights: cute.Pointer,
@@ -634,7 +636,8 @@ class Nvfp4PrefillQuantAndPack:
                     )
                     tm_t[Int64(phys_row)] = tok
                     tw_t[Int64(phys_row)] = wt
-                    s_phys[r] = phys_row
+                    padding = Int32(_flat(expert_padding)[Int64(eid)])
+                    s_phys[r] = Int32(128) + phys_row - padding
                     s_eids[r] = eid
                 else:
                     s_phys[r] = Int32(-1)
@@ -720,14 +723,9 @@ class Nvfp4PrefillQuantAndPack:
                                     packed64,
                                 )
                             if is_sf_leader:
-                                sf_atom = phys_row >> Int32(7)
-                                sf_row = phys_row & Int32(127)
-                                sf_off = (
-                                    Int64(sf_atom) * Int64(self.k64_tiles) * Int64(512)
-                                    + Int64(k64) * Int64(512)
-                                    + Int64((sf_row & Int32(31)) * Int32(16))
-                                    + Int64((sf_row >> Int32(5)) * Int32(4))
-                                )
+                                sf_off = _sfa_row_byte(
+                                    Int64(phys_row), self.k64_tiles
+                                ) + Int64(k64) * Int64(512)
                                 st_global_u32(scale_base + sf_off, sf_u32)
                         slot += Int32(1)
                 else:
@@ -761,18 +759,142 @@ class Nvfp4PrefillQuantAndPack:
                                     packed64,
                                 )
                             if is_sf_leader:
-                                sf_atom = phys_row >> Int32(7)
-                                sf_row = phys_row & Int32(127)
-                                sf_off = (
-                                    Int64(sf_atom) * Int64(self.k64_tiles) * Int64(512)
-                                    + Int64(k64) * Int64(512)
-                                    + Int64((sf_row & Int32(31)) * Int32(16))
-                                    + Int64((sf_row >> Int32(5)) * Int32(4))
-                                )
+                                sf_off = _sfa_row_byte(
+                                    Int64(phys_row), self.k64_tiles
+                                ) + Int64(k64) * Int64(512)
                                 st_global_u32(scale_base + sf_off, sf_u32)
                         slot += Int32(1)
 
                 sf_idx += Int32(self.threads)
+
+
+class _CompactInputPhase1(Nvfp4MaterializedPhase1Kernel):
+    """Rebase FC1's two A loads once per task, outside the K loop."""
+
+    def __init__(self, *, k, inter, num_experts, **kwargs):
+        super().__init__(k=k, inter=inter, num_experts=num_experts, **kwargs)
+        self.header_words = _align256(num_experts * 4) // 4
+        self.k128_tiles = k // 128
+        self.inter_tiles = inter // 128
+
+    @cute.jit
+    def _run_task(
+        self,
+        packet,
+        scales,
+        w13,
+        sfb,
+        intermediate,
+        alpha,
+        global_scale,
+        smem_base,
+        tid,
+        warp_idx,
+        source_m_tile,
+        m_half,
+        expert_idx,
+        output_tile,
+        valid_rows,
+        rows_capacity,
+        input_k128_tiles,
+        intermediate_tiles,
+        w13_n128_tiles,
+        slot_idx,
+        w_base_off,
+        sfb_base_off,
+        slab_bytes,
+    ):
+        # These dimensions are already in the compile key. Keep the stride
+        # math constant rather than retaining launch parameters across K.
+        input_k128_tiles = Int32(self.k128_tiles)
+        intermediate_tiles = Int32(self.inter_tiles)
+        first = source_m_tile * Int32(self.source_tile_m) + m_half * Int32(self.tile_m)
+        first = first - Int32(packet[expert_idx]) + Int32(128)
+        # Each pair of threads copies one payload row. Threads 0..63 each
+        # copy one scale word. Map non-live rows to the shared zero atom.
+        a_start = first if (tid >> Int32(1)) < valid_rows else Int32(0)
+        a_word = Int64(self.header_words) + Int64(a_start) * Int64(
+            input_k128_tiles * Int32(16)
+        )
+        sf_row = first + tid if tid < valid_rows else tid
+        # The inherited copy adds the within-atom displacement for row tid.
+        # Compensate here: compact tiles can straddle a 128-row atom boundary.
+        k64_tiles = Int64(input_k128_tiles) * Int64(2)
+        sf_byte = _sfa_row_byte(Int64(sf_row), k64_tiles) - _sfa_row_byte(
+            Int64(tid), k64_tiles
+        )
+        Nvfp4MaterializedPhase1Kernel._run_task(
+            self,
+            _flat(packet.iterator + a_word),
+            _flat(scales.iterator + sf_byte),
+            w13,
+            sfb,
+            intermediate,
+            alpha,
+            global_scale,
+            smem_base,
+            tid,
+            warp_idx,
+            source_m_tile,
+            m_half,
+            expert_idx,
+            output_tile,
+            valid_rows,
+            rows_capacity,
+            input_k128_tiles,
+            intermediate_tiles,
+            w13_n128_tiles,
+            slot_idx,
+            w_base_off,
+            sfb_base_off,
+            slab_bytes,
+        )
+
+    @cute.jit
+    def _stage_slice(
+        self,
+        packed_a,
+        scales,
+        w13,
+        sfb,
+        smem_base,
+        tid,
+        source_m_tile,
+        m_half,
+        expert_idx,
+        output_tile,
+        k64_slice,
+        input_k128_tiles,
+        intermediate_tiles,
+        w13_n128_tiles,
+        slot_idx,
+        w_base_off,
+        sfb_base_off,
+        slab_bytes,
+    ):
+        # Only A has already been rebased. Keep the original tile indices in
+        # _run_task for the padded intermediate plane consumed by FC2.
+        Nvfp4MaterializedPhase1Kernel._stage_slice(
+            self,
+            packed_a,
+            scales,
+            w13,
+            sfb,
+            smem_base,
+            tid,
+            Int32(0),
+            Int32(0),
+            expert_idx,
+            output_tile,
+            k64_slice,
+            input_k128_tiles,
+            intermediate_tiles,
+            w13_n128_tiles,
+            slot_idx,
+            w_base_off,
+            sfb_base_off,
+            slab_bytes,
+        )
 
 
 class _DirectPoolPhase1Launcher:
@@ -802,7 +924,7 @@ class _DirectPoolPhase1Launcher:
         self.inter_tiles = self.inter // 128
         self.k128_tiles = self.k // 128
         self.w13_n128_tiles = (2 * self.inter) // 128
-        self.phase1 = Nvfp4MaterializedPhase1Kernel(
+        self.phase1 = _CompactInputPhase1(
             fast_math=fast_math,
             source_tile_m=source_tile_m,
             activation="silu",
@@ -820,7 +942,7 @@ class _DirectPoolPhase1Launcher:
     @cute.jit
     def __call__(
         self,
-        packed_a_u32: cute.Pointer,
+        input_packet: cute.Pointer,
         scale_storage: cute.Pointer,
         device_pool_u32: cute.Pointer,
         device_pool_u8: cute.Pointer,
@@ -840,14 +962,8 @@ class _DirectPoolPhase1Launcher:
         stream: cuda.CUstream,
     ):
         self.phase1.launch_direct_pool(
-            cute.make_tensor(
-                packed_a_u32,
-                cute.make_layout((self.rows_capacity * (self.k // 8),)),
-            ),
-            cute.make_tensor(
-                scale_storage,
-                cute.make_layout(((self.rows_capacity // 128) * (self.k // 64) * 512,)),
-            ),
+            _flat(input_packet),
+            _flat(scale_storage),
             _flat(device_pool_u32),
             _flat(device_pool_u8),
             cute.make_tensor(
@@ -1238,10 +1354,11 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             Nvfp4PrefillPrefix(num_experts, source_tile_m),
             p_i32,
             p_i32,
+            p_i32,
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.prefix",
-                1,
+                2,
                 (int(num_experts), int(source_tile_m)),
             ),
         )
@@ -1256,7 +1373,7 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.tasks_and_tails",
-                1,
+                2,
                 (int(k), int(inter), int(num_experts), int(source_tile_m)),
             ),
         )
@@ -1279,13 +1396,14 @@ def compile_nvfp4_prefill_direct_pool_prepare(
             p_i32,
             p_i32,
             p_i32,
+            p_i32,
             p_f32,
             p_u32,
             p_u8,
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.quant_pack",
-                2,
+                3,
                 spec_key,
             ),
         )
@@ -1398,7 +1516,7 @@ def compile_nvfp4_prefill_direct_pool_wave(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_prefill_direct_pool.phase1",
-                2,
+                3,
                 spec_key,
             ),
         )
@@ -1659,6 +1777,7 @@ def launch_nvfp4_prefill_direct_pool_prepare(
 
     p_cnt = make_ptr(Int32, sb + layout["expert_counts"][0], gmem, assumed_align=16)
     p_wr = make_ptr(Int32, sb + layout["expert_write_rows"][0], gmem, assumed_align=16)
+    p_pad = make_ptr(Int32, sb + layout["expert_padding"][0], gmem, assumed_align=16)
     p_te = make_ptr(Int32, sb + layout["task_expert"][0], gmem, assumed_align=16)
     p_tv = make_ptr(Int32, sb + layout["task_valid_rows"][0], gmem, assumed_align=16)
     p_tm = make_ptr(Int32, sb + layout["token_map"][0], gmem, assumed_align=16)
@@ -1685,7 +1804,7 @@ def launch_nvfp4_prefill_direct_pool_prepare(
         ),
     )
     run_compiled(k_cnt, (p_ids, p_wts, p_nv, p_cnt, st))
-    run_compiled(k_pfx, (p_cnt, p_base, st))
+    run_compiled(k_pfx, (p_cnt, p_base, p_pad, st))
     run_compiled(k_tasks, (p_cnt, p_base, p_te, p_tv, p_pa, p_sc, st))
     run_compiled(
         k_pack,
@@ -1696,6 +1815,7 @@ def launch_nvfp4_prefill_direct_pool_prepare(
             p_nv,
             make_ptr(Float32, a1_gscale.data_ptr(), gmem, assumed_align=4),
             p_base,
+            p_pad,
             p_wr,
             p_tm,
             p_tw,
@@ -1955,7 +2075,9 @@ def launch_nvfp4_prefill_direct_pool_wave(
     p_tv = make_ptr(Int32, sb + layout["task_valid_rows"][0], gmem, assumed_align=16)
     p_tm = make_ptr(Int32, sb + layout["token_map"][0], gmem, assumed_align=16)
     p_tw = make_ptr(Float32, sb + layout["token_weights"][0], gmem, assumed_align=16)
-    p_pa = make_ptr(Uint32, sb + layout["packed_a_u32"][0], gmem, assumed_align=16)
+    p_packet = make_ptr(
+        Uint32, sb + layout["expert_padding"][0], gmem, assumed_align=16
+    )
     p_sc = make_ptr(Uint8, sb + layout["scale_storage"][0], gmem, assumed_align=16)
     p_inter = make_ptr(
         Uint32, sb + layout["intermediate_u32"][0], gmem, assumed_align=16
@@ -1981,7 +2103,7 @@ def launch_nvfp4_prefill_direct_pool_wave(
     run_compiled(
         k_p1,
         (
-            p_pa,
+            p_packet,
             p_sc,
             p_pool_u32,
             p_sfb1_u8,

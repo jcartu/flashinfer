@@ -1267,6 +1267,108 @@ def test_nvfp4_prefill_direct_pool_csf_inline_parity_and_graph(
         del graph
 
 
+@pytest.mark.parametrize("tile_m", [64, 128])
+@pytest.mark.parametrize("tokens", [257, 4096])
+def test_direct_pool_prefill_scratch_scales_with_routes(tokens: int, tile_m: int):
+    """A caller should not need an extra hidden-width tile per expert."""
+    hidden, inter, top_k, experts = 2560, 640, 8, 512
+    plan = fused_moe.plan_nvfp4_prefill_direct_pool(
+        fused_moe.Nvfp4PrefillDirectPoolInvocation(
+            max_tokens=tokens,
+            hidden_size=hidden,
+            intermediate_size=inter,
+            top_k=top_k,
+            num_experts=experts,
+            source_tile_m=tile_m,
+        ),
+        device="cpu",
+    )
+    (scratch,) = plan.scratch_specs()
+    routes = tokens * top_k
+    # Allow one zero atom, one partial atom, and room for task metadata.
+    # FC2 still consumes tile-padded intermediate rows and token maps.
+    padded = routes + experts * tile_m + 127
+    input_bytes = (routes + 255) * (hidden // 2 + hidden // 16)
+    output_bytes = padded * (inter // 2 + inter // 16 + 8)
+    assert scratch.nbytes <= input_bytes + output_bytes + 256 * 1024
+
+
+@pytest.mark.parametrize("tile_m", [64, 128])
+def test_direct_pool_prefill_cross_atom_tails(tile_m: int):
+    """Compare the same routes batched vs one expert at a time, without atomics racing."""
+    device = require_b12x()
+    hidden, inter = 384, 128
+    counts = [1, 63, 0, 65, 31, 127, 2, 129]
+    experts = len(counts)
+    m = sum(counts)
+    w1, s1, alpha1, gs1, w2, s2, alpha2, gs2 = _make_nvfp4_weights(
+        experts, hidden, inter, device, distinct_a1_gscale=True
+    )
+    pool, *slab = _pack_slabs(w1, w2, s1, s2)
+    slots = torch.arange(experts, dtype=torch.int32, device=device)
+    active = torch.ones(1, dtype=torch.int32, device=device)
+    ids = torch.repeat_interleave(slots.cpu(), torch.tensor(counts)).to(device)[:, None]
+    x = torch.randn((m, hidden), dtype=torch.bfloat16, device=device) * 0.25
+    weights = torch.rand((m, 1), device=device)
+    base = torch.empty(experts + 1, dtype=torch.int32, device=device)
+    nbytes = nvfp4_prefill_direct_pool_scratch_nbytes(
+        m, hidden, inter, 1, experts, tile_m
+    )
+    storage = torch.full((nbytes + 256,), 0xA5, dtype=torch.uint8, device=device)
+    scratch = storage[:nbytes]
+    output = torch.empty_like(x)
+
+    def run(route_ids):
+        scratch.fill_(0x5A)
+        torch.ops.b12x.nvfp4_prefill_direct_pool_prepare(
+            x,
+            route_ids,
+            weights,
+            gs1,
+            scratch,
+            base,
+            output,
+            experts,
+            inter,
+            tile_m,
+            False,
+            False,
+        )
+        torch.ops.b12x.nvfp4_prefill_direct_pool_wave(
+            pool,
+            base,
+            slots,
+            active,
+            alpha1,
+            gs2,
+            alpha2,
+            scratch,
+            output,
+            m,
+            hidden,
+            inter,
+            1,
+            experts,
+            *slab,
+            "w13",
+            tile_m,
+            1.0e38,
+            False,
+            False,
+        )
+        assert torch.all(storage[nbytes:] == 0xA5)
+
+    run(ids)
+    batched = output.clone()
+    assert torch.isfinite(batched).all() and batched.count_nonzero() > 0
+    for e, count in enumerate(counts):
+        if count:
+            selected = ids == e
+            run(torch.where(selected, ids, -1))
+            assert torch.equal(batched[selected[:, 0]], output[selected[:, 0]])
+            assert output[~selected[:, 0]].count_nonzero() == 0
+
+
 def test_nvfp4_prefill_direct_pool_plan_contract_registers_jobs_and_scratch() -> None:
     from b12x.preparation import CompileJob, Plan, plan_compile_jobs
 
