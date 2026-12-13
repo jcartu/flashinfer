@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Literal, Sequence
@@ -45,7 +46,7 @@ def infer_dense_mla_mode(
     cu = _host_i32_values(cu_seqlens_q)
     if len(cu) < 2 or cu[0] != 0:
         raise ValueError("cu_seqlens_q must start at zero and contain a request")
-    q_lens = tuple(right - left for left, right in zip(cu, cu[1:], strict=True))
+    q_lens = tuple(right - left for left, right in itertools.pairwise(cu))
     if any(length <= 0 for length in q_lens):
         raise ValueError("every request must contain at least one query row")
     return "decode" if all(length == 1 for length in q_lens) else "extend"
