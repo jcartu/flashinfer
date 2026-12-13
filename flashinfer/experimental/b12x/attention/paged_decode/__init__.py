@@ -3,12 +3,11 @@
 GQA decode and speculative-verify attention over paged K/V: one CTA streams a
 request's K/V once for all of its query rows (rows = query tokens x GQA group,
 up to 128), with a TMA producer warp and consumer warps split into row and key
-groups.  Covers head dims (128/128), (192/128), and (256/256), page sizes
-64 and 128, BF16, FP8-E4M3, and NVFP4 (``nvfp4_4o6k`` and ``nvfp4_4o6kv``) KV
-(widened
-to BF16 in registers), private speculative tail pages, attention sinks,
-sliding windows, a per-row, per-head relative-distance logit bias, causal or
-non-causal masking, and ragged batches (any mix of
+groups. Causal NVFP4 uses cp.async instead, tiling values for QK512. It supports
+128/128, 192/128, 256/256, 512/256 and 512/512. BF16 and FP8-E4M3 support
+64/64, 128/128, 192/128 and 256/256. Both page sizes (64 and 128) support
+private speculative tail pages, attention sinks, sliding windows, per-row
+and per-head relative-distance bias, and ragged batches (any mix of
 per-request query lengths up to ``max_q_per_req``).  Split-KV partitions are
 derived on device from ``cache_seqlens`` and partials are FP32, so one captured
 CUDA graph serves every context length with a single rounding of the output.
@@ -66,7 +65,8 @@ META = OpMeta(
     recipes=("dense", "msa_block_sparse"),
     notes=(
         "Built from b12x.attention.paged's TMA and MMA primitives; tested against "
-        "paged.reference for (128, 128), (192, 128), and (256, 256), page_size in "
+        "paged.reference for (128, 128), (192, 128), (256, 256), (512, 256), and "
+        "(512, 512), page_size in "
         "(64, 128), private tail pages, windows, sinks, FP8 and NVFP4 "
         "(nvfp4_4o6k and nvfp4_4o6kv) KV, native MSA block-sparse selection, "
         "non-causal windows, ragged verify and CUDA-graph replay."

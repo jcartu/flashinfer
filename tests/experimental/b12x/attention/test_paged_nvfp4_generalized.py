@@ -7,7 +7,8 @@ Covers:
   - ``b12x.attention.paged_decode`` with ``tail_pages_per_request > 0``,
     ``page_size in (64, 128)``, ``head_dim in ((128, 128), (192, 128), (256, 256))``,
     and ``kv_dtype in ("nvfp4_4o6k", "nvfp4_4o6kv")``.
-  - ``b12x.attention.paged_nvfp4`` prefill with ``HEAD_DIMS = ((128, 128), (256, 256))``,
+  - Both readers with ``(512, 256)`` and ``(512, 512)`` and strided page planes.
+  - ``b12x.attention.paged_nvfp4`` prefill with ``(128, 128)`` and ``(256, 256)``,
     ``PAGE_SIZES = (64, 128)``, ``KV_FORMATS = ("nvfp4_4o6k", "nvfp4_4o6kv")``,
     ``stage_rows=16`` & ``Q_FP8_MAX_D256=0.5`` for ``D=256``, and split-KV merge.
 """
@@ -210,6 +211,248 @@ def _alloc_scratch(decl, device: torch.device):
 # ---------------------------------------------------------------------------
 # CPU contract, SMEM, compile-key, and kernel-construction tests
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dvo", [256, 512])
+@pytest.mark.parametrize("page_size", [64, 128])
+@pytest.mark.parametrize("fmt", ["nvfp4_4o6k", "nvfp4_4o6kv"])
+def test_nvfp4_qk512_eligibility(dvo, page_size, fmt):
+    geometry = dict(
+        num_q_heads=8,
+        num_kv_heads=1,
+        head_dim_qk=512,
+        head_dim_vo=dvo,
+        page_size=page_size,
+    )
+    assert paged_nvfp4.supports(**geometry, kv_format=fmt, max_q_per_req=4096)
+    for width in (1, 8):
+        assert paged_decode.supports(**geometry, kv_dtype=fmt, max_q_per_req=width)
+    for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+        assert not paged_decode.supports(**geometry, kv_dtype=dtype)
+    for invalid in (
+        dict(head_dim_vo=128),
+        dict(head_dim_qk=384),
+        dict(causal=False),
+        dict(msa_block_sparse=True),
+    ):
+        assert not paged_decode.supports(**(geometry | invalid), kv_dtype=fmt)
+        assert not paged_nvfp4.supports(**(geometry | invalid), kv_format=fmt)
+
+
+@pytest.mark.parametrize("dvo", [256, 512])
+def test_nvfp4_qk512_split_geometry_cpu(dvo):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from b12x.attention.paged_decode import _tuning as dec
+    from b12x.attention.paged_nvfp4 import _tuning as pre
+    from b12x.attention.paged_nvfp4._prefill_kernel import (
+        PagedNVFP4PrefillKernel,
+        PagedNVFP4SplitMergeKernel,
+    )
+
+    geometry = dict(
+        num_q_heads=2,
+        num_kv_heads=2,
+        head_dim_qk=512,
+        head_dim_vo=dvo,
+        page_size=128,
+        max_batch=2,
+        causal=True,
+        window_left=-1,
+        has_sinks=False,
+    )
+    fmt = "nvfp4_4o6k"
+    tiles = dvo // 128
+    query = dec.PagedDecodeQuery(
+        **geometry,
+        kv_dtype=fmt,
+        max_q_per_req=8,
+        descale_layout="tensor",
+        sm_count=188,
+    )
+    decode = dec.default_config(query)
+    assert decode.max_splits == 188 // (2 * 2 * tiles)
+
+    # A single head per group exposes the different Q tile lengths at
+    # (256, 256) and (512, 256). Forward and merge must partition identically.
+    q = pre.PagedNVFP4Query(**geometry, kv_format=fmt, max_q_per_req=33)
+    cfg = pre.default_config(q, SimpleNamespace(sm_count=188))
+    assert cfg.split_kv and cfg.work_slots == 376 // (2 * tiles)
+    with pytest.raises(ValueError, match="min_work_slots"):
+        pre.validate_config(q, replace(cfg, work_slots=3))
+    dims = dict(
+        group_size=1,
+        head_dim_qk=512,
+        head_dim_vo=dvo,
+        stage_rows=cfg.stage_rows,
+    )
+    forward = PagedNVFP4PrefillKernel(**dims, split_kv=True)
+    merge = PagedNVFP4SplitMergeKernel(**dims)
+    assert forward.q_tokens_per_cta == merge.q_tokens_per_cta == 32
+    assert forward.vo_tiles * forward.head_dim_vo == merge.head_dim_vo == dvo
+    assert 512 * forward.q_fp8_max * 448 < 65504
+    assert forward.stage_bytes == (forward.k_warps + forward.v_warps) * 16 * 128
+    assert cfg.partial_rows_capacity == cfg.work_slots * merge.q_tokens_per_cta
+    with pytest.raises(ValueError, match="msa_block_sparse requires head_dim"):
+        PagedNVFP4PrefillKernel(**dims, msa_block_sparse=True)
+
+
+def _wide_inputs(width, dvo, page, device):
+    # Noncontiguous planes, non-monotone physical pages and one inactive request.
+    def plane(n):
+        return torch.empty((3, page, 2, n + 16), device=device, dtype=torch.uint8)[
+            ..., :n
+        ]
+
+    def rows(n):
+        return torch.full(
+            (width + 1, 16, n + 8), -32.0, device=device, dtype=torch.bfloat16
+        )[..., :n]
+
+    return dict(
+        q=rows(512).normal_(std=0.5),
+        output=rows(dvo),
+        k_cache=plane(256).random_(256),
+        v_cache=plane(dvo // 2).random_(256),
+        k_scales=plane(32).random_(24, 40).view(torch.float8_e4m3fn),
+        v_scales=plane(dvo // 16).random_(24, 40),
+        page_table=torch.tensor([[2, 0], [-1, -1]], dtype=torch.int32, device=device),
+        cache_seqlens=torch.tensor([page + 9, 0], dtype=torch.int32, device=device),
+        cu_seqlens_q=torch.tensor(
+            [0, width, width + 1], dtype=torch.int32, device=device
+        ),
+    )
+
+
+def _wide_reference(inputs, window):
+    """Independent FP64 oracle: one causal softmax over complete 512-channel dots."""
+    q = inputs["q"][:-1].double()
+    length = int(inputs["cache_seqlens"][0])
+    ids = inputs["page_table"][0].long()
+
+    def unpack(side):
+        x = _dequant_nvfp4_block16(inputs[f"{side}_cache"], inputs[f"{side}_scales"])
+        return x[ids].flatten(0, 1)[:length].repeat_interleave(8, dim=1).double()
+
+    scores = torch.einsum("thd,khd->htk", q, unpack("k")) * 512**-0.5
+    pos = torch.arange(length, device=q.device)
+    distance = pos[-len(q) :, None] - pos
+    mask = distance < 0
+    if window >= 0:
+        mask |= distance > window
+    p = scores.masked_fill(mask, -torch.inf).softmax(-1)
+    return torch.einsum("htk,khd->thd", p, unpack("v"))
+
+
+@pytest.mark.parametrize("dvo", [256, 512])
+@pytest.mark.parametrize("width", [1, 8, 33])
+def test_nvfp4_qk512_strided_binding_cpu(width, dvo):
+    from b12x.attention.paged.reference import paged_attention_reference
+    from b12x.attention.paged_decode import _preparation as dec
+    from b12x.attention.paged_nvfp4 import _preparation as pre
+
+    device = torch.device("cpu")
+    args = dict(
+        num_q_heads=16,
+        num_kv_heads=2,
+        head_dim_qk=512,
+        head_dim_vo=dvo,
+        page_size=128,
+        max_batch=2,
+        max_q_per_req=width,
+        window_left=-1,
+        causal=True,
+        has_sinks=False,
+        caller_owned_placeholders=True,
+    )
+    inputs = _wide_inputs(width, dvo, 128, device)
+    if width <= 8:
+        mod = dec
+        query = dec.PagedDecodeQuery(
+            **args, kv_dtype="nvfp4_4o6kv", descale_layout="tensor", sm_count=188
+        )
+        cfg = dec.TUNING.default_config(query, None)
+        state = dec.PreparedPagedDecode(query, cfg, device, {}, None, None, None)
+    else:
+        mod = pre
+        query = pre.PagedNVFP4Query(**args, kv_format="nvfp4_4o6kv")
+        cfg = pre.PagedNVFP4Config(
+            stage_rows=16, split_kv=True, work_slots=16, partial_rows_capacity=256
+        )
+        state = pre.PreparedPagedNVFP4(query, cfg, device, {}, None, None)
+    mod.TUNING.validate_query(query, None)
+    mod.TUNING.validate_config(query, cfg, None)
+    specs = mod.scratch_specs(query, cfg, device)
+    scratch = [torch.empty(s.nbytes, dtype=torch.uint8) for s in specs]
+    binding = state.bind(plan=None, scratch=scratch, **inputs)
+    partial = binding.o_part if width <= 8 else binding.split_o
+    assert partial.shape[-1] == dvo and partial.data_ptr() == scratch[0].data_ptr()
+    assert binding.softmax_scale == 512**-0.5
+    for name in ("q", "k_cache", "v_cache", "output"):
+        bound = getattr(binding, name)
+        assert bound.stride() == inputs[name].stride()
+        assert bound.data_ptr() == inputs[name].data_ptr()
+    for name in ("v_scales", "k_scales"):
+        bad = inputs[name][..., :-8]
+        with pytest.raises(ValueError, match=name):
+            state.bind(plan=None, scratch=scratch, **(inputs | {name: bad}))
+    with pytest.raises(ValueError, match="scratch"):
+        state.bind(plan=None, scratch=[scratch[0][:-1], *scratch[1:]], **inputs)
+
+    # Exercise the FP64 oracle against the library's dense paged reference on CPU.
+    out, _ = paged_attention_reference(
+        inputs["q"][:-1].float(),
+        _dequant_nvfp4_block16(inputs["k_cache"], inputs["k_scales"]),
+        _dequant_nvfp4_block16(inputs["v_cache"], inputs["v_scales"]),
+        inputs["page_table"][:1],
+        inputs["cache_seqlens"][:1],
+        inputs["cu_seqlens_q"][:2],
+        softmax_scale=binding.softmax_scale,
+    )
+    torch.testing.assert_close(
+        out.double(), _wide_reference(inputs, -1), atol=1e-6, rtol=1e-5
+    )
+
+
+@requires_sm120
+@pytest.mark.parametrize("dvo", [256, 512])
+@pytest.mark.parametrize("width", [1, 8, 33])
+@pytest.mark.parametrize("page,window", [(64, 16), (128, -1)])
+def test_nvfp4_qk512_graph_fp64(width, dvo, page, window):
+    device = torch.device("cuda", torch.cuda.current_device())
+    op = paged_decode if width <= 8 else paged_nvfp4
+    fmt = "nvfp4_4o6kv" if page == 128 else "nvfp4_4o6k"
+    caps = op.Caps(
+        device=device,
+        num_q_heads=16,
+        num_kv_heads=2,
+        head_dim_qk=512,
+        head_dim_vo=dvo,
+        page_size=page,
+        max_batch=2,
+        max_q_per_req=width,
+        window_left=window,
+        **({"kv_dtype": fmt} if width <= 8 else {"kv_format": fmt}),
+    )
+    decl = _prepare(op.plan(caps), device)
+    inputs = _wide_inputs(width, dvo, page, device)
+    binding = op.bind(decl, scratch=_alloc_scratch(decl, device), **inputs)
+    op.run(binding)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        op.run(binding)
+    for replay in (False, True):
+        if replay:
+            inputs["q"][..., 256:].neg_()
+            inputs["page_table"][0, 0] = 1
+            inputs["output"].fill_(-32.0)
+            graph.replay()
+        expected = _wide_reference(inputs, window)
+        assert (inputs["output"][-1] == -32.0).all()
+        actual = inputs["output"][:-1].double()
+        for a, b in zip(actual.split(128, -1), expected.split(128, -1), strict=True):
+            assert (a - b).norm() < (0.01 if width <= 8 else 0.08) * b.norm()
 
 
 def test_paged_decode_nvfp4_generalized_contracts_and_smem_cpu():
@@ -788,6 +1031,8 @@ def test_paged_nvfp4_prefill_generalized_contracts_and_smem_cpu():
 @pytest.mark.parametrize(
     "dqk,dvo,page_size,kv_dtype,window_left,has_sinks",
     [
+        (512, 256, 64, "nvfp4_4o6k", 128, True),
+        (512, 512, 128, "nvfp4_4o6kv", -1, True),
         (256, 256, 64, "nvfp4_4o6k", 128, True),
         (256, 256, 128, "nvfp4_4o6kv", -1, False),
         (192, 128, 64, "nvfp4_4o6k", -1, False),
@@ -797,7 +1042,7 @@ def test_paged_nvfp4_prefill_generalized_contracts_and_smem_cpu():
 def test_paged_decode_nvfp4_generalized_gpu(
     dqk, dvo, page_size, kv_dtype, window_left, has_sinks
 ):
-    """SM120 GPU parity for paged_decode NVFP4 across D=(256,256)/(192,128)/(128,128), P=64/128, 4o6k/4o6kv."""
+    """Compare both NVFP4 decode formats with dequantized causal attention."""
     torch.manual_seed(2026 + dqk + dvo + page_size)
     device = torch.device("cuda", torch.cuda.current_device())
     hq, hkv = 8, 2
@@ -904,6 +1149,8 @@ def test_paged_decode_nvfp4_generalized_gpu(
         (256, 256, 64, "nvfp4_4o6k"),
         (256, 256, 64, "nvfp4_4o6kv"),
         (256, 256, 128, "nvfp4_4o6k"),
+        (512, 256, 64, "nvfp4_4o6k"),
+        (512, 512, 128, "nvfp4_4o6kv"),
     ],
 )
 def test_paged_decode_nvfp4_private_tail_pages_gpu(dqk, dvo, page_size, kv_dtype):
@@ -1151,6 +1398,7 @@ def test_paged_decode_nvfp4_long_split_window_tail_refresh_gpu(force_split_kv):
 @pytest.mark.parametrize(
     "d,page_size,kv_format,force_split_kv,window_left,has_sinks,has_rel_bias",
     [
+        (512, 64, "nvfp4_4o6k", True, -1, True, True),
         (256, 64, "nvfp4_4o6k", False, -1, False, False),
         (256, 64, "nvfp4_4o6kv", True, -1, True, False),
         (256, 64, "nvfp4_4o6kv", False, -1, False, True),
@@ -1161,7 +1409,7 @@ def test_paged_decode_nvfp4_long_split_window_tail_refresh_gpu(force_split_kv):
 def test_paged_nvfp4_prefill_generalized_gpu(
     d, page_size, kv_format, force_split_kv, window_left, has_sinks, has_rel_bias
 ):
-    """SM120 GPU parity for paged_nvfp4 prefill across D=256/128, P=64/128, 4o6k/4o6kv, split-KV, rel-bias."""
+    """Compare prefill with dequantized attention including split-KV and factored bias."""
     from b12x.attention.paged_nvfp4._tuning import PagedNVFP4Config
 
     torch.manual_seed(7000 + d + page_size + int(force_split_kv) + int(has_rel_bias))
@@ -1173,7 +1421,7 @@ def test_paged_nvfp4_prefill_generalized_gpu(
     seq_lens = [c + ql for c, ql in zip(ctx_lens, q_lens, strict=True)]
     max_q = 64
 
-    stage_rows = 16 if d == 256 else 32
+    stage_rows = 16 if d >= 256 else 32
     override = PagedNVFP4Config(
         stage_rows=stage_rows,
         num_stages=4,
@@ -1292,10 +1540,11 @@ def test_paged_nvfp4_prefill_generalized_gpu(
 
 @requires_sm120
 @pytest.mark.parametrize("softmax_scale", [None, 1.0])
-def test_paged_nvfp4_prefill_d256_large_q_no_overflow_gpu(softmax_scale):
-    """Verify D=256 Q-scale restoration never overflows to inf/NaN for large BF16 Q under default or custom scales."""
+@pytest.mark.parametrize("d", [256, 512])
+def test_paged_nvfp4_prefill_large_q_no_overflow_gpu(softmax_scale, d):
+    """Verify factorized Q-scale restoration for large BF16 Q."""
     device = torch.device("cuda", torch.cuda.current_device())
-    hq, hkv, d, page_size = 8, 2, 256, 64
+    hq, hkv, page_size = 8, 2, 64
     caps = paged_nvfp4.Caps(
         device=device,
         kv_format="nvfp4_4o6k",
@@ -1339,7 +1588,9 @@ def test_paged_nvfp4_prefill_d256_large_q_no_overflow_gpu(softmax_scale):
     )
     paged_nvfp4.run(binding)
     torch.cuda.synchronize()
-    assert torch.isfinite(out).all(), "large-Q D=256 prefill produced non-finite output"
+    assert torch.isfinite(out).all(), (
+        f"large-Q D={d} prefill produced non-finite output"
+    )
     assert (out.float() - 1.5).abs().max().item() < 0.05
 
 

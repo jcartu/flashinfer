@@ -5,7 +5,8 @@
 
 Numerical and edge-case contract:
   - Supports ``kv_format in ("nvfp4_4o6k", "nvfp4_4o6kv")``,
-    ``(head_dim_qk, head_dim_vo) in ((128, 128), (256, 256))``, and
+    ``(head_dim_qk, head_dim_vo)`` of ``(128, 128)``, ``(256, 256)``,
+    ``(512, 256)`` or ``(512, 512)``, and
     ``page_size in (64, 128)``. Both formats share ``b12x``'s token-major
     4-tensor paged cache layout (``[pages, page_size, Hkv, D // 2]`` packed
     uint8 data with 16-byte alignment and ``[pages, page_size, Hkv, D // 16]``
@@ -17,7 +18,7 @@ Numerical and edge-case contract:
     saturation (clamping dequantized ``|K|`` and ``|V|`` to ``<= 448.0``) and
     overflow-safe FP16-accum scaling: ``Q_FP8_MAX=1.0`` for ``D=128``
     (``128 * 1.0 * 448 = 57,344 < 65,504``), ``Q_FP8_MAX_D256=0.5`` for
-    ``D=256`` (``256 * 0.5 * 448 = 57,344 < 65,504``) with factorized
+    ``D=256`` and ``Q_FP8_MAX_D512=0.25`` for ``D=512`` with factorized
     ``((dot * sm_scale_log2_q) * q_amax)`` Q-scale restoration (preventing
     ``0 * inf = NaN`` when ``q_amax * sm_scale_log2_q`` would overflow FP32),
     and ``P_FP8_SCALE=4.0``.

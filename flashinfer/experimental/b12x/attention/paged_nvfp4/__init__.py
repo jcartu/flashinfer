@@ -4,8 +4,8 @@
 """SM120 FP8-MMA chunked prefill attention over paged block-16 NVFP4 caches.
 
 Provides ``PagedNVFP4PrefillKernel``: a warp-specialized FP8-MMA chunked
-prefill kernel (4-producer/8-consumer for ``D=128``, 4-producer/4-consumer with
-``stage_rows=16`` for ``D=256``) with producer-side NVFP4->E4M3 register
+prefill kernel for QK/VO widths 128/128, 256/256, 512/256 and 512/512
+with producer-side NVFP4->E4M3 register
 dequantization into XOR-swizzled E4M3 shared memory, ``page_size in (64, 128)``,
 ``kv_format in ("nvfp4_4o6k", "nvfp4_4o6kv")``, row/head sinks, sliding windows,
 and factored relative bias.
@@ -52,7 +52,7 @@ META = OpMeta(
     since="1.4.0",
     recipes=("dense", "msa_block_sparse"),
     notes=(
-        "SM120 CuTe-DSL warp-specialized FP8-MMA chunked prefill attention "
+        "SM120 FP8-MMA chunked prefill with tiled values for QK=512 (5P/2C) "
         "(D=128 4P/8C, D=256 4P/4C, page_size in (64, 128)) over paged block-16 "
         "NVFP4 (nvfp4_4o6k and nvfp4_4o6kv) caches with row/head sinks, "
         "factored relative bias, and native MSA block-sparse selection."

@@ -22,7 +22,7 @@ groups through shared memory.
 * The attention sink is one extra logit with a zero value in each row's
   softmax denominator: one per head (``[Hq]``) or one per row and head
   (``[rows, Hq]``, indexed by the same row as ``mQ``).
-* Variants (constexpr): QK/VO head dims 256/256, 192/128, 128/128 or 64/64; causal, or
+* NVFP4 uses cp.async and tiles V for QK512. BF16 and FP8 can be causal or
   non-causal (every row sees the whole sequence, bounded on the left by the
   window); BF16 or FP8-E4M3 KV (FP8 fragments are widened exactly to BF16 in
   registers after ``ldmatrix``, so the math is the BF16 math and the FP8 stage
@@ -79,7 +79,9 @@ from .._shared.nvfp4 import (
     pv_nvfp4_into_ofrag,
     qk_nvfp4_into_sfrag,
     run_kv_producer_loop,
+    value_tile,
 )
+from .._shared.nvfp4_geometry import validate_decode_dims, vo_tile_width
 
 LOG2_E = 1.4426950408889634
 PLANE_DIM = 64
@@ -384,22 +386,6 @@ class PagedDecodeKernel:
             raise ValueError(f"unsupported sink layout {sink_layout!r}")
         self.sink_per_row = sink_layout == "row"
         self.tail_pages_per_request = int(tail_pages_per_request)
-        if (head_dim_qk, head_dim_vo) not in (
-            (256, 256),
-            (192, 128),
-            (128, 128),
-            (64, 64),
-        ):
-            raise ValueError(
-                "decode kernel supports QK256/V256, QK192/V128, QK128/V128 and QK64/V64"
-            )
-        if is_nvfp4_kv_format(kv_format):
-            if (head_dim_qk, head_dim_vo) not in ((128, 128), (192, 128), (256, 256)):
-                raise ValueError(
-                    "NVFP4 decode supports (128, 128), (192, 128), and (256, 256) head dims"
-                )
-            if not causal:
-                raise ValueError("NVFP4 decode supports causal=True only")
         if stage_rows not in (16, 32) or page_size % stage_rows != 0:
             raise ValueError(f"unsupported stage rows {stage_rows}")
         # The grid's z index also selects one of ``head_splits`` slices of the
@@ -471,14 +457,18 @@ class PagedDecodeKernel:
         self.ncw = int(num_consumer_warps)
         self.num_warps = self.ncw + 1
         self.min_tiles_per_split = int(min_tiles_per_split)
+        validate_decode_dims(head_dim_qk, head_dim_vo, self.kv_nvfp4)
+        if self.kv_nvfp4 and not self.causal:
+            raise ValueError("NVFP4 decode supports causal=True only")
         self.head_dim_qk = int(head_dim_qk)
-        self.head_dim_vo = int(head_dim_vo)
+        # Scratch and merge retain the full value width.
+        self.head_dim_vo = vo_tile_width(self.head_dim_qk, int(head_dim_vo))
+        self.vo_tiles = int(head_dim_vo) // self.head_dim_vo
         self.page_size = int(page_size)
         self.num_mma_d_qk = self.head_dim_qk // 16
         self.num_mma_d_vo = self.head_dim_vo // 16
         if self.kv_nvfp4:
-            # NVFP4 scales are 8 B wide (D // 16), which violates TMA's 16 B
-            # stride/alignment contract, so stages use cp.async linear SMEM.
+            # NVFP4 scale strides need not be 16 B aligned. Use cp.async.
             (
                 self.k_data_stage_bytes,
                 self.k_scale_stage_bytes,
@@ -596,7 +586,7 @@ class PagedDecodeKernel:
         caches arrive as packed uint8
         ``[pages, P, Hkv, D // 2]`` with E4M3 block-16 scales in
         ``mKDescale``/``mVDescale`` (``[pages, P, Hkv, D // 16]`` uint8,
-        4-byte aligned for ``Dqk=192`` and 8-byte aligned for ``D in (128, 256)``).
+        4-byte aligned for ``Dqk=192`` and 8-byte aligned otherwise).
         BF16 caches ignore both scale tensors.
 
         ``mRelBias`` is BF16 ``[rows, Hq, extent]``, indexed by the same row
@@ -658,7 +648,7 @@ class PagedDecodeKernel:
             else self.head_splits
         )
         launch_kwargs = {
-            "grid": (mSeqLens.shape[0], mKCache.shape[2], num_splits),
+            "grid": (mSeqLens.shape[0], mKCache.shape[2] * self.vo_tiles, num_splits),
             "block": [32, self.num_warps, 1],
             "stream": stream,
         }
@@ -731,7 +721,8 @@ class PagedDecodeKernel:
         S = self.num_stages
         NCW = self.ncw
         lane, warp, _ = cute.arch.thread_idx()
-        request_idx, kv_head_idx, split_idx = cute.arch.block_idx()
+        request_idx, block_y, split_idx = cute.arch.block_idx()
+        kv_head_idx, vo_offset = value_tile(block_y, self.vo_tiles, self.head_dim_vo)
         head_slice = split_idx
         num_splits = 1
         if const_expr(self.split_kv):
@@ -963,9 +954,9 @@ class PagedDecodeKernel:
 
         if is_producer:
             if const_expr(self.kv_nvfp4):
-                tail_start_page = context_len // Int32(self.page_size)
                 run_kv_producer_loop(
                     lane,
+                    vo_offset,
                     mKCacheT,
                     mKDescale,
                     mVCacheT,
@@ -988,7 +979,7 @@ class PagedDecodeKernel:
                     mTailKScales=mTailKScales,
                     mTailV=mTailV,
                     mTailVScales=mTailVScales,
-                    tail_start_page=tail_start_page,
+                    tail_start_page=context_len // Int32(self.page_size),
                     tail_pages_per_request=self.tail_pages_per_request,
                     sMsaBlocks=sMsaBlocks,
                     msa_block_sparse=self.msa_block_sparse,
@@ -1722,7 +1713,7 @@ class PagedDecodeKernel:
                             + Int64(split_idx) * Int64(mOPart.stride[2])
                         ) * Int64(4)
                         for mma_d in cutlass.range_constexpr(self.num_mma_d_vo):
-                            dim_low = mma_d * 16 + lane_pair_base
+                            dim_low = vo_offset + mma_d * 16 + lane_pair_base
                             o0 = o_frag[0, mma_d, row_slot * 2 + 0] * inv_d
                             o1 = o_frag[0, mma_d, row_slot * 2 + 1] * inv_d
                             o2 = o_frag[0, mma_d, row_slot * 2 + 4] * inv_d
@@ -1749,7 +1740,7 @@ class PagedDecodeKernel:
                                 o2,
                                 o3,
                             )
-                        if lane_quad == Int32(0):
+                        if lane_quad == Int32(0) and vo_offset == Int32(0):
                             lse = Float32(-Float32.inf)
                             if has_mass:
                                 lse = Float32(
@@ -1759,7 +1750,7 @@ class PagedDecodeKernel:
                             mLsePart[q_row, head, split_idx] = lse
                     else:
                         for mma_d in cutlass.range_constexpr(self.num_mma_d_vo):
-                            dim_low = mma_d * 16 + lane_pair_base
+                            dim_low = vo_offset + mma_d * 16 + lane_pair_base
                             o0 = o_frag[0, mma_d, row_slot * 2 + 0] * inv_d
                             o1 = o_frag[0, mma_d, row_slot * 2 + 1] * inv_d
                             o2 = o_frag[0, mma_d, row_slot * 2 + 4] * inv_d
@@ -1804,8 +1795,8 @@ class PagedDecodeMergeKernel:
         if sink_layout not in ("head", "row"):
             raise ValueError(f"unsupported sink layout {sink_layout!r}")
         self.sink_per_row = sink_layout == "row"
-        if head_dim_vo not in (64, 128, 256):
-            raise ValueError("merge kernel requires V64, V128 or V256")
+        if head_dim_vo not in (64, 128, 256, 512):
+            raise ValueError("merge kernel requires V64, V128, V256 or V512")
         if num_q_heads % heads_per_cta != 0:
             raise ValueError("heads_per_cta must divide the head count")
         self.num_q_heads = int(num_q_heads)
@@ -1834,11 +1825,11 @@ class PagedDecodeMergeKernel:
     @cute.jit
     def __call__(
         self,
-        mOPart: cute.Tensor,  # [T, Hq, S, 128] fp32
+        mOPart: cute.Tensor,  # [T, Hq, S, Dvo] fp32
         mLsePart: cute.Tensor,  # [T, Hq, S] fp32
         mSeqLens: cute.Tensor,
         mCuSeqlensQ: cute.Tensor,
-        mO: cute.Tensor,  # [T, Hq, 128] bf16
+        mO: cute.Tensor,  # [T, Hq, Dvo] bf16
         mSinks: cute.Tensor,  # [Hq] fp32 sink logits (read only with has_sinks)
         stream: cuda.CUstream,
     ):

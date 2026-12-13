@@ -16,6 +16,7 @@ from b12x.preparation._efficiency import (
 )
 
 from .._shared.nvfp4 import is_nvfp4_kv_format, kv_stage_sizes
+from .._shared.nvfp4_geometry import validate_decode_dims, vo_tile_width
 from ._kernel import (
     MSA_BLOCK_TOKENS,
     MSA_DECODE_MAX_Q,
@@ -25,8 +26,6 @@ from ._kernel import (
     default_max_splits,
 )
 
-HEAD_DIMS = ((256, 256), (192, 128), (128, 128), (64, 64))
-NVFP4_HEAD_DIMS = ((256, 256), (192, 128), (128, 128))
 KV_DTYPES = ("bfloat16", "float8_e4m3fn", "nvfp4_4o6k", "nvfp4_4o6kv")
 PAGE_SIZES = (64, 128)
 MAX_Q_PER_REQ = 16
@@ -36,7 +35,7 @@ SINK_LAYOUTS = ("head", "row")
 
 
 def _consumer_warps(query):
-    if query.head_dim_vo == 256:
+    if query.head_dim_vo >= 256:
         return 4
     if is_nvfp4_kv_format(query.kv_dtype):
         rows = query.group_size * query.max_q_per_req
@@ -106,8 +105,8 @@ def validate_query(query: PagedDecodeQuery) -> None:
         raise TypeError("paged_decode query must be PagedDecodeQuery")
     if query.kv_dtype not in KV_DTYPES:
         raise ValueError(f"KV dtype must be one of {KV_DTYPES}, got {query.kv_dtype!r}")
-    if (query.head_dim_qk, query.head_dim_vo) not in HEAD_DIMS:
-        raise ValueError(f"head dims must be one of {HEAD_DIMS}")
+    packed = is_nvfp4_kv_format(query.kv_dtype)
+    validate_decode_dims(query.head_dim_qk, query.head_dim_vo, packed)
     if query.page_size not in PAGE_SIZES:
         raise ValueError(f"page size must be one of {PAGE_SIZES}")
     if (
@@ -141,9 +140,7 @@ def validate_query(query: PagedDecodeQuery) -> None:
         raise ValueError("a per-row sink layout requires has_sinks")
     if query.descale_layout not in DESCALE_LAYOUTS:
         raise ValueError(f"descale_layout must be one of {DESCALE_LAYOUTS}")
-    if is_nvfp4_kv_format(query.kv_dtype):
-        if (query.head_dim_qk, query.head_dim_vo) not in NVFP4_HEAD_DIMS:
-            raise ValueError(f"NVFP4 decode requires head dims in {NVFP4_HEAD_DIMS}")
+    if packed:
         if not query.causal:
             raise ValueError("NVFP4 decode currently supports causal=True only")
         if query.descale_layout != "tensor":
@@ -158,9 +155,7 @@ def validate_query(query: PagedDecodeQuery) -> None:
         if (query.head_dim_qk, query.head_dim_vo) != (128, 128):
             raise ValueError("msa_block_sparse requires head_dim=(128, 128)")
         if query.page_size != MSA_BLOCK_TOKENS:
-            raise ValueError(
-                f"msa_block_sparse requires page_size={MSA_BLOCK_TOKENS}"
-            )
+            raise ValueError(f"msa_block_sparse requires page_size={MSA_BLOCK_TOKENS}")
         if query.window_left != -1:
             raise ValueError("msa_block_sparse does not support window_left >= 0")
         if query.has_sinks:
@@ -190,9 +185,9 @@ def _rows_fit(query: PagedDecodeQuery, head_splits: int) -> bool:
 
 def _stage_bytes(query: PagedDecodeQuery, stage_rows: int, num_stages: int) -> int:
     """Shared payload: the K/V stage ring, reused afterwards by the combine."""
+    vo = vo_tile_width(query.head_dim_qk, query.head_dim_vo)
     if is_nvfp4_kv_format(query.kv_dtype):
-        *_, per_stage = kv_stage_sizes(stage_rows, query.head_dim_qk, query.head_dim_vo)
-        ring = num_stages * per_stage
+        ring = num_stages * kv_stage_sizes(stage_rows, query.head_dim_qk, vo)[-1]
     else:
         plane = stage_rows * 128  # one 128-byte TMA plane row per token
         if query.kv_dtype == "float8_e4m3fn":
@@ -201,7 +196,7 @@ def _stage_bytes(query: PagedDecodeQuery, stage_rows: int, num_stages: int) -> i
             planes = (query.head_dim_qk + query.head_dim_vo) // 64
         ring = planes * num_stages * plane
     combine = (
-        _consumer_warps(query) * (query.head_dim_vo // 16) * 8 * 32
+        _consumer_warps(query) * (vo // 16) * 8 * 32
         + 2 * _consumer_warps(query) * 2 * 32
     ) * 4
     extra = MSA_SMEM_BYTES if query.msa_block_sparse else 0
@@ -210,6 +205,7 @@ def _stage_bytes(query: PagedDecodeQuery, stage_rows: int, num_stages: int) -> i
 
 def _split_budget(query: PagedDecodeQuery, head_splits: int) -> int:
     if is_nvfp4_kv_format(query.kv_dtype):
+        vo = vo_tile_width(query.head_dim_qk, query.head_dim_vo)
         ncw = _consumer_warps(query)
         per_cta = _stage_bytes(query, 16, 12 if ncw == 4 else 16)
         ctas_per_sm = 2 if (ncw == 4 and 2 * (per_cta + 2048) <= SMEM_LIMIT) else 1
@@ -219,7 +215,7 @@ def _split_budget(query: PagedDecodeQuery, head_splits: int) -> int:
             query.num_kv_heads,
             target_ctas,
             MAX_SPLITS,
-            head_splits=head_splits,
+            head_splits=head_splits * (query.head_dim_vo // vo),
         )
         if query.msa_block_sparse:
             max_useful = query.max_q_per_req * (MSA_TOPK * MSA_BLOCK_TOKENS // 64)

@@ -93,7 +93,7 @@ def bind(
     paired with ``k_scales``/``v_scales`` ``[..., Dqk // 16]`` / ``[..., Dvo // 16]``
     uint8/float8_e4m3fn for ``kv_dtype`` in ``("nvfp4_4o6k", "nvfp4_4o6kv")`` with
     4-byte scale alignment for ``Dqk=192`` and 8-byte scale alignment for
-    ``D in (128, 256)``), ``page_table [B, W]``,
+    ``D in (128, 256, 512)``), ``page_table [B, W]``,
     ``cache_seqlens [B]`` (KV length including the new rows), ``cu_seqlens_q
     [B + 1]``; FP8 caches take float32 ``k_descale``/``v_descale`` of shape
     ``[1]``, ``[B]`` or ``[B, Hkv]`` per ``Caps.descale_layout``.  ``scratch`` is the
@@ -128,7 +128,7 @@ def bind(
     All tensors must be on the plan's device with unit inner strides.  Q and
     cache addresses and outer strides must be 16-byte aligned (NVFP4 scale
     tensors require 4-byte alignment for ``Dqk=192`` and 8-byte alignment for
-    ``D in (128, 256)``).  Cache outer strides must be positive,
+    ``D in (128, 256, 512)``).  Cache outer strides must be positive,
     and for BF16/FP8 each page stride must be divisible by the selected
     stage-row count times ``cache.stride(1)``.  Both caches must have the same
     page count.  Split scratch must be contiguous; output and the FP32 output

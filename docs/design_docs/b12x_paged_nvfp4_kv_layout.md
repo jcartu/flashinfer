@@ -12,11 +12,11 @@ the SM100/SM103 MSA paged NVFP4 layout
 
 | Symbol | Value | Meaning |
 |---|---|---|
-| `(Dqk, Dvo)` | `(128, 128)`, `(192, 128)`, `(256, 256)` (`paged_decode`); `(128, 128)`, `(256, 256)` (`paged_nvfp4`) | attention head dims (`paged_kv_write` supports any multiple of 16 for `nvfp4_4o6k` and `nvfp4_4o6kv`) |
+| `(Dqk, Dvo)` | `(128, 128)`, `(256, 256)`, `(512, 256)`, `(512, 512)`; also `(192, 128)` for `paged_decode` | attention head dims (`paged_kv_write` supports any multiple of 16 for `nvfp4_4o6k` and `nvfp4_4o6kv`) |
 | `P` | `64` or `128` | tokens per page (`page_size`) |
 | `G` | `16` | contiguous head-dim channels per E4M3 block scale |
-| `DATA_DIM` | `D // 2` (`64`, `96`, or `128`) | packed E2M1 bytes per token per KV head |
-| `SCALE_DIM` | `D // G` (`8`, `12`, or `16`) | E4M3 block scale bytes per token per KV head |
+| `DATA_DIM` | `D // 2` (`64`, `96`, `128`, or `256`) | packed E2M1 bytes per token per KV head |
+| `SCALE_DIM` | `D // G` (`8`, `12`, `16`, or `32`) | E4M3 block scale bytes per token per KV head |
 | `Hkv` | runtime (`>= 1`) | KV heads per rank |
 | `tail_pages_per_request` | `>= 0` (`paged_decode` only) | optional private speculative tail pages per request (`tail_k_cache`, `tail_v_cache`, `tail_k_scales`, `tail_v_scales`) |
 
@@ -58,17 +58,17 @@ private tail tensors `tail_k_cache`, `tail_v_cache`, `tail_k_scales`, and
 
 | Tensor | Shape (row-major) | Dtype | Row byte width | Alignment (attention / writer) |
 |---|---|---|---|---|
-| `k_cache` / `tail_k_cache` | `[pages, P, Hkv, Dqk // 2]` | `uint8` | `64` / `96` / `128 B` | 16 B / 8 B |
-| `v_cache` / `tail_v_cache` | `[pages, P, Hkv, Dvo // 2]` | `uint8` | `64` / `128 B` | 16 B / 8 B |
-| `k_scales` / `tail_k_scales` | `[pages, P, Hkv, Dqk // 16]` | `uint8` / `float8_e4m3fn` | `8` / `12` / `16 B` | **4 B (`Dqk=192`) or 8 B (`Dqk in (128, 256)`)** / 1 B |
-| `v_scales` / `tail_v_scales` | `[pages, P, Hkv, Dvo // 16]` | `uint8` / `float8_e4m3fn` | `8` / `16 B` | 8 B (`Dvo in (128, 256)`) / 1 B |
+| `k_cache` / `tail_k_cache` | `[pages, P, Hkv, Dqk // 2]` | `uint8` | `64` / `96` / `128` / `256 B` | 16 B / 8 B |
+| `v_cache` / `tail_v_cache` | `[pages, P, Hkv, Dvo // 2]` | `uint8` | `64` / `128` / `256 B` | 16 B / 8 B |
+| `k_scales` / `tail_k_scales` | `[pages, P, Hkv, Dqk // 16]` | `uint8` / `float8_e4m3fn` | `8` / `12` / `16` / `32 B` | 4 B (`Dqk=192`) or 8 B otherwise / 1 B |
+| `v_scales` / `tail_v_scales` | `[pages, P, Hkv, Dvo // 16]` | `uint8` / `float8_e4m3fn` | `8` / `16` / `32 B` | 8 B / 1 B |
 
 Standalone `paged_kv_write` emits 8-byte data stores (`st_global_v2_u32`) and
 1-byte scale stores (`st_global_u8`), supporting any multiple-of-16 head dim for
 `nvfp4_4o6k` and `nvfp4_4o6kv`. Attention readers (`paged_decode`, `paged_nvfp4`) require 16 B
 alignment for packed data addresses and outer strides, and per-head-dim scale
 alignment (**4 B for `Dqk=192`**, whose 12-byte scale rows are 4-byte aligned,
-and **8 B for `D in (128, 256)`**) for vectorized `cp.async` / coalesced loads.
+and **8 B for `D in (128, 256, 512)`**) for vectorized `cp.async` / coalesced loads.
 
 ### 3.1 Op ownership in `b12x.attention`
 
@@ -85,23 +85,33 @@ and **8 B for `D in (128, 256)`**) for vectorized `cp.async` / coalesced loads.
 - **Decode / verify (`b12x.attention.paged_decode`):**
   Shared `PagedDecodeKernel` (`paged_decode/_kernel.py`) specialized via
   `const_expr` for `Caps(kv_dtype="nvfp4_4o6k" | "nvfp4_4o6kv", ...)` across
-  `(128, 128)`, `(192, 128)`, and `(256, 256)`, `page_size in (64, 128)`, and
+  the decode geometries in section 1, `page_size in (64, 128)`, and
   `tail_pages_per_request >= 0`, with `k_scales`/`v_scales` (and
   `tail_k_scales`/`tail_v_scales` when `tail_pages_per_request > 0`) on
-  `bind()`. Uses 4 consumer warps for `head_dim_vo=256`.
+  `bind()`. Uses 4 consumer warps for `head_dim_vo >= 256`.
 - **Chunked prefill (`b12x.attention.paged_nvfp4`):**
   Standalone `PagedNVFP4PrefillKernel` over `(128, 128)` (4-producer/8-consumer,
   `stage_rows=32`) and `(256, 256)` (4-producer/4-consumer, `stage_rows=16`
   split into two `[16, 128]` XOR-swizzled E4M3 subtiles, 2-chunk split-KV merge),
-  `page_size in (64, 128)`, and `kv_format in ("nvfp4_4o6k", "nvfp4_4o6kv")`.
+  plus `(512, 256)` and `(512, 512)` (4 K producers, 1 V producer, 2 consumers,
+  `stage_rows=16`), for both page sizes and both formats.
+
+The experimental SM120 readers opt in through `kv_dtype` (decode) or `kv_format`
+(prefill). Wide heads require dense causal attention. The `msa_block_sparse`
+route still requires `(128, 128)`, 128-token pages and `nvfp4_4o6k`.
+
+For `Dqk=512` on SM120, each forward CTA computes the complete 512-channel dot
+product before softmax and accumulates 128 value columns. This repeats QK work
+across value tiles to bound register use. Only the first tile writes split LSE.
+Partial outputs keep the full value width and merge over the same splits.
 
 ### 3.2 Ingress and MMA implications on SM120 / SM121
 
 - **Why `k_scales`/`v_scales` use `cp.async` instead of TMA:** Token scale rows
   are `D // 16` bytes wide (`8 B` for `D=128`, `12 B` for `D=192`, `16 B` for
-  `D=256`), where `8 B` and `12 B` strides violate TMA's 16-byte global
+  `D=256`, `32 B` for `D=512`), where `8 B` and `12 B` strides violate TMA's 16-byte global
   stride/alignment requirement. The decode/verify producer uses `cp.async`
-  (4-byte vector width for `Dqk=192`, 8-byte for `D in (128, 256)`) into linear
+  (4-byte vector width for `Dqk=192`, 8-byte otherwise) into linear
   shared memory with 4-byte aligned `ld.shared.u32` scale reads and
   `ld_shared_u8_offset` data reads (gated by `const_expr` in
   `PagedDecodeKernel`, while BF16/FP8 keep TMA). When
@@ -118,7 +128,8 @@ and **8 B for `D in (128, 256)`**) for vectorized `cp.async` / coalesced loads.
   - Prefill/extend dequantizes to FP8 E4M3 (`|K|, |V|` saturate at `448.0`) and
     executes full-rate SM120 FP8-MMA with overflow-safe FP16-accum scaling:
     `Q_FP8_MAX = 1.0` for `D=128` (`128 * 1.0 * 448 = 57,344 < 65,504`),
-    `Q_FP8_MAX_D256 = 0.5` for `D=256` (`256 * 0.5 * 448 = 57,344 < 65,504`)
+    `Q_FP8_MAX_D256 = 0.5` for `D=256` and `Q_FP8_MAX_D512 = 0.25` for `D=512`
+    (`512 * 0.25 * 448 = 57,344 < 65,504`)
     with factorized `((dot * sm_scale_log2_q) * q_amax)` Q-scale restoration to
     prevent `0 * inf = NaN` when `q_amax * sm_scale_log2_q` would overflow FP32,
     and
@@ -131,5 +142,5 @@ and **8 B for `D in (128, 256)`**) for vectorized `cp.async` / coalesced loads.
 | Storage topology | 4 separate token-major tensors `[pages, P, Hkv, ...]` (+ optional private tail tensors in `paged_decode`) | Single slab per page with head-major `[Hkv, P, ...]` regions |
 | V-scale layout | Linear unswizzled `[pages, P, Hkv, Dvo // 16]` | SM100 consumer swizzle `(t//4)*4 + s//2, (s%2)*4 + t%4` |
 | Quantization rule | `4o6k`: K 4-or-6 MAE, V `max/6`; `4o6kv`: K & V 4-or-6 MAE; no global scales | Per-side `k_global_scale` / `v_global_scale`; `nvfp4` or `nvfp4_4over6` |
-| Attention families | Dense/sliding-window causal GQA (`(128, 128)`, `(192, 128)`, `(256, 256)`, `P in (64, 128)`), private tails, sinks, relative bias | MiniMax Sparse Attention (`TOPK=16`, `Hkv <= 4`) |
+| Attention families | Dense/sliding-window causal GQA (section 1), private tails, sinks, relative bias | MiniMax Sparse Attention (`TOPK=16`, `Hkv <= 4`) |
 | `b12x` integration | Shared `paged_kv_write` / `paged_decode` + standalone `paged_nvfp4` prefill | Dedicated MSA route & `page_layout()` |

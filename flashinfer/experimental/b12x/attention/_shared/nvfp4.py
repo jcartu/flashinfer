@@ -26,6 +26,23 @@ LOG2_E = 1.4426950408889634
 NVFP4_KV_FORMATS = ("nvfp4_4o6k", "nvfp4_4o6kv")
 
 
+@cute.jit
+def value_tile(block_y: Int32, vo_tiles: cutlass.Constexpr, width: cutlass.Constexpr):
+    """Recover the original head group before indexing any per-head operands."""
+    if const_expr(vo_tiles == 1):
+        return block_y, Int32(0)
+    return block_y // Int32(vo_tiles), (block_y % Int32(vo_tiles)) * Int32(width)
+
+
+@cute.jit
+def offset_v(data: cute.Tensor, scales: cute.Tensor, column: Int32):
+    """Select a value tile without changing the page, token or head strides."""
+    return (
+        cute.domain_offset((0, 0, 0, column // Int32(2)), data),
+        cute.domain_offset((0, 0, 0, column // Int32(16)), scales),
+    )
+
+
 def is_nvfp4_kv_format(kv_format: str) -> bool:
     """Return True when ``kv_format`` uses the 4-tensor block-16 NVFP4 cache layout."""
     return kv_format in NVFP4_KV_FORMATS
@@ -227,6 +244,7 @@ def _cp_async_2d(
 @cute.jit
 def run_kv_producer_loop(
     lane: Int32,
+    vo_offset: Int32,
     mKCache: cute.Tensor,
     mKScales: cute.Tensor,
     mVCache: cute.Tensor,
@@ -266,7 +284,7 @@ def run_kv_producer_loop(
     vs_b: cutlass.Constexpr = stage_rows * vs_row_b
     stage_b: cutlass.Constexpr = kd_b + ks_b + vd_b + vs_b
 
-    # Cap scale cp.async width at 8B to match _nvfp4_scale_align (8B for D=128/256, 4B for D=192).
+    # Cap scale cp.async width at the binding alignment (4 B for D=192, otherwise 8 B).
     ks_vec: cutlass.Constexpr = 8 if ks_row_b % 8 == 0 else 4
     vs_vec: cutlass.Constexpr = 8 if vs_row_b % 8 == 0 else 4
 
@@ -276,6 +294,10 @@ def run_kv_producer_loop(
     ks_base = get_ptr_as_int64(mKScales, 0) + Int64(kv_head_idx) * Int64(
         mKScales.stride[2]
     )
+    if const_expr(head_dim_qk == 512):
+        mVCache, mVScales = offset_v(mVCache, mVScales, vo_offset)
+        if const_expr(tail_pages_per_request > 0):
+            mTailV, mTailVScales = offset_v(mTailV, mTailVScales, vo_offset)
     v_base = get_ptr_as_int64(mVCache, 0) + Int64(kv_head_idx) * Int64(
         mVCache.stride[2]
     )

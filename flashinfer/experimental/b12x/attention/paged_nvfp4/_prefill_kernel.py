@@ -1,18 +1,18 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM120 warp-specialized producer-dequant ldmatrix FP8-MMA prefill over paged NVFP4 (D=128).
+"""SM120 warp-specialized producer-dequant ldmatrix FP8-MMA prefill over paged NVFP4.
 
-Four dedicated producer/dequant warps (2 for K, 2 for V) load NVFP4 + E4M3 scales
+Each producer warp loads a 16 x 128 subtile of NVFP4 data and E4M3 scales
 directly from global memory via vectorized ``ld.global.nc.v4/u32`` (2 lanes/row for
-128 B coalescing and 2x dequant throughput), dequantize once per stage into
-bank-conflict-free XOR-swizzled E4M3 shared memory (``8 KiB``/stage), and signal
+128 B coalescing and 2x dequant throughput), dequantizes once per stage into
+bank-conflict-free XOR-swizzled E4M3 shared memory and signals
 independent ``full_k`` / ``full_v`` mbarriers so V transfers overlap QK MMA and
 online softmax.
 
-Consumer warps (8 warps, each holding 16 Q rows with ``NUM_MMA_Q=1`` and zero
-register spills) execute full-rate SM120 ``mma.sync.aligned.m16n8k32.f16.e4m3``
-for both QK and per-tile PV (with overflow-safe scaling ``Q_FP8_MAX=1.0`` and
+Consumer warps each hold 16 Q rows and execute SM120
+``mma.sync.aligned.m16n8k32.f16.e4m3`` for QK and per-tile PV
+(with overflow-safe scaling ``q_fp8_max=128/Dqk`` and
 ``P_FP8_SCALE=4.0`` so worst-case sums stay below FP16 max for all finite E4M3
 ``|K|, |V| <= 448``, and FP32 cross-tile ``O`` and online softmax), fed directly
 by ``ldmatrix.m8n8.x4.b16`` (K) and ``ldmatrix.m16n16.x1.trans.b8`` (V).
@@ -41,13 +41,19 @@ from b12x._lib.intrinsics.memory import (
     st_shared_v4_u32,
     u32_as_f32,
 )
-from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
+from b12x._lib.intrinsics.packed import (
+    bfloat2_habs2,
+    bfloat2_hmax2,
+    bfloat2_hmax_to_f32,
+    pack_f32x2_to_bfloat2,
+)
 from b12x.attention.paged.forward_paged import (
     _exit_thread,
     _exp2_approx_ftz_f32,
     _max_nan_f32,
 )
-from .._shared.nvfp4 import LOG2_E, _extract_e4m3_broadcast
+from .._shared.nvfp4 import LOG2_E, _extract_e4m3_broadcast, offset_v, value_tile
+from .._shared.nvfp4_geometry import PREFILL_HEAD_DIMS, vo_tile_width
 
 WARP_Q_ROWS = 16
 REL_RANK = 16
@@ -56,10 +62,12 @@ MSA_TOPK = 16
 # Bounded so FP16 MMA accumulators cannot overflow for any finite E4M3 K/V (|K|,|V| <= 448):
 #   QK (D=128): 128 * 1.0 * 448 = 57,344 < 65,504
 #   QK (D=256): 256 * 0.5 * 448 = 57,344 < 65,504
+#   QK (D=512): 512 * 0.25 * 448 = 57,344 < 65,504
 #   PV (k=32):   32 * 4.0 * 448 = 57,344 < 65,504
 #   PV (k=16):   16 * 4.0 * 448 = 28,672 < 65,504
 Q_FP8_MAX = 1.0
 Q_FP8_MAX_D256 = 0.5
+Q_FP8_MAX_D512 = 0.25
 P_FP8_SCALE = 4.0
 _SUBTILE_BYTES_16x128 = 16 * 128  # 2048 B per [16, 128] XOR-swizzled E4M3 subtile
 
@@ -191,7 +199,7 @@ def _bf16x2_dot_f32(a: Uint32, b: Uint32) -> Float32:
 @cute.jit
 def _run_e4m3_dequant_producer_half(
     lane: Int32,
-    warp_sub: Int32,  # D=128: row half (0..15 / 16..31); D=256: col half (0..127 / 128..255)
+    warp_sub: Int32,  # Row subtile for 32-row stages, column subtile otherwise.
     mCache: cute.Tensor,  # [pages, P, Hkv, D//2] u8
     mScales: cute.Tensor,  # [pages, P, Hkv, D//16] u8
     mPageTable: cute.Tensor,  # [B, W] i32
@@ -231,22 +239,24 @@ def _run_e4m3_dequant_producer_half(
         1
     )  # 0 -> cols 0..63, 1 -> cols 64..127 within this 128-col subtile
     row_in_stage = (
-        local_row if const_expr(head_dim == 256) else (warp_sub * Int32(16) + local_row)
+        local_row
+        if const_expr(stage_rows == 16)
+        else (warp_sub * Int32(16) + local_row)
     )
     row_swiz = row_in_stage & Int32(7)
     d_col_off = (
         Int64(warp_sub) * Int64(64) + Int64(half) * Int64(32)
-        if const_expr(head_dim == 256)
+        if const_expr(head_dim >= 256)
         else Int64(half) * Int64(32)
     )
     s_col_off = (
         Int64(warp_sub) * Int64(8) + Int64(half) * Int64(4)
-        if const_expr(head_dim == 256)
+        if const_expr(head_dim >= 256)
         else Int64(half) * Int64(4)
     )
     subtile_off = (
         warp_sub * Int32(_SUBTILE_BYTES_16x128)
-        if const_expr(head_dim == 256)
+        if const_expr(head_dim >= 256)
         else Int32(0)
     )
     chunk_base = half * Int32(4)
@@ -592,10 +602,16 @@ def _update_mdo_pack_p_fp8(
 
 
 def prefill_grid_geometry(
-    group_size: int, num_kv_heads: int, *, head_dim_vo: int = 128
+    group_size: int,
+    num_kv_heads: int,
+    *,
+    head_dim_qk: int = 128,
+    head_dim_vo: int = 128,
 ) -> tuple[int, int, int]:
-    """Return ``(q_heads_per_cta, q_tokens_per_cta, grid_y)`` for NVFP4 prefill."""
-    num_q_warps = 4 if head_dim_vo == 256 else 8
+    """Return heads, tokens and head groups per value tile for NVFP4 prefill."""
+    # QK512 uses five producer warps. Stay below nine total warps so the
+    # compiler can allocate the full register file needed for Q and O.
+    num_q_warps = 2 if head_dim_qk == 512 else 4 if head_dim_vo >= 256 else 8
     q_heads_per_cta = max(
         h
         for h in (1, 2, 4, 8)
@@ -862,7 +878,7 @@ class PagedNVFP4MsaUnionKernel:
 
 
 class PagedNVFP4PrefillKernel:
-    """Warp-specialized 4-producer ldmatrix full-rate FP8-MMA prefill over paged block-16 NVFP4."""
+    """Warp-specialized ldmatrix FP8-MMA prefill over paged block-16 NVFP4."""
 
     def __init__(
         self,
@@ -882,11 +898,9 @@ class PagedNVFP4PrefillKernel:
     ):
         if sink_layout not in ("head", "row"):
             raise ValueError(f"unsupported sink layout {sink_layout!r}")
-        if (head_dim_qk, head_dim_vo) not in ((128, 128), (256, 256)):
-            raise ValueError(
-                "paged_nvfp4 prefill supports (128, 128) and (256, 256) head dims"
-            )
-        expected_stage_rows = 16 if head_dim_qk == 256 else 32
+        if (head_dim_qk, head_dim_vo) not in PREFILL_HEAD_DIMS:
+            raise ValueError(f"prefill requires head dims in {PREFILL_HEAD_DIMS}")
+        expected_stage_rows = 16 if head_dim_qk >= 256 else 32
         if stage_rows != expected_stage_rows or page_size % stage_rows != 0:
             raise ValueError(
                 f"FP8-MMA prefill requires stage_rows={expected_stage_rows} dividing page_size, got {stage_rows}"
@@ -894,12 +908,15 @@ class PagedNVFP4PrefillKernel:
 
         self.group_size = int(group_size)
         self.head_dim_qk = int(head_dim_qk)
-        self.head_dim_vo = int(head_dim_vo)
-        self.num_q_warps = 4 if self.head_dim_vo == 256 else 8
+        self.head_dim_vo = vo_tile_width(self.head_dim_qk, int(head_dim_vo))
+        self.vo_tiles = int(head_dim_vo) // self.head_dim_vo
         self.q_heads_per_cta, self.q_tokens_per_cta, self.head_groups_per_kv = (
-            prefill_grid_geometry(self.group_size, 1, head_dim_vo=self.head_dim_vo)
+            prefill_grid_geometry(
+                self.group_size, 1, head_dim_qk=head_dim_qk, head_dim_vo=head_dim_vo
+            )
         )
-        self.warps_per_head = self.num_q_warps // self.q_heads_per_cta
+        self.warps_per_head = self.q_tokens_per_cta // WARP_Q_ROWS
+        self.num_q_warps = self.warps_per_head * self.q_heads_per_cta
 
         self.window_left = int(window_left)
         self.has_sinks = bool(has_sinks)
@@ -911,12 +928,18 @@ class PagedNVFP4PrefillKernel:
         self.num_sub = self.stage_rows // 16
         self.num_k32 = self.head_dim_qk // 32
         self.num_mma_d_vo = self.head_dim_vo // 16
-        self.q_fp8_max = Q_FP8_MAX_D256 if self.head_dim_qk == 256 else Q_FP8_MAX
+        self.q_fp8_max = {128: Q_FP8_MAX, 256: Q_FP8_MAX_D256, 512: Q_FP8_MAX_D512}[
+            self.head_dim_qk
+        ]
+        self.k_warps = self.stage_half_bytes // _SUBTILE_BYTES_16x128
+        self.v_warps = self.stage_rows * self.head_dim_vo // _SUBTILE_BYTES_16x128
         self.page_size = int(page_size)
         self.has_factored_relative_bias = bool(has_factored_relative_bias)
         self.split_kv = bool(split_kv)
         self.msa_block_sparse = bool(msa_block_sparse)
         if self.msa_block_sparse:
+            if (head_dim_qk, head_dim_vo) != (128, 128):
+                raise ValueError("msa_block_sparse requires head_dim=(128, 128)")
             if self.page_size != MSA_BLOCK_TOKENS:
                 raise ValueError(
                     f"MSA block-sparse prefill requires page_size={MSA_BLOCK_TOKENS}"
@@ -937,9 +960,8 @@ class PagedNVFP4PrefillKernel:
                 )
             if self.split_kv:
                 raise ValueError("MSA block-sparse prefill does not support split_kv")
-        self.num_warps = (
-            self.num_q_warps + 4
-        )  # +2 K producer/dequant, +2 V producer/dequant
+        # Each producer handles one 16 x 128 subtile of K or V.
+        self.num_warps = self.num_q_warps + self.k_warps + self.v_warps
 
     def _get_shared_storage_cls(self):
         return _make_prefill_e4m3_shared_storage_cls(
@@ -949,15 +971,15 @@ class PagedNVFP4PrefillKernel:
     @cute.jit
     def __call__(
         self,
-        mQ: cute.Tensor,  # [T, Hq, 128] bf16
-        mKCache: cute.Tensor,  # [pages, P, Hkv, 64] u8
-        mKScales: cute.Tensor,  # [pages, P, Hkv, 8] u8
-        mVCache: cute.Tensor,  # [pages, P, Hkv, 64] u8
-        mVScales: cute.Tensor,  # [pages, P, Hkv, 8] u8
+        mQ: cute.Tensor,  # [T, Hq, Dqk] bf16
+        mKCache: cute.Tensor,  # [pages, P, Hkv, Dqk // 2] u8
+        mKScales: cute.Tensor,  # [pages, P, Hkv, Dqk // 16] u8
+        mVCache: cute.Tensor,  # [pages, P, Hkv, Dvo // 2] u8
+        mVScales: cute.Tensor,  # [pages, P, Hkv, Dvo // 16] u8
         mPageTable: cute.Tensor,  # [B, W] i32
         mSeqLens: cute.Tensor,  # [B] i32
         mCuSeqlensQ: cute.Tensor,  # [B + 1] i32
-        mO: cute.Tensor,  # [T, Hq, 128] or [partial_cap, Hq, 128] bf16
+        mO: cute.Tensor,  # [T or partial_cap, Hq, Dvo] bf16
         mSinks: cute.Tensor,  # [Hq] or [T, Hq] f32
         mRelFactors: cute.Tensor,  # [T, Hq, 16] bf16
         mRelProj: cute.Tensor,  # [extent, 16] bf16
@@ -973,7 +995,7 @@ class PagedNVFP4PrefillKernel:
     ):
         batch = mSeqLens.shape[0]
         num_kv_heads = mKCache.shape[2]
-        grid_y = num_kv_heads * self.head_groups_per_kv
+        grid_y = num_kv_heads * self.head_groups_per_kv * self.vo_tiles
         sm_scale_log2 = softmax_scale * Float32(LOG2_E)
         if const_expr(self.split_kv):
             grid = (work_slots, grid_y, Int32(1))
@@ -1036,7 +1058,11 @@ class PagedNVFP4PrefillKernel:
         S = self.num_stages
         NQW = self.num_q_warps
         lane, warp, _ = cute.arch.thread_idx()
-        bx, head_group_idx, bz = cute.arch.block_idx()
+        bx, block_y, bz = cute.arch.block_idx()
+        head_group_idx, vo_offset = value_tile(block_y, self.vo_tiles, self.head_dim_vo)
+        if const_expr(self.vo_tiles > 1):
+            mVCache, mVScales = offset_v(mVCache, mVScales, vo_offset)
+            mO = cute.domain_offset((0, 0, vo_offset), mO)
         kv_head_idx = head_group_idx // Int32(self.head_groups_per_kv)
         head_group_sub = head_group_idx % Int32(self.head_groups_per_kv)
         cta_q_head_base = kv_head_idx * Int32(self.group_size) + head_group_sub * Int32(
@@ -1153,8 +1179,8 @@ class PagedNVFP4PrefillKernel:
         empty_k_mbar = storage.empty_k.data_ptr()
         empty_v_mbar = storage.empty_v.data_ptr()
         if tidx < Int32(S):
-            cute.arch.mbarrier_init(full_k_mbar + tidx, Int32(64))
-            cute.arch.mbarrier_init(full_v_mbar + tidx, Int32(64))
+            cute.arch.mbarrier_init(full_k_mbar + tidx, Int32(self.k_warps * 32))
+            cute.arch.mbarrier_init(full_v_mbar + tidx, Int32(self.v_warps * 32))
             cute.arch.mbarrier_init(empty_k_mbar + tidx, Int32(NQW * 32))
             cute.arch.mbarrier_init(empty_v_mbar + tidx, Int32(NQW * 32))
         cute.arch.mbarrier_init_fence()
@@ -1166,7 +1192,7 @@ class PagedNVFP4PrefillKernel:
         payload_base_addr = shared_ptr_to_u32(payload_u8.iterator)
         chunk_start = tile_begin * Int32(STAGE)
 
-        if warp >= Int32(NQW) and warp < Int32(NQW + 2):
+        if warp >= Int32(NQW) and warp < Int32(NQW + self.k_warps):
             _run_e4m3_dequant_producer_half(
                 lane,
                 warp - Int32(NQW),
@@ -1192,10 +1218,10 @@ class PagedNVFP4PrefillKernel:
                 q_tile_idx,
                 self.msa_block_sparse,
             )
-        elif warp >= Int32(NQW + 2):
+        elif warp >= Int32(NQW + self.k_warps):
             _run_e4m3_dequant_producer_half(
                 lane,
-                warp - Int32(NQW + 2),
+                warp - Int32(NQW + self.k_warps),
                 mVCache,
                 mVScales,
                 mPageTable,
@@ -1280,6 +1306,7 @@ class PagedNVFP4PrefillKernel:
                     Int64(q_start + q_local[row_slot]) * q_tok_stride_b + q_head_off_b
                 )
                 amax = Float32(0.0)
+                packed_max = Uint32(0)
                 for k32 in cutlass.range_constexpr(self.num_k32):
                     for half in cutlass.range_constexpr(2):
                         col = k32 * 32 + half * 16 + Int32(4) * lane_quad
@@ -1290,13 +1317,20 @@ class PagedNVFP4PrefillKernel:
                             )
                         q_bf_tmp[k32, half, 0] = w0
                         q_bf_tmp[k32, half, 1] = w1
-                        f0 = fabs_f32(u32_as_f32(w0 << Uint32(16)))
-                        f1 = fabs_f32(u32_as_f32(w0 & Uint32(0xFFFF0000)))
-                        f2 = fabs_f32(u32_as_f32(w1 << Uint32(16)))
-                        f3 = fabs_f32(u32_as_f32(w1 & Uint32(0xFFFF0000)))
-                        amax = fmax_f32(
-                            amax, fmax_f32(fmax_f32(f0, f1), fmax_f32(f2, f3))
-                        )
+                        if const_expr(self.head_dim_qk == 512):
+                            # Keep Q packed until the row scale is known.
+                            pair = bfloat2_hmax2(bfloat2_habs2(w0), bfloat2_habs2(w1))
+                            packed_max = bfloat2_hmax2(packed_max, pair)
+                        else:
+                            f0 = fabs_f32(u32_as_f32(w0 << Uint32(16)))
+                            f1 = fabs_f32(u32_as_f32(w0 & Uint32(0xFFFF0000)))
+                            f2 = fabs_f32(u32_as_f32(w1 << Uint32(16)))
+                            f3 = fabs_f32(u32_as_f32(w1 & Uint32(0xFFFF0000)))
+                            amax = fmax_f32(
+                                amax, fmax_f32(fmax_f32(f0, f1), fmax_f32(f2, f3))
+                            )
+                if const_expr(self.head_dim_qk == 512):
+                    amax = bfloat2_hmax_to_f32(packed_max)
                 amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
                 amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
                 nz = amax > Float32(0.0)
@@ -1573,7 +1607,7 @@ class PagedNVFP4PrefillKernel:
                         mO[out_row, q_head_idx, c8 + 0] = o2.to(cutlass.BFloat16)
                         mO[out_row, q_head_idx, c8 + 1] = o3.to(cutlass.BFloat16)
                     if const_expr(self.split_kv):
-                        if lane_quad == Int32(0):
+                        if lane_quad == Int32(0) and vo_offset == Int32(0):
                             lse_val = Float32(-Float32.inf)
                             if pos_sink != Int32(0):
                                 lse_val = Float32.inf
@@ -1592,28 +1626,27 @@ class PagedNVFP4SplitMergeKernel:
         window_left: int = -1,
         page_size: int = 128,
         stage_rows: int = 32,
+        head_dim_qk: int = 128,
         head_dim_vo: int = 128,
     ):
         self.group_size = int(group_size)
         self.head_dim_vo = int(head_dim_vo)
         self.stage_rows = int(stage_rows)
         self.d_chunks = self.head_dim_vo // 128
-        num_q_warps = 4 if self.head_dim_vo == 256 else 8
-        self.q_heads_per_cta, self.q_tokens_per_cta, _ = prefill_grid_geometry(
-            self.group_size, 1, head_dim_vo=self.head_dim_vo
+        _, self.q_tokens_per_cta, _ = prefill_grid_geometry(
+            self.group_size, 1, head_dim_qk=head_dim_qk, head_dim_vo=self.head_dim_vo
         )
-        self.warps_per_head = num_q_warps // self.q_heads_per_cta
         self.window_left = int(window_left)
         self.page_size = int(page_size)
 
     @cute.jit
     def __call__(
         self,
-        mPartialO: cute.Tensor,  # [partial_cap, Hq, 128] bf16
+        mPartialO: cute.Tensor,  # [partial_cap, Hq, Dvo] bf16
         mPartialLSE: cute.Tensor,  # [partial_cap, Hq] f32
         mSeqLens: cute.Tensor,  # [B] i32
         mCuSeqlensQ: cute.Tensor,  # [B + 1] i32
-        mO: cute.Tensor,  # [T, Hq, 128] bf16
+        mO: cute.Tensor,  # [T, Hq, Dvo] bf16
         work_slots: Int32,
         partial_rows_capacity: Int32,
         stream: cuda.CUstream,

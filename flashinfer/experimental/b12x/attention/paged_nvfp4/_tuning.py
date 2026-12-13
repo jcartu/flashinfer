@@ -18,8 +18,8 @@ from b12x.preparation import (
 from b12x.preparation._efficiency import capture_autotune_effort
 
 from .._shared._relative_constants import SMEM_LIMIT
+from .._shared.nvfp4_geometry import PREFILL_HEAD_DIMS, vo_tile_width
 
-HEAD_DIMS = ((128, 128), (256, 256))
 KV_FORMATS = ("nvfp4_4o6k", "nvfp4_4o6kv")
 PAGE_SIZES = (64, 128)
 SINK_LAYOUTS = ("head", "row")
@@ -93,11 +93,15 @@ def resolve_split_kv_config(
     from ._prefill_kernel import prefill_grid_geometry
 
     _, q_tokens_per_cta, grid_y = prefill_grid_geometry(
-        query.group_size, query.num_kv_heads, head_dim_vo=query.head_dim_vo
+        query.group_size,
+        query.num_kv_heads,
+        head_dim_qk=query.head_dim_qk,
+        head_dim_vo=query.head_dim_vo,
     )
     max_q_tiles = query.max_batch * (
         (query.max_q_per_req + q_tokens_per_cta - 1) // q_tokens_per_cta
     )
+    grid_y *= query.head_dim_vo // vo_tile_width(query.head_dim_qk, query.head_dim_vo)
     target_ctas = int(sm_count) * 2
     wave_slots = max(target_ctas // grid_y, 1)
     window_allows_split = (
@@ -111,12 +115,13 @@ def resolve_split_kv_config(
 
 
 def default_stage_rows(head_dim_qk: int, head_dim_vo: int) -> int:
-    return 16 if (head_dim_qk == 256 or head_dim_vo == 256) else 32
+    return 16 if max(head_dim_qk, head_dim_vo) >= 256 else 32
 
 
 def _stage_bytes(query: PagedNVFP4Query, stage_rows: int, num_stages: int) -> int:
     # Swizzled E4M3 K + V stages (1 byte/elem each) dequantized once by producer warps.
-    return num_stages * stage_rows * (query.head_dim_qk + query.head_dim_vo)
+    tile_vo = vo_tile_width(query.head_dim_qk, query.head_dim_vo)
+    return num_stages * stage_rows * (query.head_dim_qk + tile_vo)
 
 
 def validate_query(query: PagedNVFP4Query) -> None:
@@ -126,8 +131,8 @@ def validate_query(query: PagedNVFP4Query) -> None:
         raise ValueError(
             f"kv_format must be one of {KV_FORMATS}, got {query.kv_format!r}"
         )
-    if (query.head_dim_qk, query.head_dim_vo) not in HEAD_DIMS:
-        raise ValueError(f"head dims must be one of {HEAD_DIMS}")
+    if (query.head_dim_qk, query.head_dim_vo) not in PREFILL_HEAD_DIMS:
+        raise ValueError(f"head dims must be one of {PREFILL_HEAD_DIMS}")
     if query.page_size not in PAGE_SIZES:
         raise ValueError(f"page_size must be one of {PAGE_SIZES}")
     if not query.causal:
@@ -264,7 +269,10 @@ def validate_config(
         from ._prefill_kernel import prefill_grid_geometry
 
         _, q_tokens_per_cta, _ = prefill_grid_geometry(
-            query.group_size, query.num_kv_heads, head_dim_vo=query.head_dim_vo
+            query.group_size,
+            query.num_kv_heads,
+            head_dim_qk=query.head_dim_qk,
+            head_dim_vo=query.head_dim_vo,
         )
         min_work_slots = query.max_batch * (
             (query.max_q_per_req + q_tokens_per_cta - 1) // q_tokens_per_cta
