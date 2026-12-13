@@ -92,10 +92,11 @@ def validate_query(query: RelativePrefillQuery) -> None:
 
 
 def _split_kv_mem_cap(query: RelativePrefillQuery) -> int:
-    row_bytes = query.max_total_q * query.num_q_heads * query.head_dim * 4
-    if row_bytes <= 0:
+    # Each split stores an FP32 output vector and one FP32 LSE per query head.
+    split_bytes = query.max_total_q * query.num_q_heads * (query.head_dim + 1) * 4
+    if split_bytes <= 0:
         return MAX_SPLITS
-    return min(MAX_SPLITS, max(1, (256 << 20) // row_bytes))
+    return min(MAX_SPLITS, max(1, (256 << 20) // split_bytes))
 
 
 def _default_split_count(
