@@ -275,7 +275,10 @@ class _Source:
         def import_string(node):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 return node.value
-            if isinstance(node, ast.Name) and node.id == "__package__":
+            if isinstance(node, ast.Name) and (
+                node.id == "__package__"
+                or (self.is_initializer and node.id == "__name__")
+            ):
                 return ".".join(package)
             if isinstance(node, ast.JoinedStr):
                 if any(

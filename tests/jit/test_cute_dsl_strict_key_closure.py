@@ -267,6 +267,21 @@ def test_star_import_and_lazy_getattr_are_keyed(fake_package, initializer):
     )
 
 
+def test_lazy_package_import_using_dunder_name_is_keyed(fake_package):
+    # Like comm.mnnvl_cutedsl, resolve a preset lazily from the package name.
+    _write(
+        fake_package / "helpers/__init__.py",
+        "from importlib import import_module\n"
+        "def __getattr__(name):\n"
+        '    return getattr(import_module(f"{__name__}.presets"), name)\n',
+    )
+    _write(fake_package / "helpers/presets.py", "TILE = 128\n")
+    _write(fake_package / "kernels/uses_tile.py", "from ..helpers import TILE\n")
+    assert _edit_changes_key(
+        fake_package, "kernels/uses_tile.py", "helpers/presets.py", "TILE = 256\n"
+    )
+
+
 @pytest.mark.parametrize(
     "signature",
     [
