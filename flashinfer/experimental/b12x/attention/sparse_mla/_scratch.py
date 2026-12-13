@@ -692,6 +692,7 @@ def plan_sparse_mla_scratch(
                 "sparse_mla.scratch",
                 nbytes=int(layout.nbytes),
                 device=caps.device,
+                alignment=16,
             ),
         ),
     )
