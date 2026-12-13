@@ -492,69 +492,72 @@ def test_pcie_ipc_single_block_epoch_matches(world_size: int) -> None:
     multi_process_parallel(world_size, _single_block_epoch_worker)
 
 
-# One call per scratch region at 4 ranks: the staged kernels stage through
-# kBlock, the one-shot push through kPack (see ScratchRegion in
-# pcie_ipc_all_reduce.cuh). Paired with the batch each is issued at, so the
-# region and the owner partition move together.
-_REGION_ALTERNATION = [
+# Run all three TP4 schedules on both epoch halves. Explicit configurations
+# keep tuning and agreement collectives from draining the queue between calls.
+_TP4_ALTERNATION = [
     (96, IpcLaunchConfig(2, 256, IpcVariant.STAGED)),
     (1, IpcLaunchConfig(8, 256, IpcVariant.UNSTAGED)),
-    (96, IpcLaunchConfig(2, 256, IpcVariant.STAGED)),
-    (1, IpcLaunchConfig(8, 256, IpcVariant.UNSTAGED)),
-    (1, IpcLaunchConfig(8, 256, IpcVariant.UNSTAGED)),
+    (65, IpcLaunchConfig(1, 256, IpcVariant.STAGED_RING)),
+    (1, IpcLaunchConfig(2, 256, IpcVariant.STAGED)),
+    (96, IpcLaunchConfig(8, 256, IpcVariant.UNSTAGED)),
+    (1, IpcLaunchConfig(1, 256, IpcVariant.STAGED_RING)),
     (96, IpcLaunchConfig(2, 256, IpcVariant.STAGED)),
 ]
 
 
-def _region_alternation_worker(world_size: int, rank: int, port: int) -> None:
-    """Alternate the two scratch regions on one workspace.
-
-    Each region carries its own call-level epoch counter, so only an
-    interleaved sequence drives them against each other -- and only such a
-    sequence catches a state pointer bound to the wrong region. A run that
-    stays in one region never reads the other's leftovers and passes either way.
-
-    The configurations are explicit because nothing has to choose them: the
-    hazard is in the kernels, not in which kernel a shape resolves to.
-    """
+def _region_alternation_worker(world_size: int, rank: int, port: int, dtype) -> None:
+    """Change schedule, grid and partition without synchronizing between calls."""
     ws = None
     group = None
     try:
         _init_process_group(world_size, rank, port)
         group = dist.group.WORLD
         device = torch.device(f"cuda:{rank}")
-        hidden = 4096
-        # An edit that left every call in one region would still pass while
-        # checking nothing.
-        regions = {cfg.variant == IpcVariant.UNSTAGED for _, cfg in _REGION_ALTERNATION}
-        assert regions == {True, False}, "the sequence stays in one scratch region"
+        hidden = 4104  # 513 packs: odd batches put a remainder on the last owner.
         ws = comm.PcieIpcAllReduceWorkspace(
             group=group,
-            max_numel=hidden * max(b for b, _ in _REGION_ALTERNATION),
-            dtype=torch.bfloat16,
+            max_numel=hidden * max(b for b, _ in _TP4_ALTERNATION),
+            dtype=dtype,
         )
         payloads, refs = [], []
-        for i, (b, _) in enumerate(_REGION_ALTERNATION):
-            x = (
-                torch.randint(1, 16, (b, hidden), dtype=torch.int32, device=device).to(
-                    torch.bfloat16
-                )
-                + i
-            )
+        for i, (b, _) in enumerate(_TP4_ALTERNATION):
+            # Include zero lanes and cancellation, with distinct exact sums.
+            values = torch.arange(b * hidden, device=device, dtype=torch.int32)
+            x = ((values + rank * 5 + i) % 17 - 8).view(b, hidden).to(dtype)
+            x[:, 0] = i + rank
+            x[:, 1] = 0
+            x[:, 2] = (1 if rank % 2 else -1) * (i + 1)
             r = x.clone()
             dist.all_reduce(r, group=group)
             payloads.append(x)
             refs.append(r)
         dist.barrier(group=group)
 
-        for x, ref, (b, cfg) in zip(payloads, refs, _REGION_ALTERNATION, strict=True):
-            torch.testing.assert_close(
-                ws.all_reduce(x, config=cfg),
-                ref,
-                rtol=0,
-                atol=0,
-                msg=f"batch {b} with {cfg}",
-            )
+        outs = [
+            ws.all_reduce(x, config=cfg)
+            for x, (_, cfg) in zip(payloads, _TP4_ALTERNATION, strict=True)
+        ]
+
+        def check():
+            for out, ref, (b, cfg) in zip(outs, refs, _TP4_ALTERNATION, strict=True):
+                torch.testing.assert_close(
+                    out, ref, rtol=0, atol=0, msg=f"batch {b} with {cfg}"
+                )
+
+        check()
+        # An odd capture starts on the opposite half at every replay. Change
+        # the inputs so stale output from the eager run cannot pass.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            for x, out, (_, cfg) in zip(payloads, outs, _TP4_ALTERNATION, strict=True):
+                ws.all_reduce(x, out=out, config=cfg)
+        for _ in range(3):
+            for x, ref in zip(payloads, refs, strict=True):
+                x[:, 0].add_(1)
+                ref[:, 0].add_(world_size)
+            graph.replay()
+            check()
+        del graph
     finally:
         if ws is not None:
             ws.destroy()
@@ -562,11 +565,14 @@ def _region_alternation_worker(world_size: int, rank: int, port: int) -> None:
             dist.destroy_process_group(group)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("world_size", [4])
-def test_pcie_ipc_scratch_region_alternation(world_size: int) -> None:
+def test_pcie_ipc_scratch_region_alternation(
+    world_size: int, dtype: torch.dtype
+) -> None:
     if world_size > torch.cuda.device_count():
         pytest.skip("not enough GPUs")
-    multi_process_parallel(world_size, _region_alternation_worker)
+    multi_process_parallel(world_size, _region_alternation_worker, args=(dtype,))
 
 
 # Every TP8 variant at several launch configurations. The tuner can pick any of

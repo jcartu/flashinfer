@@ -54,7 +54,10 @@ def _expected_total(
     )
     signal_bytes = _align128(4 * signal_slots)
     max_payload = _align128(max_numel * elem_size)
-    scratch_bytes = _align128(2 * world_size * max_payload)
+    # Only TP8 mixes sentinel and non-clearing barrier kernels. Signal slots
+    # are fixed, but TP2 and TP4 need only one double-buffered payload bank.
+    banks = 2 if world_size == 8 else 1
+    scratch_bytes = banks * 2 * world_size * max_payload
 
     ce_slots = 2 * (world_size - 1) * k_ce_pieces + 2
     ce_flag_bytes = _align128(ce_slots * k_ce_stride)
@@ -65,7 +68,7 @@ def _expected_total(
 
     return (
         signal_bytes
-        + 2 * scratch_bytes
+        + scratch_bytes
         + ce_flag_bytes
         + ce_counter_bytes
         + ce_scratch_bytes
@@ -75,7 +78,7 @@ def _expected_total(
 
 
 @pytest.mark.parametrize("world_size", [2, 4, 8])
-@pytest.mark.parametrize("max_numel", [8 * 1024, 128 * 6144, 8192 * 6144])
+@pytest.mark.parametrize("max_numel", [17 * 8, 8 * 1024, 128 * 6144, 8192 * 6144])
 def test_workspace_size_matches_the_documented_layout(
     world_size: int, max_numel: int
 ) -> None:
@@ -114,7 +117,7 @@ def test_the_copy_engine_region_stays_proportional_to_the_payload(
     binary_flag_bytes = _expected_binary_flag_bytes(world_size)
     piped_bytes = _expected_piped_bytes(world_size, payload)
     signal_bytes = _align128(4 * (128 + 8 * 128 * world_size + 128 + 4))
-    sm_bytes = signal_bytes + 2 * _align128(2 * world_size * payload)
+    sm_bytes = signal_bytes + (2 if world_size == 8 else 1) * 2 * world_size * payload
     assert module.workspace_size(world_size, max_numel, 2, 128) == (
         sm_bytes
         + ce_flag_bytes

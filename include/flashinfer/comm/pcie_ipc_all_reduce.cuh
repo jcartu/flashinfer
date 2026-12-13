@@ -52,8 +52,8 @@ constexpr int kSignalPhases = 8;
 // scratch_state_offset(), which reads a {epoch, arrival} pair per region, so
 // the slot count and the enum must move together. Spelled out here rather than
 // as a literal 2 inside compute_workspace_layout() because getting them out of
-// step lands scratch_state_offset() past signal_slots and inside the pack
-// scratch: silent corruption of the sentinel protocol, not a crash.
+// step lands scratch_state_offset() past signal_slots and inside the payload
+// scratch. Keep the signal layout fixed even when only one region is needed.
 constexpr int kScratchRegionCount = 2;
 
 // Copy-engine ring staging. It lives outside ScratchRegion on purpose: it has
@@ -123,8 +123,9 @@ constexpr int kVariantCount = 8;
 // immediately: wrong output, not a hang. The epoch double buffer does not
 // substitute for this -- it guarantees the other half is quiescent, not clean.
 //
-// At world_size 8 that puts the two topology kernels in kBlock and both
-// sentinel kernels in kPack.
+// Only TP8 mixes protocols: its two topology-staged kernels use kBlock and
+// both sentinel kernels use kPack. TP2 and TP4 use kBlock alone. In particular,
+// the TP4 ring has barriers for pacing but still polls and clears sentinels.
 enum class ScratchRegion : int { kBlock = 0, kPack = 1 };
 
 template <typename T, int N>
@@ -496,11 +497,10 @@ __device__ __forceinline__ int flag_offset(int block, int max_blocks, int world_
 //
 // ONE PAIR PER SCRATCH REGION. The hard constraint runs one way only:
 //
-// **Kernels writing the same region MUST share a counter.** TP4 alternates
-// ipc_rsag_push and ipc_rsag_ring with the payload and both write the block
-// region at the same addresses, so private counters would let a ring call on
-// half 0 be followed immediately by a push call that also reads 0 -- back to
-// back, with nothing in between to drain the first.
+// **Kernels writing the same region MUST share a counter.** All three TP4
+// schedules write the block region. Private counters would let a ring call on
+// half 0 be followed immediately by a one-shot push on half 0, with nothing
+// in between to drain the first.
 //
 // Kernels in *different* regions need not be: any intervening collective
 // already drains the previous one. They are kept apart anyway, because binding
@@ -2081,14 +2081,10 @@ __global__ __launch_bounds__(1024, 1) void push_oneshot_param_kernel(
 // Byte layout of one rank's workspace slab.
 //
 //   [ epoch slots | barrier phase slots | barrier flags
-//     | block-scratch epoch + arrival | pack scratch | block scratch
+//     | scratch epochs + arrivals | optional TP8 pack scratch | block scratch
 //     | ce flags | ce counters | ce scratch ]
 //
-// The copy-engine block is strictly at the tail so every offset make_peer_views
-// hands out for signal/pack/block is byte-identical with and without it, and a
-// tune cache measured before it stays valid.
-//
-// Both scratch regions are sized for world_size ranks x a double-buffered
+// Each scratch region is sized for world_size ranks x a double-buffered
 // epoch, so a rank may start collective N+1 before its peer has drained N.
 // The epoch halves sit at fixed offsets derived from max_numel rather than
 // from the current payload: if they moved with the payload, a rank that
@@ -2097,7 +2093,8 @@ __global__ __launch_bounds__(1024, 1) void push_oneshot_param_kernel(
 struct WorkspaceLayout {
   size_t signal_bytes;
   size_t max_payload_bytes;
-  size_t scratch_bytes;  // per scratch region
+  size_t scratch_bytes;       // one double-buffered region
+  size_t pack_scratch_bytes;  // extra region for TP8 only
   size_t ce_flag_bytes;
   size_t ce_counter_bytes;
   size_t ce_scratch_bytes;  // total, across every ring step
@@ -2121,12 +2118,13 @@ inline WorkspaceLayout compute_workspace_layout(int world_size, int64_t max_nume
   layout.max_payload_bytes =
       align128(static_cast<size_t>(max_numel) * static_cast<size_t>(elem_size));
   layout.scratch_bytes = align128(2 * static_cast<size_t>(world_size) * layout.max_payload_bytes);
+  layout.pack_scratch_bytes = world_size == 8 ? layout.scratch_bytes : 0;
 
   // One landing buffer per ring step, sized by the shard that step carries.
   // The flat ring runs 2*(N-1) steps of max_payload/N; at world_size 8 the
   // island schedule runs 7 steps of max_payload/4, which is why it is zero
   // below at any other size. There the two agree to within rounding at ~2x the
-  // payload, against the 2*2*N*payload the SM regions above take; take the
+  // payload, against 2*N*payload per SM region above; take the
   // larger so either schedule fits and neither needs its own allocation.
   const size_t ce_slots = static_cast<size_t>(ce_flag_slots(world_size));
   layout.ce_flag_bytes = align128(ce_slots * static_cast<size_t>(kCeFlagStride));
@@ -2140,8 +2138,8 @@ inline WorkspaceLayout compute_workspace_layout(int world_size, int64_t max_nume
       world_size == 8 ? static_cast<size_t>(7) * align128(layout.max_payload_bytes / 4) : 0;
   layout.ce_scratch_bytes = flat_total > island_total ? flat_total : island_total;
 
-  layout.total_bytes = layout.signal_bytes + 2 * layout.scratch_bytes + layout.ce_flag_bytes +
-                       layout.ce_counter_bytes + layout.ce_scratch_bytes;
+  layout.total_bytes = layout.signal_bytes + layout.pack_scratch_bytes + layout.scratch_bytes +
+                       layout.ce_flag_bytes + layout.ce_counter_bytes + layout.ce_scratch_bytes;
   return layout;
 }
 
@@ -2173,18 +2171,16 @@ inline PeerViews make_peer_views(const int64_t* ipc_ptrs, int world_size, int ra
     auto* base = reinterpret_cast<char*>(ipc_ptrs[peer]);
     views.signal[peer] = reinterpret_cast<uint64_t>(base);
     auto* scratch = base + static_cast<ptrdiff_t>(layout.signal_bytes);
-    views.pack[peer] = reinterpret_cast<uint64_t>(scratch);
-    views.block[peer] = reinterpret_cast<uint64_t>(scratch + layout.scratch_bytes);
-    auto* ce = scratch + 2 * static_cast<ptrdiff_t>(layout.scratch_bytes);
+    if (layout.pack_scratch_bytes != 0) views.pack[peer] = reinterpret_cast<uint64_t>(scratch);
+    auto* block = scratch + layout.pack_scratch_bytes;
+    views.block[peer] = reinterpret_cast<uint64_t>(block);
+    auto* ce = block + layout.scratch_bytes;
     views.ce_flags[peer] = reinterpret_cast<uint64_t>(ce);
     views.ce_scratch[peer] = reinterpret_cast<uint64_t>(
         ce + static_cast<ptrdiff_t>(layout.ce_flag_bytes + layout.ce_counter_bytes));
   }
   views.self_signal = reinterpret_cast<int32_t*>(ipc_ptrs[rank]);
-  auto* self_ce =
-      reinterpret_cast<char*>(ipc_ptrs[rank]) +
-      static_cast<ptrdiff_t>(layout.signal_bytes + 2 * layout.scratch_bytes + layout.ce_flag_bytes);
-  views.ce_send_counters = reinterpret_cast<int32_t*>(self_ce);
+  views.ce_send_counters = reinterpret_cast<int32_t*>(views.ce_flags[rank] + layout.ce_flag_bytes);
   views.ce_wait_counters = views.ce_send_counters + ce_flag_slots(world_size);
   return views;
 }
@@ -2220,7 +2216,7 @@ inline cudaError_t launch(Kernel kernel, dim3 grid, dim3 block, cudaStream_t str
 //   world  variant       kernel
 //     2    kUnstaged     ipc_tp2_remote_push_kernel<false>     (block scratch)
 //     2    kStaged       ipc_tp2_remote_push_kernel<true>      (block scratch)
-//     4    kUnstaged     push_oneshot_param_kernel             (pack  scratch)
+//     4    kUnstaged     push_oneshot_param_kernel             (block scratch)
 //     4    kStaged       ipc_rsag_push_param_kernel<4>         (block scratch)
 //     4    kStagedRing   ipc_rsag_ring_push_param_kernel<4>    (block scratch)
 //     8    kUnstaged     ipc_topo_rsag8_push_param_kernel      (pack  scratch)
@@ -2280,13 +2276,25 @@ cudaError_t all_reduce(const T* input, T* output, int64_t numel, const PeerViews
                            params);
   }
 
+  // An explicit configuration can bypass the one-pack-per-rank admission
+  // floor. An empty TP4 push has no peer dependency, so it must not advance
+  // the shared epoch past a half a peer may still be draining. Ring barriers
+  // still rendezvous even with zero packs.
+  if (world_size == 4 && numel == 0 &&
+      (variant == Variant::kUnstaged || variant == Variant::kStaged)) {
+    return cudaSuccess;
+  }
+
   PushOneshotParamData<T> params{};
   // Region and counter are chosen together: a kernel reading one region while
   // advancing another's epoch would corrupt both. Which kernels may share a
   // region is a protocol question, not a partitioning one -- see ScratchRegion.
-  const ScratchRegion region = (variant == Variant::kUnstaged || variant == Variant::kFlatStaged)
-                                   ? ScratchRegion::kPack
-                                   : ScratchRegion::kBlock;
+  // Every TP4 schedule clears all its slots. Each completed nonempty call
+  // needed a contribution from every rank, so reuse two calls later cannot
+  // race a peer still draining this half, even across a schedule change.
+  const bool use_pack =
+      world_size == 8 && (variant == Variant::kUnstaged || variant == Variant::kFlatStaged);
+  const ScratchRegion region = use_pack ? ScratchRegion::kPack : ScratchRegion::kBlock;
   const uint64_t* scratch = region == ScratchRegion::kPack ? views.pack : views.block;
   for (int peer = 0; peer < world_size; ++peer) {
     params.tmp_ptrs[peer] = scratch[peer];
