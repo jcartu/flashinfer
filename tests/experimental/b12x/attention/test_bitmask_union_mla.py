@@ -507,6 +507,64 @@ def test_bitmask_union_verify_parity_vs_fp32_and_unified(
         assert max_abs_base < 2.5e-3, f"UnifiedDecodeKernel max_abs={max_abs_base}"
 
 
+def test_bitmask_union_verify_mixed_ring_reuse():
+    # Every group sees alternating live and masked records across ring wraps.
+    # Contiguous SWA bulk copies also bring in the masked NaNs.
+    dev = torch.device("cuda:0")
+    gen = torch.Generator(device=dev).manual_seed(247)
+    q = (torch.randn((8, 16, 512), device=dev, generator=gen) * 0.25).bfloat16()
+
+    def make_cache(kind, n, size):
+        kv = (torch.randn((n, 512), device=dev, generator=gen) * 0.25).bfloat16()
+        cache = pack_deepseek_v41_cache_reference(kv, page_size=n, cache_kind=kind)
+        cache.view(n, size)[2::3].fill_(127)
+        pos = torch.arange(n, device=dev, dtype=torch.int32)
+        mask = torch.tensor([15, 240, 0], device=dev, dtype=torch.uint8)[pos % 3]
+        return cache, mask[None], [pos[mask == bits] for bits in (15, 240)]
+
+    swa_cache, swa_mask, swa_sel = make_cache("swa", 127, 528)
+    idx_cache, idx_mask, idx_sel = make_cache("indexed", 191, 288)
+    out, lse = bitmask_union_verify_mla(
+        q,
+        swa_cache,
+        verify_width=8,
+        sm_scale=SM_SCALE,
+        swa_contiguous=True,
+        swa_mask_bits=swa_mask,
+        swa_union_len=torch.tensor([127], device=dev, dtype=torch.int32),
+        swa_page_size=127,
+        indexed_k_cache=idx_cache,
+        indexed_unique_keys=torch.arange(191, device=dev, dtype=torch.int32)[None],
+        indexed_mask_bits=idx_mask,
+        indexed_union_len=torch.tensor([191], device=dev, dtype=torch.int32),
+        indexed_page_size=191,
+        split_mode="direct",
+        return_lse=True,
+    )
+    for group in range(2):
+        rows = slice(4 * group, 4 * group + 4)
+        swa = swa_sel[group].expand(4, -1)
+        idx = idx_sel[group].expand(4, -1)
+        expected, expected_lse = compressed_sparse_mla_reference(
+            q[rows],
+            swa_cache,
+            swa,
+            torch.full((4,), swa.shape[1], device=dev, dtype=torch.int32),
+            sm_scale=SM_SCALE,
+            extra_k_cache=idx_cache,
+            extra_indices=idx,
+            extra_topk_lengths=torch.full(
+                (4,), idx.shape[1], device=dev, dtype=torch.int32
+            ),
+            swa_page_size=127,
+            extra_page_size=191,
+            return_lse=True,
+            cache_format="deepseek_v41",
+        )
+        torch.testing.assert_close(out[rows], expected, atol=2.5e-3, rtol=0)
+        torch.testing.assert_close(lse[rows], expected_lse, atol=1e-3, rtol=0)
+
+
 def test_bitmask_union_verify_empty_chunks_and_live_counts():
     """Verify exact NaN guard when an entire 32-key chunk has mask == 0 for some rows,
     plus partial live_counts (0, 2, 5, 8) and base-2 vs natural LSE scaling."""

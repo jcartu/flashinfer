@@ -18,8 +18,8 @@ Key SM120 architecture features:
   - **100% ``mma.sync.aligned.m16n8k16`` utilization & zero spills:** Each
     ``m16`` tile maps 1-to-1 to one verify token's 16 heads (uniform 1-bit
     mask across the entire tile, zero head padding for ``H in {16, 64}``).
-    Total dynamic SMEM = ``101,024 B <= 101,376 B`` (3-stage ``B_I = 32``
-    NVFP4 ring + 3-stage ``B_I = 16`` SWA ring).
+    Dynamic SMEM budget = ``101,280 B <= 101,376 B`` (overlaid 3-stage
+    NVFP4 and SWA rings, each followed by one zero record for masked lanes).
   - **Flexible Split-K (Direct / Workspace L2 Merge / SM120 BF16 DSMEM):**
     - ``num_splits == 1``: Direct coalesced BF16 output + optional
       ``attn_sink`` fold + optional ``return_lse`` (zero merge overhead).
@@ -33,8 +33,7 @@ Key SM120 architecture features:
     ``[B, U_max]`` (extracting 4-bit slice ``(mask >> (q_group * 4)) & 0xF``)
     or a dense per-group union ``[B * ceil(W / 4), U_max]`` (``U_4`` is
     30–40% smaller than ``U_8`` and runs Step A 2x faster).
-  - Exact ``_mixed_pairs_to_bf16x2_sm120`` / ``mxfp8_pair_to_bf16x2_sm120`` /
-    ``nvfp4_pair_to_bf16x2_sm120`` dequantization, exact ``attn_sink`` folding,
+  - Exact ``_mixed_pairs_to_bf16x2_sm120`` dequantization, exact ``attn_sink`` folding,
     exact empty-chunk NaN guard, NaN-safe dead-row skipping, and zero-alloc
     CUDA Graph capture/replay.
 """
@@ -92,8 +91,6 @@ from b12x._lib.intrinsics.memory import (
 )
 from b12x._lib.intrinsics.packed import (
     byte_perm,
-    mxfp8_pair_to_bf16x2_sm120,
-    nvfp4_pair_to_bf16x2_sm120,
     pack_f32x2_to_bfloat2,
 )
 from b12x._lib.utils.device import current_cuda_stream, get_active_sm_count
@@ -129,20 +126,23 @@ _BLOCK_THREADS = (
 )
 _MAX_SPLITS = 16
 
-# Exact SMEM layout (total = 101,024 B <= 101,376 B SM120 99 KiB carveout).
 _Q_BF16_BYTES = _M_TILE * _D_HEAD * 2  # 65,536 B (128B XOR swizzled)
+# Each ring ends with a zero record, right-aligned immediately before the
+# masks. SWA runs first, so its longer record can borrow the indexed ring's
+# tail. The shorter indexed record survives every TMA write in both phases.
 _KV_STAGE_BYTES = max(
-    _SWA_STAGES * _BI_SWA * _SWA_SMEM_STRIDE,  # 25,344 B
-    _IDX_STAGES * _BI_IDX * _IDX_SMEM_STRIDE,  # 29,184 B
-)  # 29,184 B
+    _SWA_STAGES * _BI_SWA * _SWA_SMEM_STRIDE + _SWA_RECORD_BYTES,
+    _IDX_STAGES * _BI_IDX * _IDX_SMEM_STRIDE + _IDX_RECORD_BYTES,
+)
+_MASK_STAGE_BYTES = max(_SWA_STAGES, _IDX_STAGES) * _BI_IDX
+assert (_KV_STAGE_BYTES + _MASK_STAGE_BYTES) % 128 == 0
 _SM_P_BYTES = _M_TILE * _BI_IDX * 2  # 4,096 B (64 x 32 bf16, 64B XOR swizzled)
 _REDUCE_BYTES = 2 * 4 * _M_TILE * 4  # 2,048 B (4 cand_groups x 64 rows x {max,sum})
-_MASK_STAGE_BYTES = 128  # 3 stages x 32 B = 96 B, 128B aligned
 _RAW_SMEM_BYTES = (
-    _Q_BF16_BYTES + _KV_STAGE_BYTES + _SM_P_BYTES + _REDUCE_BYTES + _MASK_STAGE_BYTES
-)  # 100,992 B
+    _Q_BF16_BYTES + _KV_STAGE_BYTES + _MASK_STAGE_BYTES + _SM_P_BYTES + _REDUCE_BYTES
+)
 _MBAR_BYTES = 32  # 3 x 8 B = 24 B, 16B aligned
-assert _RAW_SMEM_BYTES + _MBAR_BYTES == 101024 <= 101376
+assert _RAW_SMEM_BYTES + _MBAR_BYTES <= 101376
 
 # Dead-SMEM epilogue layout inside [0, 99,456):
 #   [0, 65536)      : bf16_o[64, 512] BF16 (used for direct/workspace/dsmem!)
@@ -266,6 +266,7 @@ def _qk_idx_32(
     q_bf16_addr: Int32,
     kv_stage_addr: Int32,
     mask_stage_addr: Int32,
+    zero_addr: Int32,
     warp_id: Int32,
     lane: Int32,
 ):
@@ -285,10 +286,8 @@ def _qk_idx_32(
     a_col_half = (lane >> Int32(4)) << Int32(4)
 
     cand_row = cand_grp * Int32(8) + gid
-    row_addr = kv_stage_addr + cand_row * Int32(_IDX_SMEM_STRIDE)
     act = ld_shared_u8_offset(mask_stage_addr + cand_row, 0) != Uint32(0)
-    all_act = cute.arch.vote_all_sync(Boolean(act))
-    none_act = cute.arch.vote_all_sync(Boolean(not act))
+    row_addr = kv_stage_addr + cand_row * Int32(_IDX_SMEM_STRIDE) if act else zero_addr
 
     q00 = Float32(0.0)
     q01 = Float32(0.0)
@@ -299,7 +298,7 @@ def _qk_idx_32(
     q12 = Float32(0.0)
     q13 = Float32(0.0)
 
-    if all_act:
+    if cute.arch.vote_any_sync(Boolean(act)):
         sw0, sw1, sw2, sw3 = ld_shared_v4_u32(row_addr + Int32(256))
         sw4, sw5, sw6, sw7 = ld_shared_v4_u32(row_addr + Int32(272))
         sc_words = (sw0, sw1, sw2, sw3, sw4, sw5, sw6, sw7)
@@ -321,34 +320,6 @@ def _qk_idx_32(
                 q10, q11, q12, q13 = mma_m16n8k16_f32_bf16(
                     q10, q11, q12, q13, c0, c1, c2, c3, b0, b1
                 )
-    elif not none_act:
-        sw0, sw1, sw2, sw3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-        sw4, sw5, sw6, sw7 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-        if act:
-            sw0, sw1, sw2, sw3 = ld_shared_v4_u32(row_addr + Int32(256))
-            sw4, sw5, sw6, sw7 = ld_shared_v4_u32(row_addr + Int32(272))
-        sc_words = (sw0, sw1, sw2, sw3, sw4, sw5, sw6, sw7)
-        d_base = row_addr + tid
-        for blk in cutlass.range_constexpr(8):
-            for ks in cutlass.range_constexpr(4):
-                ko = blk * 64 + ks * 16
-                byte_imm = blk * 32 + ks * 8
-                b0, b1 = Uint32(0), Uint32(0)
-                if act:
-                    sb = _extract_u8(sc_words[blk], ks)
-                    p0 = ld_shared_u8_offset(d_base, byte_imm)
-                    p1 = ld_shared_u8_offset(d_base, byte_imm + 4)
-                    b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, sb, swa=False)
-                cute.arch.sync_warp()
-                a_off = (Int32(ko * 2) + a_col_half) ^ a_swiz
-                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(a_row0_base + a_off)
-                c0, c1, c2, c3 = ldmatrix_m8n8x4_b16(a_row1_base + a_off)
-                q00, q01, q02, q03 = mma_m16n8k16_f32_bf16(
-                    q00, q01, q02, q03, a0, a1, a2, a3, b0, b1
-                )
-                q10, q11, q12, q13 = mma_m16n8k16_f32_bf16(
-                    q10, q11, q12, q13, c0, c1, c2, c3, b0, b1
-                )
 
     return q00, q01, q02, q03, q10, q11, q12, q13
 
@@ -358,6 +329,7 @@ def _qk_swa_16(
     q_bf16_addr: Int32,
     kv_stage_addr: Int32,
     mask_stage_addr: Int32,
+    zero_addr: Int32,
     warp_id: Int32,
     lane: Int32,
 ):
@@ -372,17 +344,15 @@ def _qk_swa_16(
     a_col_half = (lane >> Int32(4)) << Int32(4)
 
     cand_row = cand_grp * Int32(8) + gid
-    row_addr = kv_stage_addr + cand_row * Int32(_SWA_SMEM_STRIDE)
     act = ld_shared_u8_offset(mask_stage_addr + cand_row, 0) != Uint32(0)
-    all_act = cute.arch.vote_all_sync(Boolean(act))
-    none_act = cute.arch.vote_all_sync(Boolean(not act))
+    row_addr = kv_stage_addr + cand_row * Int32(_SWA_SMEM_STRIDE) if act else zero_addr
 
     q0 = Float32(0.0)
     q1 = Float32(0.0)
     q2 = Float32(0.0)
     q3 = Float32(0.0)
 
-    if all_act:
+    if cute.arch.vote_any_sync(Boolean(act)):
         sw0, sw1, sw2, sw3 = ld_shared_v4_u32(row_addr + Int32(512))
         sc_words = (sw0, sw1, sw2, sw3)
         d_base = row_addr + tid * Int32(2)
@@ -394,28 +364,6 @@ def _qk_swa_16(
                 p0 = ld_shared_u16_offset(d_base, ko)
                 p1 = ld_shared_u16_offset(d_base, ko + 8)
                 b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, sb, swa=True)
-                a_off = (Int32(ko * 2) + a_col_half) ^ a_swiz
-                a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(a_row_base + a_off)
-                q0, q1, q2, q3 = mma_m16n8k16_f32_bf16(
-                    q0, q1, q2, q3, a0, a1, a2, a3, b0, b1
-                )
-    elif not none_act:
-        sw0, sw1, sw2, sw3 = Uint32(0), Uint32(0), Uint32(0), Uint32(0)
-        if act:
-            sw0, sw1, sw2, sw3 = ld_shared_v4_u32(row_addr + Int32(512))
-        sc_words = (sw0, sw1, sw2, sw3)
-        d_base = row_addr + tid * Int32(2)
-        for blk in cutlass.range_constexpr(8):
-            for ks in cutlass.range_constexpr(4):
-                ko = blk * 64 + ks * 16
-                b0, b1 = Uint32(0), Uint32(0)
-                if act:
-                    sc_idx = blk * 2 + (ks // 2)
-                    sb = _extract_u8(sc_words[sc_idx // 4], sc_idx % 4)
-                    p0 = ld_shared_u16_offset(d_base, ko)
-                    p1 = ld_shared_u16_offset(d_base, ko + 8)
-                    b0, b1 = _mixed_pairs_to_bf16x2_sm120(p0, p1, sb, swa=True)
-                cute.arch.sync_warp()
                 a_off = (Int32(ko * 2) + a_col_half) ^ a_swiz
                 a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(a_row_base + a_off)
                 q0, q1, q2, q3 = mma_m16n8k16_f32_bf16(
@@ -438,6 +386,8 @@ def _pv_m64_shared_dequant(
 ):
     """Outer-ks PV over M=64: 1 V dequant feeds ALL 4 m16 tiles (4x reuse!)."""
     kv_stride = cutlass.const_expr(_SWA_SMEM_STRIDE if swa else _IDX_SMEM_STRIDE)
+    record_bytes = cutlass.const_expr(_SWA_RECORD_BYTES if swa else _IDX_RECORD_BYTES)
+    zero_addr = sm_p_addr - Int32(_MASK_STAGE_BYTES + record_bytes)
     n_ksteps = cutlass.const_expr(_BI_SWA // 16 if swa else _BI_IDX // 16)
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
@@ -460,10 +410,10 @@ def _pv_m64_shared_dequant(
         ent8 = ent0 + Int32(8)
         act0 = ld_shared_u8_offset(mask_stage_addr + ent0, 0) != Uint32(0)
         act8 = ld_shared_u8_offset(mask_stage_addr + ent8, 0) != Uint32(0)
-        all_act = cute.arch.vote_all_sync(Boolean(act0 and act8))
-        none_act = cute.arch.vote_all_sync(Boolean((not act0) and (not act8)))
+        row0_addr = kv_stage_addr + ent0 * Int32(kv_stride) if act0 else zero_addr
+        row8_addr = kv_stage_addr + ent8 * Int32(kv_stride) if act8 else zero_addr
 
-        if not none_act:
+        if cute.arch.vote_any_sync(Boolean(act0 or act8)):
             # Load P once per ks for ALL 4 M-tiles, reused across all 8 V-tiles!
             p_off = (Int32(ks * 32) + p_col_half) ^ p_swiz
             a0, a1, a2, a3 = ldmatrix_m8n8x4_b16(p_row0_base + p_off)
@@ -471,213 +421,70 @@ def _pv_m64_shared_dequant(
             e0, e1, e2, e3 = ldmatrix_m8n8x4_b16(p_row2_base + p_off)
             g0, g1, g2, g3 = ldmatrix_m8n8x4_b16(p_row3_base + p_off)
 
-            row0_addr = kv_stage_addr + ent0 * Int32(kv_stride)
-            row8_addr = kv_stage_addr + ent8 * Int32(kv_stride)
-
             if cutlass.const_expr(swa):
-                d0_base = row0_addr + warp_id * Int32(64) + (gid & ~Int32(1))
-                d8_base = row8_addr + warp_id * Int32(64) + (gid & ~Int32(1))
-                sc0_word = Uint32(0)
-                sc8_word = Uint32(0)
-                if all_act:
-                    sc0_word = Uint32(
-                        ld_shared_u16_offset(row0_addr + warp_id * Int32(2), 512)
-                    )
-                    sc8_word = Uint32(
-                        ld_shared_u16_offset(row8_addr + warp_id * Int32(2), 512)
-                    )
-                    for tile in cutlass.range_constexpr(8):
-                        sc0 = (
-                            (sc0_word & Uint32(0xFF))
-                            if cutlass.const_expr(tile < 4)
-                            else ((sc0_word >> Uint32(8)) & Uint32(0xFF))
-                        )
-                        sc8 = (
-                            (sc8_word & Uint32(0xFF))
-                            if cutlass.const_expr(tile < 4)
-                            else ((sc8_word >> Uint32(8)) & Uint32(0xFF))
-                        )
-                        p0 = ld_shared_u16_offset(d0_base, tile * 8)
-                        pair0 = mxfp8_pair_to_bf16x2_sm120(p0, sc0)
-                        p8 = ld_shared_u16_offset(d8_base, tile * 8)
-                        pair8 = mxfp8_pair_to_bf16x2_sm120(p8, sc8)
-                        peer0 = cute.arch.shuffle_sync_bfly(pair0, offset=4)
-                        peer8 = cute.arch.shuffle_sync_bfly(pair8, offset=4)
-                        b0 = byte_perm(pair0, peer0, pair_selector)
-                        b1 = byte_perm(pair8, peer8, pair_selector)
-                        for mt, (pa0, pa1, pa2, pa3) in (
-                            (0, (a0, a1, a2, a3)),
-                            (1, (c0, c1, c2, c3)),
-                            (2, (e0, e1, e2, e3)),
-                            (3, (g0, g1, g2, g3)),
-                        ):
-                            idx = mt * 32 + tile * 4
-                            r0, r1, r2, r3 = mma_m16n8k16_f32_bf16(
-                                acc_o[idx],
-                                acc_o[idx + 1],
-                                acc_o[idx + 2],
-                                acc_o[idx + 3],
-                                pa0,
-                                pa1,
-                                pa2,
-                                pa3,
-                                b0,
-                                b1,
-                            )
-                            acc_o[idx] = r0
-                            acc_o[idx + 1] = r1
-                            acc_o[idx + 2] = r2
-                            acc_o[idx + 3] = r3
-                else:
-                    if act0:
-                        sc0_word = Uint32(
-                            ld_shared_u16_offset(row0_addr + warp_id * Int32(2), 512)
-                        )
-                    if act8:
-                        sc8_word = Uint32(
-                            ld_shared_u16_offset(row8_addr + warp_id * Int32(2), 512)
-                        )
-                    for tile in cutlass.range_constexpr(8):
-                        pair0 = Uint32(0)
-                        pair8 = Uint32(0)
-                        if act0:
-                            sc0 = (
-                                (sc0_word & Uint32(0xFF))
-                                if cutlass.const_expr(tile < 4)
-                                else ((sc0_word >> Uint32(8)) & Uint32(0xFF))
-                            )
-                            p0 = ld_shared_u16_offset(d0_base, tile * 8)
-                            pair0 = mxfp8_pair_to_bf16x2_sm120(p0, sc0)
-                        if act8:
-                            sc8 = (
-                                (sc8_word & Uint32(0xFF))
-                                if cutlass.const_expr(tile < 4)
-                                else ((sc8_word >> Uint32(8)) & Uint32(0xFF))
-                            )
-                            p8 = ld_shared_u16_offset(d8_base, tile * 8)
-                            pair8 = mxfp8_pair_to_bf16x2_sm120(p8, sc8)
-                        cute.arch.sync_warp()
-                        peer0 = cute.arch.shuffle_sync_bfly(pair0, offset=4)
-                        peer8 = cute.arch.shuffle_sync_bfly(pair8, offset=4)
-                        b0 = byte_perm(pair0, peer0, pair_selector)
-                        b1 = byte_perm(pair8, peer8, pair_selector)
-                        for mt, (pa0, pa1, pa2, pa3) in (
-                            (0, (a0, a1, a2, a3)),
-                            (1, (c0, c1, c2, c3)),
-                            (2, (e0, e1, e2, e3)),
-                            (3, (g0, g1, g2, g3)),
-                        ):
-                            idx = mt * 32 + tile * 4
-                            r0, r1, r2, r3 = mma_m16n8k16_f32_bf16(
-                                acc_o[idx],
-                                acc_o[idx + 1],
-                                acc_o[idx + 2],
-                                acc_o[idx + 3],
-                                pa0,
-                                pa1,
-                                pa2,
-                                pa3,
-                                b0,
-                                b1,
-                            )
-                            acc_o[idx] = r0
-                            acc_o[idx + 1] = r1
-                            acc_o[idx + 2] = r2
-                            acc_o[idx + 3] = r3
+                d_off = warp_id * Int32(64) + (gid & ~Int32(1))
+                sc0_word = Uint32(
+                    ld_shared_u16_offset(row0_addr + warp_id * Int32(2), 512)
+                )
+                sc8_word = Uint32(
+                    ld_shared_u16_offset(row8_addr + warp_id * Int32(2), 512)
+                )
             else:
-                d0_base = row0_addr + warp_id * Int32(32) + (gid >> Int32(1))
-                d8_base = row8_addr + warp_id * Int32(32) + (gid >> Int32(1))
-                sc0_word = Uint32(0)
-                sc8_word = Uint32(0)
-                if all_act:
-                    sc0_word = ld_shared_u32(
-                        row0_addr + Int32(256) + warp_id * Int32(4)
-                    )
-                    sc8_word = ld_shared_u32(
-                        row8_addr + Int32(256) + warp_id * Int32(4)
-                    )
-                    for tile in cutlass.range_constexpr(8):
-                        sc0 = _extract_u8(sc0_word, tile // 2)
-                        sc8 = _extract_u8(sc8_word, tile // 2)
-                        p0 = ld_shared_u8_offset(d0_base, tile * 4)
-                        pair0 = nvfp4_pair_to_bf16x2_sm120(p0, sc0)
-                        p8 = ld_shared_u8_offset(d8_base, tile * 4)
-                        pair8 = nvfp4_pair_to_bf16x2_sm120(p8, sc8)
-                        peer0 = cute.arch.shuffle_sync_bfly(pair0, offset=4)
-                        peer8 = cute.arch.shuffle_sync_bfly(pair8, offset=4)
-                        b0 = byte_perm(pair0, peer0, pair_selector)
-                        b1 = byte_perm(pair8, peer8, pair_selector)
-                        for mt, (pa0, pa1, pa2, pa3) in (
-                            (0, (a0, a1, a2, a3)),
-                            (1, (c0, c1, c2, c3)),
-                            (2, (e0, e1, e2, e3)),
-                            (3, (g0, g1, g2, g3)),
-                        ):
-                            idx = mt * 32 + tile * 4
-                            r0, r1, r2, r3 = mma_m16n8k16_f32_bf16(
-                                acc_o[idx],
-                                acc_o[idx + 1],
-                                acc_o[idx + 2],
-                                acc_o[idx + 3],
-                                pa0,
-                                pa1,
-                                pa2,
-                                pa3,
-                                b0,
-                                b1,
-                            )
-                            acc_o[idx] = r0
-                            acc_o[idx + 1] = r1
-                            acc_o[idx + 2] = r2
-                            acc_o[idx + 3] = r3
+                d_off = warp_id * Int32(32) + (gid >> Int32(1))
+                sc0_word = ld_shared_u32(row0_addr + Int32(256) + warp_id * Int32(4))
+                sc8_word = ld_shared_u32(row8_addr + Int32(256) + warp_id * Int32(4))
+            d0_base = row0_addr + d_off
+            d8_base = row8_addr + d_off
+
+            # Adjacent n8 tiles share a scale in both formats. Decode each
+            # pair together, keeping the original K order and lane exchange.
+            for pair in cutlass.range_constexpr(4):
+                if cutlass.const_expr(swa):
+                    sc_idx = pair // 2
+                    p0 = ld_shared_u16_offset(d0_base, pair * 16)
+                    p1 = ld_shared_u16_offset(d0_base, pair * 16 + 8)
+                    p8 = ld_shared_u16_offset(d8_base, pair * 16)
+                    p9 = ld_shared_u16_offset(d8_base, pair * 16 + 8)
                 else:
-                    if act0:
-                        sc0_word = ld_shared_u32(
-                            row0_addr + Int32(256) + warp_id * Int32(4)
+                    sc_idx = pair
+                    p0 = ld_shared_u8_offset(d0_base, pair * 8)
+                    p1 = ld_shared_u8_offset(d0_base, pair * 8 + 4)
+                    p8 = ld_shared_u8_offset(d8_base, pair * 8)
+                    p9 = ld_shared_u8_offset(d8_base, pair * 8 + 4)
+                pairs0 = _mixed_pairs_to_bf16x2_sm120(
+                    p0, p1, _extract_u8(sc0_word, sc_idx), swa=swa
+                )
+                pairs8 = _mixed_pairs_to_bf16x2_sm120(
+                    p8, p9, _extract_u8(sc8_word, sc_idx), swa=swa
+                )
+                for sub in cutlass.range_constexpr(2):
+                    peer0 = cute.arch.shuffle_sync_bfly(pairs0[sub], offset=4)
+                    peer8 = cute.arch.shuffle_sync_bfly(pairs8[sub], offset=4)
+                    b0 = byte_perm(pairs0[sub], peer0, pair_selector)
+                    b1 = byte_perm(pairs8[sub], peer8, pair_selector)
+                    for mt, (pa0, pa1, pa2, pa3) in (
+                        (0, (a0, a1, a2, a3)),
+                        (1, (c0, c1, c2, c3)),
+                        (2, (e0, e1, e2, e3)),
+                        (3, (g0, g1, g2, g3)),
+                    ):
+                        idx = mt * 32 + (pair * 2 + sub) * 4
+                        r0, r1, r2, r3 = mma_m16n8k16_f32_bf16(
+                            acc_o[idx],
+                            acc_o[idx + 1],
+                            acc_o[idx + 2],
+                            acc_o[idx + 3],
+                            pa0,
+                            pa1,
+                            pa2,
+                            pa3,
+                            b0,
+                            b1,
                         )
-                    if act8:
-                        sc8_word = ld_shared_u32(
-                            row8_addr + Int32(256) + warp_id * Int32(4)
-                        )
-                    for tile in cutlass.range_constexpr(8):
-                        pair0 = Uint32(0)
-                        pair8 = Uint32(0)
-                        if act0:
-                            sc0 = _extract_u8(sc0_word, tile // 2)
-                            p0 = ld_shared_u8_offset(d0_base, tile * 4)
-                            pair0 = nvfp4_pair_to_bf16x2_sm120(p0, sc0)
-                        if act8:
-                            sc8 = _extract_u8(sc8_word, tile // 2)
-                            p8 = ld_shared_u8_offset(d8_base, tile * 4)
-                            pair8 = nvfp4_pair_to_bf16x2_sm120(p8, sc8)
-                        cute.arch.sync_warp()
-                        peer0 = cute.arch.shuffle_sync_bfly(pair0, offset=4)
-                        peer8 = cute.arch.shuffle_sync_bfly(pair8, offset=4)
-                        b0 = byte_perm(pair0, peer0, pair_selector)
-                        b1 = byte_perm(pair8, peer8, pair_selector)
-                        for mt, (pa0, pa1, pa2, pa3) in (
-                            (0, (a0, a1, a2, a3)),
-                            (1, (c0, c1, c2, c3)),
-                            (2, (e0, e1, e2, e3)),
-                            (3, (g0, g1, g2, g3)),
-                        ):
-                            idx = mt * 32 + tile * 4
-                            r0, r1, r2, r3 = mma_m16n8k16_f32_bf16(
-                                acc_o[idx],
-                                acc_o[idx + 1],
-                                acc_o[idx + 2],
-                                acc_o[idx + 3],
-                                pa0,
-                                pa1,
-                                pa2,
-                                pa3,
-                                b0,
-                                b1,
-                            )
-                            acc_o[idx] = r0
-                            acc_o[idx + 1] = r1
-                            acc_o[idx + 2] = r2
-                            acc_o[idx + 3] = r3
+                        acc_o[idx] = r0
+                        acc_o[idx + 1] = r1
+                        acc_o[idx + 2] = r2
+                        acc_o[idx + 3] = r3
 
 
 @cute.jit
@@ -703,7 +510,12 @@ def _process_chunk_idx_32(
 
     # 1. Shared-dequant QK across this warp's 2 tokens (32 heads) and 8 cands.
     q00, q01, q02, q03, q10, q11, q12, q13 = _qk_idx_32(
-        q_bf16_addr, kv_stage_addr, mask_stage_addr, warp_id, lane
+        q_bf16_addr,
+        kv_stage_addr,
+        mask_stage_addr,
+        sm_p_addr - Int32(_MASK_STAGE_BYTES + _IDX_RECORD_BYTES),
+        warp_id,
+        lane,
     )
 
     # 2. Uniform 1-bit token mask per m16 tile!
@@ -846,7 +658,12 @@ def _process_chunk_swa_16(
 
     # 1. SWA QK: warp w owns token m_tile and 8 cands cand_grp.
     q0, q1, q2, q3 = _qk_swa_16(
-        q_bf16_addr, kv_stage_addr, mask_stage_addr, warp_id, lane
+        q_bf16_addr,
+        kv_stage_addr,
+        mask_stage_addr,
+        sm_p_addr - Int32(_MASK_STAGE_BYTES + _SWA_RECORD_BYTES),
+        warp_id,
+        lane,
     )
 
     bit_t = Uint32(1) << m_tile.to(Uint32)
@@ -1545,9 +1362,9 @@ class BitmaskUnionVerifyMLAKernel:
         raw_base = shared_ptr_to_u32(s_raw.iterator)
         q_bf16_addr = raw_base
         kv_stage_addr = raw_base + Int32(_Q_BF16_BYTES)
-        sm_p_addr = kv_stage_addr + Int32(_KV_STAGE_BYTES)
+        mask_stage_addr = kv_stage_addr + Int32(_KV_STAGE_BYTES)
+        sm_p_addr = mask_stage_addr + Int32(_MASK_STAGE_BYTES)
         reduce_addr = sm_p_addr + Int32(_SM_P_BYTES)
-        mask_stage_addr = reduce_addr + Int32(_REDUCE_BYTES)
         mbar_ptr = s_mbar.iterator
 
         # Resolve per-request live token width [0, W] and 4-bit group valid mask.
@@ -1652,6 +1469,24 @@ class BitmaskUnionVerifyMLAKernel:
 
         # ── S0: Vectorized 16B BF16 Q staging (64 rows x 64 vecs = 4096 vecs = 16 iters/thread) ──
         if (swa_cnt + idx_cnt) > Int32(0):
+            # The Q staging barrier publishes a single all-zero KV record.
+            # A split starting in the indexed ring must not write its tail.
+            # When SWA runs first, its final async fence and CTA barrier
+            # retire the larger zero record before indexed TMA can reuse it.
+            zero_vecs = (
+                Int32(_SWA_RECORD_BYTES // 16)
+                if swa_cnt > Int32(0)
+                else Int32(_IDX_RECORD_BYTES // 16)
+            )
+            if tid < zero_vecs:
+                zero = Uint32(0)
+                st_shared_v4_u32(
+                    mask_stage_addr - (tid + Int32(1)) * Int32(16),
+                    zero,
+                    zero,
+                    zero,
+                    zero,
+                )
             q_row_base_global = b_idx * Int32(self.verify_width)
             for it in cutlass.range_constexpr(16):
                 v_idx = tid + Int32(it * _MATH_THREADS)
@@ -2867,7 +2702,7 @@ def bitmask_union_verify_mla(
     )
     spec = KernelCompileSpec.from_key(
         "attention.mla.bitmask_union_verify_m64",
-        9,
+        10,
         cache_key,
         labels=(
             "num_heads",
