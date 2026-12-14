@@ -14,7 +14,12 @@ from ._tuning import Config, Query, TUNING, projection_query, projection_config
 
 def _gate_pdl_key(query_payload, config_payload, ordinal):
     del query_payload, config_payload
-    return sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL")
+    return (
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL", default=True),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_BF16_GEMV_PDL", default=False
+        ),
+    )
 
 
 @program_cache(scope="preparation", context_key=_gate_pdl_key)

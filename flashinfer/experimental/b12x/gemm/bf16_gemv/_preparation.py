@@ -54,7 +54,10 @@ def query_from_call(x, weight, *, bias=None, out=None, output_dtype=None, alpha=
 def _bf16_gemv_pdl_key(query_payload, config_payload, ordinal):
     del query_payload, config_payload
     return (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL"),
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL", default=True),
+        sm120_consumer_pdl_enabled(
+            ordinal, env_var="B12X_BF16_GEMV_PDL", default=False
+        ),
         sm120_dsmem_context_key(ordinal, env_var="B12X_TC_GEMV_DSMEM_SPLIT"),
     )
 

@@ -691,16 +691,30 @@ def test_compile_indexer_context_key_and_merge_splits_mismatch_guard(monkeypatch
 
     monkeypatch.delenv("B12X_DSA_HIER_PREFILTER", raising=False)
     monkeypatch.delenv("B12X_DSA_MQ_MERGE_SPLIT", raising=False)
+    monkeypatch.delenv("B12X_DSA_INDEXER_PDL", raising=False)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
 
     mxfp4_payload = (("cache_format", "mxfp4"),)
     fp8_payload = (("cache_format", "fp8"),)
     assert dsa_prep._compile_indexer_context_key(fp8_payload, (), 0) == ()
-    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (True, True)
+    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (
+        True,
+        True,
+        False,
+    )
 
     monkeypatch.setenv("B12X_DSA_MQ_MERGE_SPLIT", "0")
-    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (True, False)
+    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (
+        True,
+        False,
+        False,
+    )
     monkeypatch.setenv("B12X_DSA_HIER_PREFILTER", "0")
-    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (False, False)
+    assert dsa_prep._compile_indexer_context_key(mxfp4_payload, (), 0) == (
+        False,
+        False,
+        False,
+    )
 
     # Verify MXFP4PreparedState rejects stale merge_splits facts rather than sizing
     # a smaller scratch buffer than the compiled kernel expects.

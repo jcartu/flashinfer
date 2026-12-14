@@ -329,6 +329,9 @@ class SmallNGemvKernel:
                         output[row * output_stride + Int64(column)] = total.to(
                             output.element_type
                         )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
     @cute.jit
     def scalar_dot(
@@ -735,6 +738,9 @@ class Bf16GemmKernel:
                 output[Int64(row) * output_stride + Int64(column)] = value.to(
                     output.element_type
                 )
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 def _pointer(tensor: torch.Tensor):
@@ -887,7 +893,7 @@ def _compile_projection_cached(
             Float32(1.0),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.selected", 8, key
+                "gemm.bf16_projection.selected", 9, key
             ),
         )
 

@@ -528,6 +528,9 @@ class DualBf16TCGemvKernel:
                 cute.arch.sync_threads()
                 if Int32(thread) == 0:
                     _st_global_release_u32(flag_addr, Uint32(0))
+        if cutlass.const_expr(self.use_pdl):
+            cute.arch.sync_threads()
+            cute.arch.griddepcontrol_launch_dependents()
 
 
 @program_cache
@@ -579,7 +582,7 @@ def _compile_dual_tc_projection_cached(
             Int64(n_b),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "gemm.bf16_projection.dual_tc_multirow", 4, key
+                "gemm.bf16_projection.dual_tc_multirow", 5, key
             ),
         )
 
@@ -700,7 +703,7 @@ def compile_dual_tc_projection(
     use_dsmem: bool | None = None,
 ):
     resolved_pdl = (
-        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL")
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_BF16_GEMV_PDL", default=True)
         if use_pdl is None
         else bool(use_pdl)
     )

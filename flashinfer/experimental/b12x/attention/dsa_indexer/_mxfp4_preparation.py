@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-import os
 from types import MappingProxyType, SimpleNamespace
 
 import cutlass.cute as cute
@@ -1210,16 +1209,11 @@ def _fused_mxfp4_env_key(query_payload, config_payload, ordinal):
     del query_payload, config_payload
     from .mxfp4 import dsa_hier_prefilter_enabled, dsa_mq_merge_split_enabled
 
-    key = (
+    return (
         dsa_hier_prefilter_enabled(),
         dsa_mq_merge_split_enabled(),
+        sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL"),
     )
-    if "B12X_DSA_INDEXER_PDL" in os.environ:
-        return (
-            *key,
-            sm120_consumer_pdl_enabled(ordinal, env_var="B12X_DSA_INDEXER_PDL"),
-        )
-    return key
 
 
 @program_cache(scope="preparation", context_key=_fused_mxfp4_env_key)

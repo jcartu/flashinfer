@@ -26,6 +26,24 @@ _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off"})
 
 
+def _normalize_cuda_ordinal(device: torch.device | int | str | None) -> int | None:
+    """Normalize a CUDA device specifier to an ordinal without importing CUTLASS."""
+    if device is None:
+        if not torch.cuda.is_available():
+            return None
+        return int(torch.cuda.current_device())
+    if isinstance(device, int) and not isinstance(device, bool):
+        return int(device) if device >= 0 else None
+    dev = torch.device(device)
+    if dev.type != "cuda":
+        return None
+    if dev.index is not None:
+        return int(dev.index)
+    if not torch.cuda.is_available():
+        return None
+    return int(torch.cuda.current_device())
+
+
 def parse_pdl_env(value: str | None) -> bool | None:
     """Parse an optional boolean environment variable for PDL toggles."""
     if value is None:
@@ -50,21 +68,22 @@ def sm120_consumer_pdl_enabled(
 ) -> bool:
     """Return whether consumer-side SM120 PDL should be enabled for ``device``.
 
-    Gated on SM120+ hardware capability (``get_sm_version(device) >= 120``) and
-    opt-in by default (``default=False``) so pipelines without producer-side
-    ``launch_dependents`` keep standard launch attributes unless explicitly
-    enabled. When an op-specific ``env_var`` is set it takes precedence over
-    the global ``B12X_SM120_CONSUMER_PDL`` toggle; when neither is set,
-    ``default`` is used on SM120+ devices. Callers MUST fold the returned
-    boolean into both the kernel specialization and its ``KernelCompileSpec`` /
-    ``@program_cache`` key because b12x compile caches do not hash raw
-    environment variables.
+    Gated on SM120+ hardware capability (``get_sm_version(ordinal) >= 120``).
+    Verified non-regressing op families opt into default-ON behavior by passing
+    ``default=True`` explicitly; unpromoted families remain opt-in
+    (``default=False``). Set ``B12X_SM120_CONSUMER_PDL=0`` to disable consumer
+    PDL globally or set an op-specific ``env_var`` (which takes precedence over
+    the global toggle). Callers MUST fold the returned boolean into both the
+    kernel specialization and its ``KernelCompileSpec`` / ``@program_cache``
+    key because b12x compile caches do not hash raw environment variables.
     """
-    if isinstance(device, torch.device) and device.type != "cuda":
+    try:
+        ordinal = _normalize_cuda_ordinal(device)
+    except (RuntimeError, TypeError, ValueError):
         return False
-    if isinstance(device, str) and not device.startswith("cuda"):
+    if ordinal is None:
         return False
-    if get_sm_version(device) < 120:
+    if get_sm_version(ordinal) < 120:
         return False
     if env_var is not None:
         specific = parse_pdl_env(os.environ.get(env_var))
