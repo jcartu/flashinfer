@@ -457,7 +457,45 @@ def test_compile_only_launches_under_fake_tensor_mode_cpu(monkeypatch):
             # Overlapping FakeTensor view MUST still raise ValueError!
             with pytest.raises(ValueError, match="overlap"):
                 with compile_only_launches():
-                    kernel.run(experts, indices, weights, experts[:2])
+                    kernel.run(experts, indices, weights, experts.narrow(0, 0, 2))
+    finally:
+        with moe_exit._LOCK:
+            moe_exit._CACHE.pop(cache_key, None)
+            moe_exit._WARMED.pop(cache_key, None)
+
+
+def test_cold_plan_compilations_does_not_poison_cache_cpu(monkeypatch):
+    from b12x._lib.compile_plan import DeferredCuTeKernel, ProgramKey, plan_compilations
+
+    prog_key = ProgramKey("cute", "2" * 64, "moe.fused_combine_residual_norm")
+    deferred = DeferredCuTeKernel(prog_key, ("cold-plan-test",))
+    materialized = object()
+    calls = {"n": 0}
+
+    def _fake_compile_cute(*_args, **_kwargs):
+        calls["n"] += 1
+        return deferred if calls["n"] == 1 else materialized
+
+    key = (False, False, 8, 2, None, str(torch.bfloat16), True, False)
+    cache_key = (0, key)
+    monkeypatch.setattr(moe_exit, "compile_cute", _fake_compile_cute)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    try:
+        with moe_exit._LOCK:
+            moe_exit._CACHE.pop(cache_key, None)
+            moe_exit._WARMED.pop(cache_key, None)
+        kernel = moe_exit.FusedMoeCombineResidualNormKernel(8, 2, norm_dtype=None)
+        with plan_compilations():
+            planned = kernel._compile(torch.device("cuda:0"), torch.bfloat16, key)
+        assert planned is deferred
+        with moe_exit._LOCK:
+            assert cache_key not in moe_exit._CACHE
+        live = kernel._compile(torch.device("cuda:0"), torch.bfloat16, key)
+        assert live is materialized
+        assert not isinstance(live, DeferredCuTeKernel)
+        with moe_exit._LOCK:
+            assert moe_exit._CACHE[cache_key] is materialized
     finally:
         with moe_exit._LOCK:
             moe_exit._CACHE.pop(cache_key, None)

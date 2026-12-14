@@ -17,7 +17,9 @@ import torch
 from cutlass import BFloat16, Float32, Float64, Int32, Int64
 
 from b12x._lib.compile_plan import (
+    DeferredCuTeKernel,
     compile_only_launches_enabled,
+    planning,
     program_keys,
     record_program,
     retain_program_carriers,
@@ -347,7 +349,7 @@ class FusedMoeCombineResidualNormKernel:
             existing = _CACHE.get(cache_key)
             if existing is not None:
                 compiled = existing
-            else:
+            elif not planning() and not isinstance(compiled, DeferredCuTeKernel):
                 _CACHE[cache_key] = compiled
             retain_program_carriers(compiled)
             return compiled
