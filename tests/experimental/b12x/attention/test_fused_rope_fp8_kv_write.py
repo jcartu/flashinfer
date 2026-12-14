@@ -1074,6 +1074,55 @@ def test_offline_sm120_compile_exec_cache_and_plan_compilations_cpu():
             assert len(b.programs) == 1
 
 
+def test_cold_plan_compilations_does_not_poison_caches_cpu():
+    from b12x._lib.compile_plan import DeferredCuTeKernel, ProgramKey
+
+    clear_fused_rope_fp8_kv_write_cache()
+    base_kw = dict(
+        num_q_heads=16,
+        num_kv_heads=4,
+        head_dim_k=128,
+        head_dim_v=128,
+        page_size=16,
+        rotary_dim=64,
+        rope_style="neox",
+        kv_dtype="float8_e4m3fn",
+        has_q_norm=True,
+        has_k_norm=True,
+        has_v_norm=False,
+        emit_q_bf16=True,
+        emit_q_fp8=True,
+        use_pdl=True,
+        device_ordinal=0,
+    )
+    prog_key = ProgramKey("cute", "3" * 64, "attention.fused_rope_fp8_kv_write")
+    deferred = DeferredCuTeKernel(prog_key, ("cold-plan-382",))
+    real_compiled = type("_Live", (), {"__b12x_programs__": (prog_key,)})()
+    calls = {"n": 0}
+
+    def _fake_compile(*_args, **_kwargs):
+        calls["n"] += 1
+        return deferred if calls["n"] == 1 else real_compiled
+
+    with (
+        mock.patch.object(mod, "_check_blackwell_capability"),
+        mock.patch.object(mod, "b12x_compile", side_effect=_fake_compile),
+        mock.patch.object(torch.cuda, "is_available", return_value=False),
+    ):
+        with plan_compilations() as plan:
+            planned = compile_fused_rope_fp8_kv_write(max_tokens=16, **base_kw)
+        assert len(plan) >= 1
+        assert mod._is_unresolved_deferred_kernel(planned._kernels[0]) is True
+        assert len(mod._EXEC_CACHE) == 0
+        assert len(mod._KERNEL_CACHE) == 0
+
+        live = compile_fused_rope_fp8_kv_write(max_tokens=16, **base_kw)
+        assert live._kernels[0] is real_compiled
+        assert mod._is_unresolved_deferred_kernel(live._kernels[0]) is False
+        assert len(mod._EXEC_CACHE) == 1
+        assert len(mod._KERNEL_CACHE) == 1
+
+
 def test_max_tokens_none_reuses_single_kernel_cache_entry_cpu():
     clear_fused_rope_fp8_kv_write_cache()
     called_max_tokens: list[int] = []

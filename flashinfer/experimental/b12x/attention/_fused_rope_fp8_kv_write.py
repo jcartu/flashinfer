@@ -68,6 +68,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compile_plan import (
     DeferredCuTeKernel,
     attach_programs,
+    planning,
     program_keys,
     record_program,
     retain_program_carriers,
@@ -695,6 +696,7 @@ class FusedRopeFp8KvWriteKernel:
         emit_v_bf16: bool = False,
         positions_i64: bool = True,
         slot_mapping_i64: bool = True,
+        fp64_norm: bool = False,
         use_pdl: bool = True,
     ):
         if (
@@ -740,6 +742,7 @@ class FusedRopeFp8KvWriteKernel:
         self.slot_mapping_i64 = _validate_bool_param(
             "slot_mapping_i64", slot_mapping_i64
         )
+        self.fp64_norm = _validate_bool_param("fp64_norm", fp64_norm)
         self.use_pdl = _validate_bool_param("use_pdl", use_pdl)
         if not self.emit_q_bf16 and not self.emit_q_fp8:
             raise ValueError("At least one of emit_q_bf16 or emit_q_fp8 must be True")
@@ -844,6 +847,43 @@ class FusedRopeFp8KvWriteKernel:
                 w_vals[2 * i] = vw0 + weight_offset
                 w_vals[2 * i + 1] = vw1 + weight_offset
         return w_vals
+
+    @cute.jit
+    def _warp_rmsnorm_f32(
+        self,
+        vals,
+        vec_elems: cutlass.Constexpr[int],
+        head_dim: cutlass.Constexpr[int],
+        eps: Float32,
+    ):
+        local_sq = Float32(0.0)
+        for i in cutlass.range_constexpr(vec_elems):
+            v = vals[i]
+            local_sq = local_sq + v * v
+        sum_sq = local_sq
+        for s in cutlass.range_constexpr(5):
+            peer = cute.arch.shuffle_sync_bfly(sum_sq, offset=Int32(1 << s))
+            sum_sq = sum_sq + peer
+        mean_sq = sum_sq * Float32(1.0 / float(head_dim)) + eps
+        inv_rms = Float32(0.0)
+        if mean_sq > Float32(0.0):
+            inv_rms = cute.math.rsqrt(mean_sq, fastmath=False)
+        out = cute.make_rmem_tensor((vec_elems,), Float32)
+        for i in cutlass.range_constexpr(vec_elems):
+            out[i] = vals[i] * inv_rms
+        return out
+
+    @cute.jit
+    def _warp_rmsnorm(
+        self,
+        vals,
+        vec_elems: cutlass.Constexpr[int],
+        head_dim: cutlass.Constexpr[int],
+        eps: Float32,
+    ):
+        if cutlass.const_expr(self.fp64_norm):
+            return self._warp_rmsnorm_f64(vals, vec_elems, head_dim, eps)
+        return self._warp_rmsnorm_f32(vals, vec_elems, head_dim, eps)
 
     @cute.jit
     def _warp_rmsnorm_f64(
@@ -1184,9 +1224,7 @@ class FusedRopeFp8KvWriteKernel:
                         vals[2 * i + 1] = f1
 
                     if cutlass.const_expr(self.has_q_norm):
-                        vals = self._warp_rmsnorm_f64(
-                            vals, self.v_k, self.head_dim_k, eps
-                        )
+                        vals = self._warp_rmsnorm(vals, self.v_k, self.head_dim_k, eps)
                         w_vals = self._load_weight_vec(
                             qw_base,
                             elem_base_k,
@@ -1265,7 +1303,7 @@ class FusedRopeFp8KvWriteKernel:
                             vals[2 * i + 1] = f1
 
                         if cutlass.const_expr(self.has_k_norm):
-                            vals = self._warp_rmsnorm_f64(
+                            vals = self._warp_rmsnorm(
                                 vals, self.v_k, self.head_dim_k, eps
                             )
                             w_vals = self._load_weight_vec(
@@ -1353,9 +1391,7 @@ class FusedRopeFp8KvWriteKernel:
                             f0, f1 = _unpack_bf16x2_to_f32x2(bf_words[i])
                             vals[2 * i] = f0
                             vals[2 * i + 1] = f1
-                        vals = self._warp_rmsnorm_f64(
-                            vals, self.v_v, self.head_dim_v, eps
-                        )
+                        vals = self._warp_rmsnorm(vals, self.v_v, self.head_dim_v, eps)
                         for i in cutlass.range_constexpr(self.words_v):
                             bf_words[i] = _pack_f32x2_to_bf16x2_exact(
                                 vals[2 * i], vals[2 * i + 1]
@@ -1426,6 +1462,7 @@ def _restore_fused_rope_fp8_kv_write_bundle(
         emit_v_bf16=bool(metadata["emit_v_bf16"]),
         positions_i64=bool(metadata["positions_i64"]),
         slot_mapping_i64=bool(metadata["slot_mapping_i64"]),
+        fp64_norm=bool(metadata.get("fp64_norm", False)),
         use_pdl=bool(metadata["use_pdl"]),
         device_ordinal=int(metadata["device_ordinal"]),
     )
@@ -1458,6 +1495,7 @@ class _FusedRopeFp8KvWriteBundle:
     emit_v_bf16: bool
     positions_i64: bool
     slot_mapping_i64: bool
+    fp64_norm: bool
     use_pdl: bool
     device_ordinal: int
 
@@ -1491,6 +1529,7 @@ class _FusedRopeFp8KvWriteBundle:
                     "emit_v_bf16": self.emit_v_bf16,
                     "positions_i64": self.positions_i64,
                     "slot_mapping_i64": self.slot_mapping_i64,
+                    "fp64_norm": self.fp64_norm,
                     "use_pdl": self.use_pdl,
                     "device_ordinal": self.device_ordinal,
                 },
@@ -1659,6 +1698,7 @@ def compile_fused_rope_fp8_kv_write(
     emit_v_bf16: bool = False,
     positions_i64: bool = True,
     slot_mapping_i64: bool = True,
+    fp64_norm: bool = False,
     use_pdl: bool = True,
     device_ordinal: int | None = None,
 ) -> _FusedRopeFp8KvWriteBundle:
@@ -1674,6 +1714,7 @@ def compile_fused_rope_fp8_kv_write(
     emit_v_bf16 = _validate_bool_param("emit_v_bf16", emit_v_bf16)
     positions_i64 = _validate_bool_param("positions_i64", positions_i64)
     slot_mapping_i64 = _validate_bool_param("slot_mapping_i64", slot_mapping_i64)
+    fp64_norm = _validate_bool_param("fp64_norm", fp64_norm)
     use_pdl = _validate_bool_param("use_pdl", use_pdl)
 
     if device_ordinal is None:
@@ -1727,6 +1768,7 @@ def compile_fused_rope_fp8_kv_write(
         emit_v_bf16=emit_v_bf16,
         positions_i64=eff_pos_i64,
         slot_mapping_i64=slot_mapping_i64,
+        fp64_norm=fp64_norm,
         use_pdl=use_pdl,
     )
 
@@ -1750,6 +1792,7 @@ def compile_fused_rope_fp8_kv_write(
         kernel.emit_v_bf16,
         kernel.positions_i64,
         kernel.slot_mapping_i64,
+        kernel.fp64_norm,
         kernel.use_pdl,
         device_ordinal,
     )
@@ -1839,6 +1882,7 @@ def compile_fused_rope_fp8_kv_write(
                     "emit_v_bf16",
                     "positions_i64",
                     "slot_mapping_i64",
+                    "fp64_norm",
                     "use_pdl",
                 ),
             )
@@ -1899,7 +1943,8 @@ def compile_fused_rope_fp8_kv_write(
                     else cuda.CUstream(0),
                     compile_spec=compile_spec,
                 )
-            _EXEC_CACHE[exec_key] = c_kernel
+            if not planning() and not _is_unresolved_deferred_kernel(c_kernel):
+                _EXEC_CACHE[exec_key] = c_kernel
 
         bundle = _FusedRopeFp8KvWriteBundle(
             _kernels=(c_kernel,),
@@ -1923,11 +1968,13 @@ def compile_fused_rope_fp8_kv_write(
             emit_v_bf16=kernel.emit_v_bf16,
             positions_i64=kernel.positions_i64,
             slot_mapping_i64=kernel.slot_mapping_i64,
+            fp64_norm=kernel.fp64_norm,
             use_pdl=kernel.use_pdl,
             device_ordinal=device_ordinal,
         )
         attach_programs(bundle, c_kernel)
-        _KERNEL_CACHE[cache_key] = bundle
+        if not planning() and not _is_unresolved_deferred_kernel(c_kernel):
+            _KERNEL_CACHE[cache_key] = bundle
         return _record_and_retain(bundle)
 
 
@@ -2043,12 +2090,14 @@ def launch_fused_rope_fp8_kv_write(
     rope_style: str = "neox",
     eps: float = 1e-6,
     weight_offset: float = 0.0,
+    fp64_norm: bool = False,
     use_pdl: bool = True,
     max_tokens: int | None = None,
     compiled: _FusedRopeFp8KvWriteBundle | None = None,
 ) -> None:
     """Launch ``FusedRopeFp8KvWriteKernel`` (inference-only) with strict validation."""
     v_norm = _validate_bool_param("v_norm", v_norm)
+    fp64_norm = _validate_bool_param("fp64_norm", fp64_norm)
     use_pdl = _validate_bool_param("use_pdl", use_pdl)
     if max_tokens is not None:
         if not _is_valid_int(max_tokens):
@@ -2489,6 +2538,7 @@ def launch_fused_rope_fp8_kv_write(
             or compiled.emit_v_bf16 != emit_v_bf16
             or compiled.positions_i64 != positions_i64
             or compiled.slot_mapping_i64 != slot_mapping_i64
+            or compiled.fp64_norm != fp64_norm
             or compiled.use_pdl != use_pdl
         ):
             raise ValueError(
@@ -2539,6 +2589,7 @@ def launch_fused_rope_fp8_kv_write(
             emit_v_bf16=emit_v_bf16,
             positions_i64=positions_i64,
             slot_mapping_i64=slot_mapping_i64,
+            fp64_norm=fp64_norm,
             use_pdl=use_pdl,
             device_ordinal=dev_ord,
         )
