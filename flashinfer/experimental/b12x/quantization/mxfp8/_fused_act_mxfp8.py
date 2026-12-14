@@ -54,6 +54,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compile_plan import (
     DeferredCuTeKernel,
     attach_programs,
+    planning,
     program_keys,
     record_program,
     retain_program_carriers,
@@ -572,7 +573,7 @@ class FusedActMxfp8Kernel:
             runtime_m,
             runtime_rows_padded,
         ).launch(
-            grid=(grid_x, 1, 1),
+            grid=(grid_x, self.num_passes, 1),
             block=(self.threads, 1, 1),
             smem=0,
             stream=stream,
@@ -598,7 +599,7 @@ class FusedActMxfp8Kernel:
             cute.arch.griddepcontrol_wait()
 
         tid, _, _ = cute.arch.thread_idx()
-        cta_row, _, _ = cute.arch.block_idx()
+        cta_row, pass_idx, _ = cute.arch.block_idx()
         grid_x, _, _ = cute.arch.grid_dim()
 
         local_tile = tid // Int32(16)
@@ -631,132 +632,129 @@ class FusedActMxfp8Kernel:
                 act_row_ptr = act_base + Int64(row) * Int64(self.intermediate_size * 2)
                 q_row_ptr = q_base + Int64(row) * Int64(self.intermediate_size)
 
-                for p in cutlass.range_constexpr(self.num_passes):
-                    tile_k = Int32(p * self.tiles_per_pass) + local_tile
-                    block_idx = tile_k * Int32(4) + k4
-                    elem_base = block_idx * Int32(32) + lane4 * Int32(8)
-                    active = block_idx < Int32(self.groups_k)
+                tile_k = Int32(pass_idx) * Int32(self.tiles_per_pass) + local_tile
+                block_idx = tile_k * Int32(4) + k4
+                elem_base = block_idx * Int32(32) + lane4 * Int32(8)
+                active = block_idx < Int32(self.groups_k)
 
-                    q_vals = cute.make_rmem_tensor((8,), Float32)
-                    local_amax = Float32(0.0)
+                q_vals = cute.make_rmem_tensor((8,), Float32)
+                local_amax = Float32(0.0)
 
-                    if active:
-                        g_addr = gate_row_ptr + Int64(elem_base) * Int64(2)
-                        g0, g1, g2, g3 = ld_global_v4_u32(g_addr)
-                        g_pair = (g0, g1, g2, g3)
+                if active:
+                    g_addr = gate_row_ptr + Int64(elem_base) * Int64(2)
+                    g0, g1, g2, g3 = ld_global_v4_u32(g_addr)
+                    g_pair = (g0, g1, g2, g3)
 
-                        y_vals = cute.make_rmem_tensor((8,), Float32)
-                        if cutlass.const_expr(self.is_gated):
-                            u_addr = up_row_ptr + Int64(elem_base) * Int64(2)
-                            u0, u1, u2, u3 = ld_global_v4_u32(u_addr)
-                            u_pair = (u0, u1, u2, u3)
-                            for i in cutlass.range_constexpr(4):
-                                vg0, vg1 = _unpack_bf16x2_to_f32x2(g_pair[i])
-                                vu0, vu1 = _unpack_bf16x2_to_f32x2(u_pair[i])
-                                y_vals[2 * i] = self._eval_act(
-                                    vg0, vu0, swiglu_limit, swiglu_alpha, swiglu_beta
-                                )
-                                y_vals[2 * i + 1] = self._eval_act(
-                                    vg1, vu1, swiglu_limit, swiglu_alpha, swiglu_beta
-                                )
-                        else:
-                            for i in cutlass.range_constexpr(4):
-                                vg0, vg1 = _unpack_bf16x2_to_f32x2(g_pair[i])
-                                y_vals[2 * i] = self._eval_act(
-                                    vg0,
-                                    Float32(0.0),
-                                    swiglu_limit,
-                                    swiglu_alpha,
-                                    swiglu_beta,
-                                )
-                                y_vals[2 * i + 1] = self._eval_act(
-                                    vg1,
-                                    Float32(0.0),
-                                    swiglu_limit,
-                                    swiglu_alpha,
-                                    swiglu_beta,
-                                )
-
-                        b0 = _pack_f32x2_to_bf16x2_exact(y_vals[0], y_vals[1])
-                        b1 = _pack_f32x2_to_bf16x2_exact(y_vals[2], y_vals[3])
-                        b2 = _pack_f32x2_to_bf16x2_exact(y_vals[4], y_vals[5])
-                        b3 = _pack_f32x2_to_bf16x2_exact(y_vals[6], y_vals[7])
-
-                        if cutlass.const_expr(self.emit_act):
-                            st_global_v4_u32(
-                                act_row_ptr + Int64(elem_base) * Int64(2),
-                                b0,
-                                b1,
-                                b2,
-                                b3,
+                    y_vals = cute.make_rmem_tensor((8,), Float32)
+                    if cutlass.const_expr(self.is_gated):
+                        u_addr = up_row_ptr + Int64(elem_base) * Int64(2)
+                        u0, u1, u2, u3 = ld_global_v4_u32(u_addr)
+                        u_pair = (u0, u1, u2, u3)
+                        for i in cutlass.range_constexpr(4):
+                            vg0, vg1 = _unpack_bf16x2_to_f32x2(g_pair[i])
+                            vu0, vu1 = _unpack_bf16x2_to_f32x2(u_pair[i])
+                            y_vals[2 * i] = self._eval_act(
+                                vg0, vu0, swiglu_limit, swiglu_alpha, swiglu_beta
+                            )
+                            y_vals[2 * i + 1] = self._eval_act(
+                                vg1, vu1, swiglu_limit, swiglu_alpha, swiglu_beta
+                            )
+                    else:
+                        for i in cutlass.range_constexpr(4):
+                            vg0, vg1 = _unpack_bf16x2_to_f32x2(g_pair[i])
+                            y_vals[2 * i] = self._eval_act(
+                                vg0,
+                                Float32(0.0),
+                                swiglu_limit,
+                                swiglu_alpha,
+                                swiglu_beta,
+                            )
+                            y_vals[2 * i + 1] = self._eval_act(
+                                vg1,
+                                Float32(0.0),
+                                swiglu_limit,
+                                swiglu_alpha,
+                                swiglu_beta,
                             )
 
-                        q_vals[0], q_vals[1] = _unpack_bf16x2_to_f32x2(b0)
-                        q_vals[2], q_vals[3] = _unpack_bf16x2_to_f32x2(b1)
-                        q_vals[4], q_vals[5] = _unpack_bf16x2_to_f32x2(b2)
-                        q_vals[6], q_vals[7] = _unpack_bf16x2_to_f32x2(b3)
+                    b0 = _pack_f32x2_to_bf16x2_exact(y_vals[0], y_vals[1])
+                    b1 = _pack_f32x2_to_bf16x2_exact(y_vals[2], y_vals[3])
+                    b2 = _pack_f32x2_to_bf16x2_exact(y_vals[4], y_vals[5])
+                    b3 = _pack_f32x2_to_bf16x2_exact(y_vals[6], y_vals[7])
 
-                        # Match b12x quantize_mxfp8_rows_cute max.f32 semantics:
-                        # finite values dominate NaN on mixed blocks; all-NaN stays NaN.
-                        local_amax = fabs_f32(q_vals[0])
-                        for i in cutlass.range_constexpr(1, 8):
-                            local_amax = fmax_f32(local_amax, fabs_f32(q_vals[i]))
-
-                    # Convergent block-32 reduction across 4 lanes (lane4=0..3).
-                    blk_amax = fmax_f32(local_amax, _shfl_xor_f32(local_amax, Int32(1)))
-                    blk_amax = fmax_f32(blk_amax, _shfl_xor_f32(blk_amax, Int32(2)))
-
-                    # Inactive K-chunk blocks default to 0x7F (UE8M0 1.0) for swizzle padding.
-                    sb = Uint32(_UE8M0_ONE)
-                    if active:
-                        eff_amax = blk_amax
-                        if min_amax > Float32(0.0):
-                            eff_amax = fmax_f32(eff_amax, min_amax)
-                        _, sb = pow2_ceil_ue8m0(
-                            eff_amax * Float32(1.0 / FLOAT8_E4M3_MAX)
+                    if cutlass.const_expr(self.emit_act):
+                        st_global_v4_u32(
+                            act_row_ptr + Int64(elem_base) * Int64(2),
+                            b0,
+                            b1,
+                            b2,
+                            b3,
                         )
-                        if eff_amax == Float32(0.0):
-                            sb = Uint32(_UE8M0_ONE)
-                        inv_s = ue8m0_to_output_scale(sb)
 
-                        s_vals = cute.make_rmem_tensor((8,), Float32)
-                        for i in cutlass.range_constexpr(8):
-                            s_vals[i] = q_vals[i] * inv_s
-                        p_lo = cvt_f32x4_to_e4m3x4(
-                            s_vals[0], s_vals[1], s_vals[2], s_vals[3]
+                    q_vals[0], q_vals[1] = _unpack_bf16x2_to_f32x2(b0)
+                    q_vals[2], q_vals[3] = _unpack_bf16x2_to_f32x2(b1)
+                    q_vals[4], q_vals[5] = _unpack_bf16x2_to_f32x2(b2)
+                    q_vals[6], q_vals[7] = _unpack_bf16x2_to_f32x2(b3)
+
+                    # Match b12x quantize_mxfp8_rows_cute max.f32 semantics:
+                    # finite values dominate NaN on mixed blocks; all-NaN stays NaN.
+                    local_amax = fabs_f32(q_vals[0])
+                    for i in cutlass.range_constexpr(1, 8):
+                        local_amax = fmax_f32(local_amax, fabs_f32(q_vals[i]))
+
+                # Convergent block-32 reduction across 4 lanes (lane4=0..3).
+                blk_amax = fmax_f32(local_amax, _shfl_xor_f32(local_amax, Int32(1)))
+                blk_amax = fmax_f32(blk_amax, _shfl_xor_f32(blk_amax, Int32(2)))
+
+                # Inactive K-chunk blocks default to 0x7F (UE8M0 1.0) for swizzle padding.
+                sb = Uint32(_UE8M0_ONE)
+                if active:
+                    eff_amax = blk_amax
+                    if min_amax > Float32(0.0):
+                        eff_amax = fmax_f32(eff_amax, min_amax)
+                    _, sb = pow2_ceil_ue8m0(eff_amax * Float32(1.0 / FLOAT8_E4M3_MAX))
+                    if eff_amax == Float32(0.0):
+                        sb = Uint32(_UE8M0_ONE)
+                    inv_s = ue8m0_to_output_scale(sb)
+
+                    s_vals = cute.make_rmem_tensor((8,), Float32)
+                    for i in cutlass.range_constexpr(8):
+                        s_vals[i] = q_vals[i] * inv_s
+                    p_lo = cvt_f32x4_to_e4m3x4(
+                        s_vals[0], s_vals[1], s_vals[2], s_vals[3]
+                    )
+                    p_hi = cvt_f32x4_to_e4m3x4(
+                        s_vals[4], s_vals[5], s_vals[6], s_vals[7]
+                    )
+                    packed64 = (Uint64(p_hi) << Uint64(32)) | Uint64(p_lo)
+                    st_global_u64(q_row_ptr + Int64(elem_base), packed64)
+
+                # Convergent 4-byte k_tile scale pack across k4=0..3 (stride 4 lanes).
+                sb_1 = _shfl_xor_u32(sb, Int32(4))
+                pair = sb | (sb_1 << Uint32(8))
+                pair_hi = _shfl_xor_u32(pair, Int32(8))
+                packed4 = pair | (pair_hi << Uint32(16))
+
+                if tile_k < Int32(self.k_tiles) and lane16 == Int32(0):
+                    if cutlass.const_expr(self.is_swizzled):
+                        row_tile = Int64(row // Int32(128))
+                        row_in_tile = row % Int32(128)
+                        lane32 = row_in_tile % Int32(32)
+                        quarter = row_in_tile // Int32(32)
+                        sf_off = (
+                            row_tile * Int64(self.k_tiles * 512)
+                            + Int64(tile_k) * Int64(512)
+                            + Int64(lane32 * Int32(16) + quarter * Int32(4))
                         )
-                        p_hi = cvt_f32x4_to_e4m3x4(
-                            s_vals[4], s_vals[5], s_vals[6], s_vals[7]
+                        st_global_u32(scale_base + sf_off, packed4)
+                    else:
+                        self._store_linear_tile_scales(
+                            scale_base, row, tile_k, pair, packed4
                         )
-                        packed64 = (Uint64(p_hi) << Uint64(32)) | Uint64(p_lo)
-                        st_global_u64(q_row_ptr + Int64(elem_base), packed64)
-
-                    # Convergent 4-byte k_tile scale pack across k4=0..3 (stride 4 lanes).
-                    sb_1 = _shfl_xor_u32(sb, Int32(4))
-                    pair = sb | (sb_1 << Uint32(8))
-                    pair_hi = _shfl_xor_u32(pair, Int32(8))
-                    packed4 = pair | (pair_hi << Uint32(16))
-
-                    if tile_k < Int32(self.k_tiles) and lane16 == Int32(0):
-                        if cutlass.const_expr(self.is_swizzled):
-                            row_tile = Int64(row // Int32(128))
-                            row_in_tile = row % Int32(128)
-                            lane32 = row_in_tile % Int32(32)
-                            quarter = row_in_tile // Int32(32)
-                            sf_off = (
-                                row_tile * Int64(self.k_tiles * 512)
-                                + Int64(tile_k) * Int64(512)
-                                + Int64(lane32 * Int32(16) + quarter * Int32(4))
-                            )
-                            st_global_u32(scale_base + sf_off, packed4)
-                        else:
-                            self._store_linear_tile_scales(
-                                scale_base, row, tile_k, pair, packed4
-                            )
-                        if cutlass.const_expr(self.emit_scale_rows):
-                            self._store_linear_tile_scales(
-                                scale_rows_base, row, tile_k, pair, packed4
-                            )
+                    if cutlass.const_expr(self.emit_scale_rows):
+                        self._store_linear_tile_scales(
+                            scale_rows_base, row, tile_k, pair, packed4
+                        )
             else:
                 # Padded scale rows [runtime_m, align_up(runtime_m, 128)) -> 0x7F (UE8M0 1.0).
                 if cutlass.const_expr(self.is_swizzled):
@@ -769,8 +767,12 @@ class FusedActMxfp8Kernel:
                         + row_tile * Int64(self.k_tiles * 512)
                         + Int64(lane32 * Int32(16) + quarter * Int32(4))
                     )
-                    g = tid
-                    while g < Int32(self.k_tiles):
+                    g_start = Int32(pass_idx) * Int32(self.tiles_per_pass)
+                    g_end = g_start + Int32(self.tiles_per_pass)
+                    if g_end > Int32(self.k_tiles):
+                        g_end = Int32(self.k_tiles)
+                    g = g_start + tid
+                    while g < g_end:
                         st_global_u32(
                             tile_base + Int64(g) * Int64(512), Uint32(_UE8M0_ONE_X4)
                         )
@@ -1005,7 +1007,7 @@ def compile_fused_act_mxfp8(
             )
             compile_spec = KernelCompileSpec.from_key(
                 "quantization.fused_act_mxfp8",
-                2,
+                3,
                 spec_key,
                 labels=(
                     "intermediate_size",
@@ -1055,7 +1057,8 @@ def compile_fused_act_mxfp8(
                     else cuda.CUstream(0),
                     compile_spec=compile_spec,
                 )
-            _EXEC_CACHE[exec_key] = c_kernel
+            if not planning() and not _is_unresolved_deferred_kernel(c_kernel):
+                _EXEC_CACHE[exec_key] = c_kernel
 
         bundle = _FusedActMxfp8Bundle(
             _kernels=(c_kernel,),
@@ -1071,7 +1074,8 @@ def compile_fused_act_mxfp8(
             device_ordinal=device_ordinal,
         )
         attach_programs(bundle, c_kernel)
-        _KERNEL_CACHE[cache_key] = bundle
+        if not planning() and not _is_unresolved_deferred_kernel(c_kernel):
+            _KERNEL_CACHE[cache_key] = bundle
         return _record_and_retain(bundle)
 
 
