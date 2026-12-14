@@ -1,7 +1,9 @@
 """Offline SM120 work budget for the dual-cache sparse MLA verifier."""
 
 import cutlass.cute as cute
+import torch
 from cutlass import BFloat16, Float32, Int32, Int64, Uint8
+from cutlass.base_dsl.compiler import CompilerDiagnosticError
 from cutlass.cute.runtime import make_fake_stream, make_fake_tensor
 
 from b12x.attention._shared.mla.bitmask_verify import BitmaskUnionVerifyMLAKernel
@@ -44,30 +46,41 @@ def test_mixed_masks_share_verify_mma_loops(tmp_path):
             tensor(Int32, 1),
         )
 
-    cute.compile(
-        kernel,
-        tensor(BFloat16, 3, 16),
-        *cache(),
-        *cache(),
-        tensor(Int32, 2),
-        tensor(Float32, 1),
-        tensor(Int32, 1),
-        tensor(BFloat16, 3, 16),
-        tensor(Float32, 2),
-        tensor(BFloat16, 4, 16),
-        tensor(Float32, 3),
-        Float32(0.0625),
-        Int64(64 * 528),
-        Int64(64 * 288),
-        Int32(1024),
-        Int32(4096),
-        Int32(128),
-        Int64(128),
-        Int32(4),
-        make_fake_stream(),
-        options=f"--gpu-arch=sm_120a --keep-ptx --dump-dir={tmp_path}",
-        no_jit_engine=True,
-    )
+    try:
+        cute.compile(
+            kernel,
+            tensor(BFloat16, 3, 16),
+            *cache(),
+            *cache(),
+            tensor(Int32, 2),
+            tensor(Float32, 1),
+            tensor(Int32, 1),
+            tensor(BFloat16, 3, 16),
+            tensor(Float32, 2),
+            tensor(BFloat16, 4, 16),
+            tensor(Float32, 3),
+            Float32(0.0625),
+            Int64(64 * 528),
+            Int64(64 * 288),
+            Int32(1024),
+            Int32(4096),
+            Int32(128),
+            Int64(128),
+            Int32(4),
+            make_fake_stream(),
+            options=f"--gpu-arch=sm_120a --keep-ptx --dump-dir={tmp_path}",
+            no_jit_engine=True,
+        )
+    except CompilerDiagnosticError as exc:
+        # CPU-only CI bundles cu12 ptxas, which rejects CUDA 13 SM120 FP8 cvt
+        # instructions after --keep-ptx has already written the lowered PTX.
+        if (
+            torch.cuda.is_available()
+            or exc.backend != "ptxas"
+            or "Unexpected instruction types specified for 'cvt'" not in exc.ptxas_error
+            or not list(tmp_path.glob("*.ptx"))
+        ):
+            raise
     (path,) = tmp_path.glob("*.ptx")
     ptx = path.read_text()
     assert "cp.async.bulk" in ptx and "st.global" in ptx
