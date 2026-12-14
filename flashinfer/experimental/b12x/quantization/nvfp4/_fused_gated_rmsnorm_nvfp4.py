@@ -66,6 +66,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compile_plan import (
     DeferredCuTeKernel,
     attach_programs,
+    planning,
     program_keys,
     record_program,
     retain_program_carriers,
@@ -705,6 +706,7 @@ class FusedGatedRmsNormNvfp4Kernel:
         dynamic_global_scale: bool = False,
         per_row_global_scale: bool = False,
         has_live_rows: bool = False,
+        fp64_norm: bool = False,
         fast_math: bool = False,
         use_pdl: bool = True,
     ):
@@ -759,8 +761,11 @@ class FusedGatedRmsNormNvfp4Kernel:
         self.dynamic_global_scale = bool(dynamic_global_scale)
         self.per_row_global_scale = bool(per_row_global_scale)
         self.has_live_rows = bool(has_live_rows)
+        self.fp64_norm = bool(fp64_norm)
         self.fast_math = bool(fast_math)
         self.use_pdl = bool(use_pdl)
+        self.split_k_grid = (not self.dynamic_global_scale) and (self.num_passes > 1)
+        self.grid_y = self.num_passes if self.split_k_grid else 1
 
         # Static global_scale uses 0 B SMEM. Dynamic global_scale uses 80 B SMEM
         # when total_k <= 4096 (num_passes == 1, register-resident) and stages
@@ -908,7 +913,7 @@ class FusedGatedRmsNormNvfp4Kernel:
             runtime_m,
             runtime_rows_padded,
         ).launch(
-            grid=(runtime_grid_ctas, 1, 1),
+            grid=(runtime_grid_ctas, self.grid_y, 1),
             block=(self.threads, 1, 1),
             smem=self.smem_bytes(),
             stream=stream,
@@ -937,7 +942,7 @@ class FusedGatedRmsNormNvfp4Kernel:
             cute.arch.griddepcontrol_wait()
 
         tid, _, _ = cute.arch.thread_idx()
-        cta_row, _, _ = cute.arch.block_idx()
+        cta_row, pass_y, _ = cute.arch.block_idx()
         grid_x, _, _ = cute.arch.grid_dim()
 
         warp_id = tid // Int32(32)
@@ -1013,8 +1018,11 @@ class FusedGatedRmsNormNvfp4Kernel:
                     thread_row_amax = Float32(0.0)
                     thread_row_bad = Uint32(0)
 
-                    for p in cutlass.range_constexpr(self.num_passes):
-                        head_idx = Int32(p * self.heads_per_pass) + local_head
+                    for p in cutlass.range_constexpr(
+                        1 if self.split_k_grid else self.num_passes
+                    ):
+                        eff_p = Int32(pass_y) if self.split_k_grid else Int32(p)
+                        head_idx = eff_p * Int32(self.heads_per_pass) + local_head
                         active = head_idx < Int32(self.num_heads)
                         elem_base = head_idx * Int32(self.head_dim) + elem_in_head
                         block_idx = elem_base // Int32(16)
@@ -1084,47 +1092,110 @@ class FusedGatedRmsNormNvfp4Kernel:
                                 if cutlass.const_expr(not self.norm_before_gate):
                                     h_vals[i] = h_vals[i] * g_vals[i]
 
-                        # Exact FP64 per-head sum-of-squares (warp-local, convergent).
-                        local_sum_sq = Float64(0.0)
-                        if active:
-                            for i in cutlass.range_constexpr(16):
-                                local_sum_sq = _f64_fma_f32_sq_ptx(
-                                    h_vals[i], local_sum_sq
+                        # Per-head sum-of-squares (FP32 default for SM120 throughput, optional FP64).
+                        head_sum_sq = Float64(0.0)
+                        head_sum_sq_f32 = Float32(0.0)
+                        if cutlass.const_expr(self.fp64_norm):
+                            local_sum_sq = Float64(0.0)
+                            if active:
+                                for i in cutlass.range_constexpr(16):
+                                    local_sum_sq = _f64_fma_f32_sq_ptx(
+                                        h_vals[i], local_sum_sq
+                                    )
+                            head_sum_sq = local_sum_sq
+                            if cutlass.const_expr(self.threads_per_head >= 2):
+                                head_sum_sq = _f64_add_ptx(
+                                    head_sum_sq, _shfl_xor_f64(head_sum_sq, Int32(1))
                                 )
-
-                        head_sum_sq = local_sum_sq
-                        if cutlass.const_expr(self.threads_per_head >= 2):
-                            head_sum_sq = _f64_add_ptx(
-                                head_sum_sq, _shfl_xor_f64(head_sum_sq, Int32(1))
-                            )
-                        if cutlass.const_expr(self.threads_per_head >= 4):
-                            head_sum_sq = _f64_add_ptx(
-                                head_sum_sq, _shfl_xor_f64(head_sum_sq, Int32(2))
-                            )
-                        if cutlass.const_expr(self.threads_per_head >= 8):
-                            head_sum_sq = _f64_add_ptx(
-                                head_sum_sq, _shfl_xor_f64(head_sum_sq, Int32(4))
-                            )
-                        if cutlass.const_expr(self.threads_per_head >= 16):
-                            head_sum_sq = _f64_add_ptx(
-                                head_sum_sq, _shfl_xor_f64(head_sum_sq, Int32(8))
-                            )
-                        if cutlass.const_expr(self.threads_per_head >= 32):
-                            head_sum_sq = _f64_add_ptx(
-                                head_sum_sq, _shfl_xor_f64(head_sum_sq, Int32(16))
-                            )
+                            if cutlass.const_expr(self.threads_per_head >= 4):
+                                head_sum_sq = _f64_add_ptx(
+                                    head_sum_sq, _shfl_xor_f64(head_sum_sq, Int32(2))
+                                )
+                            if cutlass.const_expr(self.threads_per_head >= 8):
+                                head_sum_sq = _f64_add_ptx(
+                                    head_sum_sq, _shfl_xor_f64(head_sum_sq, Int32(4))
+                                )
+                            if cutlass.const_expr(self.threads_per_head >= 16):
+                                head_sum_sq = _f64_add_ptx(
+                                    head_sum_sq, _shfl_xor_f64(head_sum_sq, Int32(8))
+                                )
+                            if cutlass.const_expr(self.threads_per_head >= 32):
+                                head_sum_sq = _f64_add_ptx(
+                                    head_sum_sq, _shfl_xor_f64(head_sum_sq, Int32(16))
+                                )
+                        else:
+                            local_sum_sq_f32 = Float32(0.0)
+                            if active:
+                                for i in cutlass.range_constexpr(16):
+                                    hv = h_vals[i]
+                                    local_sum_sq_f32 = local_sum_sq_f32 + hv * hv
+                            head_sum_sq_f32 = local_sum_sq_f32
+                            if cutlass.const_expr(self.threads_per_head >= 2):
+                                head_sum_sq_f32 = (
+                                    head_sum_sq_f32
+                                    + cute.arch.shuffle_sync_bfly(
+                                        head_sum_sq_f32, offset=Int32(1)
+                                    )
+                                )
+                            if cutlass.const_expr(self.threads_per_head >= 4):
+                                head_sum_sq_f32 = (
+                                    head_sum_sq_f32
+                                    + cute.arch.shuffle_sync_bfly(
+                                        head_sum_sq_f32, offset=Int32(2)
+                                    )
+                                )
+                            if cutlass.const_expr(self.threads_per_head >= 8):
+                                head_sum_sq_f32 = (
+                                    head_sum_sq_f32
+                                    + cute.arch.shuffle_sync_bfly(
+                                        head_sum_sq_f32, offset=Int32(4)
+                                    )
+                                )
+                            if cutlass.const_expr(self.threads_per_head >= 16):
+                                head_sum_sq_f32 = (
+                                    head_sum_sq_f32
+                                    + cute.arch.shuffle_sync_bfly(
+                                        head_sum_sq_f32, offset=Int32(8)
+                                    )
+                                )
+                            if cutlass.const_expr(self.threads_per_head >= 32):
+                                head_sum_sq_f32 = (
+                                    head_sum_sq_f32
+                                    + cute.arch.shuffle_sync_bfly(
+                                        head_sum_sq_f32, offset=Int32(16)
+                                    )
+                                )
 
                         q_vals = cute.make_rmem_tensor((16,), Float32)
                         block_amax = Float32(0.0)
                         block_bad = Uint32(0)
 
                         if active:
-                            inv_rms_f64 = _inv_rms_from_sum_sq_f64_ptx(
-                                head_sum_sq, Float32(self.head_dim), eps
-                            )
+                            inv_rms_f64 = Float64(0.0)
+                            inv_rms_f32 = Float32(0.0)
+                            if cutlass.const_expr(self.fp64_norm):
+                                inv_rms_f64 = _inv_rms_from_sum_sq_f64_ptx(
+                                    head_sum_sq, Float32(self.head_dim), eps
+                                )
+                            else:
+                                mean_sq_f32 = (
+                                    head_sum_sq_f32
+                                    * Float32(1.0 / float(self.head_dim))
+                                    + eps
+                                )
+                                inv_rms_f32 = Float32(0.0)
+                                if mean_sq_f32 > Float32(0.0):
+                                    inv_rms_f32 = cute.math.rsqrt(
+                                        mean_sq_f32,
+                                        fastmath=False,
+                                    )
                             y_vals = cute.make_rmem_tensor((16,), Float32)
                             for i in cutlass.range_constexpr(16):
-                                normed = _mul_f32_f64_to_f32_ptx(h_vals[i], inv_rms_f64)
+                                normed = (
+                                    _mul_f32_f64_to_f32_ptx(h_vals[i], inv_rms_f64)
+                                    if cutlass.const_expr(self.fp64_norm)
+                                    else h_vals[i] * inv_rms_f32
+                                )
                                 weighted = self._apply_weight_f32(normed, w_vals[i])
                                 if cutlass.const_expr(self.norm_before_gate):
                                     y_vals[i] = weighted * g_vals[i]
@@ -1340,8 +1411,11 @@ class FusedGatedRmsNormNvfp4Kernel:
                             st_global_f32(
                                 gs_out_base + Int64(row) * Int64(4), Float32(1.0)
                             )
-                    for p in cutlass.range_constexpr(self.num_passes):
-                        head_idx = Int32(p * self.heads_per_pass) + local_head
+                    for p in cutlass.range_constexpr(
+                        1 if self.split_k_grid else self.num_passes
+                    ):
+                        eff_p = Int32(pass_y) if self.split_k_grid else Int32(p)
+                        head_idx = eff_p * Int32(self.heads_per_pass) + local_head
                         active = head_idx < Int32(self.num_heads)
                         if active:
                             elem_base = head_idx * Int32(self.head_dim) + elem_in_head
@@ -1410,6 +1484,7 @@ def _restore_fused_gated_rmsnorm_nvfp4_bundle(
         dynamic_global_scale=bool(metadata["dynamic_global_scale"]),
         per_row_global_scale=bool(metadata["per_row_global_scale"]),
         has_live_rows=bool(metadata["has_live_rows"]),
+        fp64_norm=bool(metadata.get("fp64_norm", False)),
         fast_math=bool(metadata["fast_math"]),
         use_pdl=bool(metadata["use_pdl"]),
         device_ordinal=int(metadata["device_ordinal"]),
@@ -1441,6 +1516,7 @@ class _FusedGatedRmsNormNvfp4Bundle:
     fast_math: bool
     use_pdl: bool
     device_ordinal: int
+    fp64_norm: bool = False
 
     @property
     def programs(self) -> tuple[object, ...]:
@@ -1467,6 +1543,7 @@ class _FusedGatedRmsNormNvfp4Bundle:
                     "dynamic_global_scale": self.dynamic_global_scale,
                     "per_row_global_scale": self.per_row_global_scale,
                     "has_live_rows": self.has_live_rows,
+                    "fp64_norm": self.fp64_norm,
                     "fast_math": self.fast_math,
                     "use_pdl": self.use_pdl,
                     "device_ordinal": self.device_ordinal,
@@ -1547,6 +1624,7 @@ def compile_fused_gated_rmsnorm_nvfp4(
     dynamic_global_scale: bool = False,
     per_row_global_scale: bool = False,
     has_live_rows: bool = False,
+    fp64_norm: bool = False,
     fast_math: bool = False,
     use_pdl: bool = True,
     device_ordinal: int | None = None,
@@ -1598,6 +1676,7 @@ def compile_fused_gated_rmsnorm_nvfp4(
         dynamic_global_scale=dynamic_global_scale,
         per_row_global_scale=per_row_global_scale,
         has_live_rows=has_live_rows,
+        fp64_norm=fp64_norm,
         fast_math=fast_math,
         use_pdl=use_pdl,
     )
@@ -1617,6 +1696,7 @@ def compile_fused_gated_rmsnorm_nvfp4(
         bool(dynamic_global_scale),
         bool(per_row_global_scale),
         bool(has_live_rows),
+        bool(fp64_norm),
         bool(fast_math),
         bool(use_pdl),
         device_ordinal,
@@ -1670,6 +1750,7 @@ def compile_fused_gated_rmsnorm_nvfp4(
                 kernel.dynamic_global_scale,
                 kernel.per_row_global_scale,
                 kernel.has_live_rows,
+                kernel.fp64_norm,
                 kernel.fast_math,
                 kernel.use_pdl,
             )
@@ -1692,6 +1773,7 @@ def compile_fused_gated_rmsnorm_nvfp4(
                     "dynamic_global_scale",
                     "per_row_global_scale",
                     "has_live_rows",
+                    "fp64_norm",
                     "fast_math",
                     "use_pdl",
                 ),
@@ -1725,7 +1807,8 @@ def compile_fused_gated_rmsnorm_nvfp4(
                     else cuda.CUstream(0),
                     compile_spec=compile_spec,
                 )
-            _EXEC_CACHE[exec_key] = c_kernel
+            if not planning() and not _is_unresolved_deferred_kernel(c_kernel):
+                _EXEC_CACHE[exec_key] = c_kernel
 
         bundle = _FusedGatedRmsNormNvfp4Bundle(
             _kernels=(c_kernel,),
@@ -1744,12 +1827,14 @@ def compile_fused_gated_rmsnorm_nvfp4(
             dynamic_global_scale=kernel.dynamic_global_scale,
             per_row_global_scale=kernel.per_row_global_scale,
             has_live_rows=kernel.has_live_rows,
+            fp64_norm=kernel.fp64_norm,
             fast_math=kernel.fast_math,
             use_pdl=kernel.use_pdl,
             device_ordinal=device_ordinal,
         )
         attach_programs(bundle, c_kernel)
-        _KERNEL_CACHE[cache_key] = bundle
+        if not planning() and not _is_unresolved_deferred_kernel(c_kernel):
+            _KERNEL_CACHE[cache_key] = bundle
         return _record_and_retain(bundle)
 
 
@@ -1883,6 +1968,7 @@ def launch_fused_gated_rmsnorm_nvfp4(
     bf16_weight: bool = False,
     weight_offset: float = 0.0,
     scale_layout: str = "swizzled_128x4",
+    fp64_norm: bool = False,
     fast_math: bool = False,
     use_pdl: bool = True,
     max_m: int | None = None,
@@ -2135,6 +2221,7 @@ def launch_fused_gated_rmsnorm_nvfp4(
             or compiled.dynamic_global_scale != dynamic_gs
             or compiled.per_row_global_scale != per_row_gs
             or compiled.has_live_rows != has_live
+            or compiled.fp64_norm != bool(fp64_norm)
             or compiled.fast_math != bool(fast_math)
             or compiled.use_pdl != bool(use_pdl)
         ):
@@ -2182,6 +2269,7 @@ def launch_fused_gated_rmsnorm_nvfp4(
             dynamic_global_scale=dynamic_gs,
             per_row_global_scale=per_row_gs,
             has_live_rows=has_live,
+            fp64_norm=fp64_norm,
             fast_math=fast_math,
             use_pdl=use_pdl,
             device_ordinal=dev_ord,
