@@ -10,6 +10,7 @@ Usage:
     mpirun -np 4 pytest tests/comm/test_allreduce_fusion_moe_unified_api.py -v
 """
 
+import ctypes
 import multiprocessing as mp
 import socket
 from typing import Any
@@ -21,6 +22,7 @@ import torch.distributed as dist
 
 from flashinfer.comm import (
     AllReduceFusionPattern,
+    CudaRTLibrary,
     MNNVLAllReduceFusionWorkspace,
     TRTLLMAllReduceFusionWorkspace,
     allreduce_fusion,
@@ -326,6 +328,75 @@ def test_moe_finalize_allreduce_unified_api(
             weight_bias,
         ),
     )
+
+
+def _check_sparse_finalize(workspace, device, dtype, runtime):
+    rank, size = workspace.rank, workspace.world_size
+    cols = torch.arange(HIDDEN_SIZE, device=device) % 23
+    gamma = torch.ones(HIDDEN_SIZE, dtype=dtype, device=device)
+    # Revisit each Lamport bank with different senders. 17 rows fill the bank;
+    # the shared expert makes even ranks with no local route contribute.
+    for step, rows in enumerate((16, 17, 1, 16, 16, 8, 16)):
+        owners = (torch.arange(rows, device=device) + step) % size
+        indices = torch.full((rows, 2), -1, device=device, dtype=torch.int32)
+        indices[:, 1] = (owners == rank).int() - 1
+        fc2 = (cols + rank + step + 1).to(dtype)[None, :]
+        residual = torch.full((rows, HIDDEN_SIZE), -0.5, device=device, dtype=dtype)
+        shared = torch.ones_like(residual) if step == 3 else None
+        pre = torch.empty_like(residual)
+        norm = allreduce_fusion(
+            input=fc2,
+            workspace=workspace,
+            pattern=AllReduceFusionPattern.kMoEFinalizeARResidualRMSNorm,
+            launch_with_pdl=bool(step % 2),
+            residual_in=residual,
+            residual_out=pre,
+            rms_gamma=gamma,
+            expanded_idx_to_permuted_idx=indices,
+            shared_expert_output=shared,
+        )
+        expected = cols + owners[:, None] + step + 0.5
+        if shared is not None:
+            expected += size
+        torch.testing.assert_close(pre.float(), expected, atol=0, rtol=0)
+        torch.testing.assert_close(norm, _rms_norm(expected, gamma).to(dtype))
+        if step == 0:
+            # A fresh bank starts entirely at negative zero. Bound the actual
+            # footprint by one real row and one pack per absent sender per token.
+            nbytes = workspace.metadata["lamport_comm_size"]
+            bank = torch.empty(nbytes // 2, dtype=torch.int16, device="cpu")
+            runtime.cudaMemcpy(
+                ctypes.c_void_p(bank.data_ptr()),
+                ctypes.c_void_p(workspace.ipc_handles[2][rank]),
+                nbytes,
+            )
+            written = torch.count_nonzero(bank != -32768).item()
+            assert written <= rows * (HIDDEN_SIZE + (size - 1) * 8)
+
+
+def _run_sparse_finalize(world_size, rank, dtype, port):
+    device = torch.device("cuda", rank)
+    torch.cuda.set_device(device)
+    dist.init_process_group(
+        backend="nccl",
+        init_method=f"tcp://localhost:{port}",
+        world_size=world_size,
+        rank=rank,
+    )
+    workspace = TRTLLMAllReduceFusionWorkspace(world_size, rank, 17, HIDDEN_SIZE, dtype)
+    try:
+        _check_sparse_finalize(workspace, device, dtype, CudaRTLibrary())
+        dist.barrier()
+    finally:
+        workspace.destroy()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_sparse_finalize_lamport(dtype):
+    if torch.cuda.device_count() < 4 or torch.cuda.get_device_capability()[0] < 9:
+        pytest.skip("Requires four GPUs with cluster support")
+    multi_process_parallel(4, dtype, _run_sparse_finalize)
 
 
 def test_moe_finalize_allreduce_unified_api_cake() -> None:

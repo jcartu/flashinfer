@@ -721,7 +721,7 @@ struct LamportComm {
     flag_ptr = &reinterpret_cast<int*>(workspace[NRanks * 3])[2];
     clear_ptr = &reinterpret_cast<int*>(workspace[NRanks * 3])[4];
     flag_value = *flag_ptr;
-    int comm_size = reinterpret_cast<int*>(workspace[NRanks * 3])[3];
+    comm_size = reinterpret_cast<int*>(workspace[NRanks * 3])[3];
     clear_size = *clear_ptr;
     int data_offset = flag_value % 3;
     int clear_offset = (flag_value + 2) % 3;
@@ -751,6 +751,8 @@ struct LamportComm {
   int* clear_ptr;
   uint8_t* data_bufs[NRanks];
   uint8_t* clear_buf;
+  // Widen the 32-bit control word for bank offsets and capacity checks.
+  int64_t comm_size;
   int clear_size;
   int flag_value;
 };
@@ -1285,6 +1287,15 @@ __global__ void moefinalize_allreduce_fusion_kernel_oneshot_lamport(
   LamportComm<NRanks> comm(params.workspace, params.rank);
   int clear_access = comm.clear_size / VEC_SIZE;
 
+  // At TP4, use spare space in this epoch for one repeat vector per sender and row.
+  // Admission depends only on the common shape and stride, never on local routing.
+  int const repeat_base = NRanks * tot_access;
+  int64_t const bytes_with_repeats =
+      (static_cast<int64_t>(tot_access) + num_token) * NRanks * details::kBytesPerAccess;
+  // Only exact warp rows give every polling lane the same row ID as its producer.
+  bool const allow_repeat = NRanks == 4 && params.hidden_dim % (32 * VEC_SIZE) == 0 &&
+                            bytes_with_repeats <= comm.comm_size;
+
   // * MoE related
   int threadid_in_cluster = cluster.thread_rank();
   // Start Offset within one token's hidden_size of element
@@ -1307,12 +1318,14 @@ __global__ void moefinalize_allreduce_fusion_kernel_oneshot_lamport(
     // * MoE finalize
     vec_t<T, VEC_SIZE> accumulator;
     accumulator.fill(0.f);
+    bool repeat = allow_repeat && !params.shared_expert_output;
 
     for (int k = 0; k < top_k; k++) {
       int const expanded_idx = token_id * top_k + k;
       int32_t const permuted_idx = params.expanded_idx_to_permuted_idx[expanded_idx];
 
       if (permuted_idx == -1) continue;
+      repeat = false;
 
       int thread_offset_across_token =
           permuted_idx * params.hidden_dim + thread_offset_within_token;
@@ -1352,15 +1365,19 @@ __global__ void moefinalize_allreduce_fusion_kernel_oneshot_lamport(
       accumulator = vec_add<T, VEC_SIZE>(accumulator, shared_expert_output);
     }
 
-    // * AR Store
+    // No routed or shared expert: every pack has the same scaled value. Publish
+    // the actual pack once, rather than assuming that scaling zero gives zero.
     int idx = token_id * params.hidden_dim / VEC_SIZE + access_id_in_token;
+    int slot = params.rank * tot_access + idx;
+    if (repeat) {
+      if (access_id_in_token != 0) continue;
+      slot = repeat_base + params.rank * num_token + token_id;
+    }
     remove_neg_zero<T, VEC_SIZE>(accumulator);
 
 #pragma unroll
     for (int r = 0; r < NRanks; ++r) {
-      // STG.128 to remote rank
-      int offset = (params.rank * tot_access + idx) * VEC_SIZE;
-      accumulator.store_global_volatile(reinterpret_cast<T*>(comm.data_bufs[r]) + offset);
+      accumulator.store_global_volatile(reinterpret_cast<T*>(comm.data_bufs[r]) + slot * VEC_SIZE);
     }
   }
 
@@ -1370,21 +1387,42 @@ __global__ void moefinalize_allreduce_fusion_kernel_oneshot_lamport(
   }
 
   // * AR Load + Fusion
+  auto* inbox = reinterpret_cast<T*>(comm.data_bufs[params.rank]);
   for (int idx = access_id, tidx = token_id; idx < tot_access;
        idx += access_stride, tidx += token_stride) {
     // * AR Load
     vec_t<T, VEC_SIZE> vals[NRanks];
     bool done = false;
-    while (!done) {
-      done = true;
+    if (allow_repeat) {
+      // Each sender fills one of two slots. Both stay immutable until the next call.
+      unsigned ready = 0;
+      while (!done) {
+        done = true;
 #pragma unroll
-      for (int r = 0; r < NRanks; ++r) {
-        // LDG.128 from local rank
-        vals[r].load_global_volatile(reinterpret_cast<T*>(comm.data_bufs[params.rank]) +
-                                     (r * tot_access + idx) * VEC_SIZE);
-        done &= !has_neg_zero<T, VEC_SIZE>(vals[r]);
+        for (int r = 0; r < NRanks; ++r) {
+          if (ready & (1u << r)) continue;
+          vals[r].load_global_volatile(inbox + (r * tot_access + idx) * VEC_SIZE);
+          bool pending = has_neg_zero<T, VEC_SIZE>(vals[r]);
+          if (pending) {
+            vals[r].load_global_volatile(inbox + (repeat_base + r * num_token + tidx) * VEC_SIZE);
+            pending = has_neg_zero<T, VEC_SIZE>(vals[r]);
+          }
+          if (!pending) ready |= 1u << r;
+          done &= !pending;
+        }
+      }
+    } else {
+      // Keep full-row loads independent so all ranks can be polled together.
+      while (!done) {
+        done = true;
+#pragma unroll
+        for (int r = 0; r < NRanks; ++r) {
+          vals[r].load_global_volatile(inbox + (r * tot_access + idx) * VEC_SIZE);
+          done &= !has_neg_zero<T, VEC_SIZE>(vals[r]);
+        }
       }
     }
+
     vec_t<T, VEC_SIZE> sum_val = vals[0];
 #pragma unroll
     for (int r = 1; r < NRanks; ++r) {
@@ -1395,7 +1433,8 @@ __global__ void moefinalize_allreduce_fusion_kernel_oneshot_lamport(
     fused_op<false, ResidualOut, NormOut, QuantOut, T, VEC_SIZE>(sum_val, idx, tidx,
                                                                  access_id_in_token, params);
   }
-  comm.update(params.size * NRanks);
+  // Clear both alternatives on reuse, including rows whose sender changed format.
+  comm.update((params.size + (allow_repeat ? num_token * VEC_SIZE : 0)) * NRanks);
   cudaTriggerProgrammaticLaunchCompletion();
 #endif
 }
