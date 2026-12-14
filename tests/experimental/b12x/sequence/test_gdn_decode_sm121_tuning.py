@@ -1,4 +1,4 @@
-"""SM121 default selection, contract reachability, and GPU parity for GDN decode."""
+"""SM12x default selection, contract reachability, and GPU parity for GDN decode."""
 
 from __future__ import annotations
 
@@ -135,12 +135,14 @@ def test_sm121_boundary_and_non_target_queries_keep_block_v32(query: GdnQuery):
 
 
 @pytest.mark.parametrize("device", (_SM120, _SM103, None))
-@pytest.mark.parametrize("heads", (4, 16, 32, 64, 128))
+@pytest.mark.parametrize(
+    "heads,max_seqs", [(4, 4), (16, 2), (16, 4), (32, 4), (64, 4), (128, 4)]
+)
 @pytest.mark.parametrize("columns", (1, 2))
 def test_non_sm121_devices_keep_block_v32_and_preserve_choices(
-    device: DeviceIdentity | None, heads: int, columns: int
+    device: DeviceIdentity | None, heads: int, max_seqs: int, columns: int
 ):
-    query = _kda_query(heads=heads, max_seqs=4, columns=columns)
+    query = _kda_query(heads=heads, max_seqs=max_seqs, columns=columns)
     cfg = TUNING.default_config(query, device)
     assert cfg == GdnConfig(backend="cutedsl", recurrent_block_v=32)
     choices = {config for _, config in TUNING.choices(query, device)}
@@ -253,7 +255,7 @@ def _make_recovery_case(
     result = session.prepare(
         (
             plan.request(
-                name=f"sm121-kda-{heads}-{max_seqs}-{columns}",
+                name=f"kda-recovery-{heads}-{max_seqs}-{columns}",
                 prepare_call=prepare_call,
             ),
         )
@@ -267,7 +269,7 @@ def _make_recovery_case(
     dst_idx = torch.arange(
         max_seqs * columns, max_seqs * (columns + 1), dtype=torch.int32, device=device
     )
-    args["recurrent_state"][dst_idx].fill_(float("nan"))
+    args["recurrent_state"][dst_idx] = float("nan")
     commit_binding = gdn.bind_kda_commit(
         plan,
         scratch=scratch,
@@ -304,15 +306,19 @@ def _make_recovery_case(
     return session, result, state, binding, commit_binding, args, src_idx, dst_idx
 
 
-@pytest.mark.parametrize("heads", (16, 32, 64))
+@pytest.mark.parametrize("heads,max_seqs", [(16, 2), (16, 4), (32, 4), (64, 4)])
 @pytest.mark.parametrize("columns", (1, 2))
-def test_default_kda_recovery_selection_and_cudagraph_parity(heads: int, columns: int):
+def test_default_kda_recovery_selection_and_cudagraph_parity(
+    heads: int, max_seqs: int, columns: int
+):
     require_b12x()
     device = torch.device("cuda", torch.cuda.current_device())
-    expected_block_v = 16 if torch.cuda.get_device_capability(device) == (12, 1) else 32
+    # Compare distinct kernels on both architectures, including the 128 CTA grid.
+    sm121 = torch.cuda.get_device_capability(device) == (12, 1)
+    expected_block_v, other_block_v = (16, 32) if sm121 else (32, 16)
 
     s_def, r_def, st_def, b_def, c_def, a_def, src_def, dst_def = _make_recovery_case(
-        device=device, heads=heads, max_seqs=4, columns=columns, override=None
+        device=device, heads=heads, max_seqs=max_seqs, columns=columns, override=None
     )
     s_ref = r_ref = None
     try:
@@ -320,13 +326,13 @@ def test_default_kda_recovery_selection_and_cudagraph_parity(heads: int, columns
             _make_recovery_case(
                 device=device,
                 heads=heads,
-                max_seqs=4,
+                max_seqs=max_seqs,
                 columns=columns,
-                override=GdnConfig(backend="cutedsl", recurrent_block_v=32),
+                override=GdnConfig(backend="cutedsl", recurrent_block_v=other_block_v),
             )
         )
         assert st_def.layout.recurrent_block_v == expected_block_v
-        assert st_ref.layout.recurrent_block_v == 32
+        assert st_ref.layout.recurrent_block_v == other_block_v
 
         # Compute independent FP32 PyTorch oracle on cloned initial state.
         oracle_state = a_def["recurrent_state"].clone()
@@ -364,7 +370,7 @@ def test_default_kda_recovery_selection_and_cudagraph_parity(heads: int, columns
             a["output"].fill_(float("nan"))
             a["correction_cache"].fill_(float("nan"))
             a["kg_cache"].fill_(float("nan"))
-            a["recurrent_state"][dst].fill_(float("nan"))
+            a["recurrent_state"][dst] = float("nan")
 
         g_def = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g_def):
@@ -382,7 +388,7 @@ def test_default_kda_recovery_selection_and_cudagraph_parity(heads: int, columns
 
         assert torch.isfinite(a_def["output"]).all()
         assert torch.isfinite(a_def["recurrent_state"][dst_def]).all()
-        # Default block_v=16 must match block_v=32 bitwise and match the FP32 oracle numerically.
+        # Both block sizes must agree exactly and match the FP32 oracle numerically.
         torch.testing.assert_close(a_def["output"], a_ref["output"], atol=0.0, rtol=0.0)
         torch.testing.assert_close(
             a_def["recurrent_state"][dst_def],

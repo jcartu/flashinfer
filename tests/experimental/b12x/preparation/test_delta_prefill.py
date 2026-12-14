@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
-from b12x.sequence import gdn_prefill as gdn
+from b12x.sequence import gdn_prefill as gdn, kda_prefill as kda
 from b12x.testing.delta_prefill_cases import (
     PrefillCase,
     assert_close,
@@ -15,6 +17,49 @@ from b12x.testing.delta_prefill_cases import (
     prepared_binding,
     run_binding,
 )
+
+
+@pytest.mark.parametrize(
+    "sms,heads,seqs,tokens,expected",
+    [
+        # Expected: GDN split, KDA split, stages, window tiles.
+        (170, 16, 1, 4095, (64, 64, 3, 167)),
+        (170, 16, 1, 4096, (16, 16, 4, 167)),
+        (188, 16, 1, 8192, (16, 16, 4, 167)),
+        (170, 20, 1, 4096, (16, 16, 4, 134)),
+        (170, 22, 1, 4096, (64, 16, 3, 121)),
+        (188, 22, 1, 4096, (16, 16, 4, 121)),
+        (188, 24, 1, 4096, (16, 16, 3, 111)),
+        (170, 32, 1, 4096, (64, 16, 3, 83)),
+        (188, 32, 1, 8192, (16, 16, 3, 83)),
+        (188, 14, 1, 4096, (64, 64, 3, 191)),
+        (188, 34, 1, 4096, (64, 64, 3, 78)),
+        (170, 40, 1, 4096, (64, 64, 3, 67)),
+        (188, 48, 1, 4096, (64, 64, 3, 55)),
+        (188, 188, 1, 4096, (64, 64, 3, 14)),
+        (170, 16, 2, 8192, (64, 64, 3, 167)),
+        (188, 96, 4, 16384, (64, 64, 3, 27)),
+        (148, 16, 1, 4096, (64, 64, 3, 167)),
+        (None, 16, 1, 4096, (64, 64, 3, 167)),
+        (0, 16, 1, 4096, (64, 64, 3, 167)),
+        (True, 16, 1, 4096, (64, 64, 3, 167)),
+    ],
+)
+def test_sm120_sequential_prefill_geometry(sms, heads, seqs, tokens, expected):
+    device = SimpleNamespace(compute_capability=(12, 0), sm_count=sms)
+    caps = dict(
+        device="cuda:0", max_tokens=tokens, max_seqs=seqs, max_state_slots=2 * seqs
+    )
+    gdn_v, kda_v, stages, window = expected
+    for plan, split in (
+        (gdn.plan(gdn.Caps(**caps, key_heads=heads // 2, value_heads=heads)), gdn_v),
+        (kda.plan(kda.Caps(**caps, heads=heads)), kda_v),
+    ):
+        selection = plan.contract.configure(plan.query, device=device)
+        cfg = selection.default
+        assert (cfg.v_split, cfg.stages, cfg.window_tiles) == (split, stages, window)
+        assert cfg.k_split == 1
+        selection.space.validate(plan.contract.encode_config(cfg))
 
 
 def _gpu():

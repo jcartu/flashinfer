@@ -15,7 +15,11 @@ from b12x.preparation import (
     ParameterSpace,
     TuningContract,
 )
-from .._shared.delta_prefill.config import PrefillConfig, validate_metadata_query
+from .._shared.delta_prefill.config import (
+    PrefillConfig,
+    sm120_prefill_geometry,
+    validate_metadata_query,
+)
 from .._shared.delta_prefill.workspace import (
     BACKEND,
     CHUNK_TOKENS,
@@ -184,11 +188,20 @@ def _default_stages(query: GdnPrefillQuery, device) -> int:
 
 
 def _default_config(query: GdnPrefillQuery, device) -> GdnPrefillConfig:
+    if (
+        device is not None
+        and device.compute_capability == (12, 0)
+        and query.intermediate_dtype == "bfloat16"
+    ):
+        v_split, stages = sm120_prefill_geometry(query, device, is_gdn=True)
+    else:
+        v_split = _default_v_split(query, device)
+        stages = _default_stages(query, device)
     return GdnPrefillConfig(
         backend=BACKEND,
-        v_split=_default_v_split(query, device),
+        v_split=v_split,
         k_split=1,
-        stages=_default_stages(query, device),
+        stages=stages,
         window_tiles=default_window_tiles(
             query.heads,
             query.max_tokens,

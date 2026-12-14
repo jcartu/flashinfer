@@ -10,7 +10,11 @@ from b12x.preparation._efficiency import (
 )
 
 from b12x.preparation import Knob, ParameterBinding, ParameterSpace, TuningContract
-from .._shared.delta_prefill.config import PrefillConfig, validate_metadata_query
+from .._shared.delta_prefill.config import (
+    PrefillConfig,
+    sm120_prefill_geometry,
+    validate_metadata_query,
+)
 from .._shared.delta_prefill.workspace import (
     BACKEND,
     CHUNK_TOKENS,
@@ -138,11 +142,15 @@ def _default_stages(query: KdaPrefillQuery, device) -> int:
 
 
 def _default_config(query: KdaPrefillQuery, device) -> KdaPrefillConfig:
+    if getattr(device, "compute_capability", None) == (12, 0):
+        v_split, stages = sm120_prefill_geometry(query, device, is_gdn=False)
+    else:
+        v_split, stages = 64, _default_stages(query, device)
     return KdaPrefillConfig(
         backend=BACKEND,
-        v_split=64,
+        v_split=v_split,
         k_split=1,
-        stages=_default_stages(query, device),
+        stages=stages,
         window_tiles=default_window_tiles(
             query.heads,
             query.max_tokens,

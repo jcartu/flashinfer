@@ -1644,38 +1644,41 @@ def test_sm121_kda_prefill_default_window_and_stages(
                 in w_choices
             )
 
-    # Non-SM121 devices and device=None keep the 36 MiB window budget and stages=3.
-    for other_dev in (sm120, sm103, sm89, None):
+    for other_dev in (sm103, sm89, None):
         cfg_other = TUNING.default_config(query, other_dev)
+        assert cfg_other.v_split == 64
         assert cfg_other.stages == 3
         assert cfg_other.window_tiles == default_window_tiles(
             heads, max_tokens, max_seqs, window_bytes_budget=WINDOW_BYTES_BUDGET
         )
 
+    cfg_120 = TUNING.default_config(query, sm120)
+    TUNING.validate_config(query, cfg_120, sm120)
+    assert cfg_120.window_tiles == default_window_tiles(heads, max_tokens, max_seqs)
+
 
 @pytest.mark.parametrize(
-    ("heads", "lengths"),
+    ("heads", "lengths", "sm120_geometry", "sm121_window"),
     [
-        (32, [2048]),
-        (48, [2048]),
-        (64, [2048]),
-        (96, [1024]),
-        (64, [512, 512, 512, 512]),
+        (16, [4096], (16, 4, 167), 13),
+        (32, [4096], (16, 3, 83), 20),
+        (32, [2048], (64, 3, 83), 20),
+        (48, [2048], (64, 3, 55), 13),
+        (64, [2048], (64, 3, 41), 10),
+        (96, [1024], (64, 3, 27), 65),
+        (64, [512, 512, 512, 512], (64, 3, 41), 130),
     ],
 )
-def test_sm121_kda_prefill_default_matches_reference_under_frozen_graph_replay(
+def test_kda_prefill_default_matches_reference_under_frozen_graph_replay(
     heads: int,
     lengths: list[int],
+    sm120_geometry: tuple[int, int, int],
+    sm121_window: int,
 ) -> None:
-    from b12x.preparation import DeviceIdentity
     from b12x.sequence import kda_prefill
-    from b12x.sequence._shared.delta_prefill.workspace import default_window_tiles
-    from b12x.sequence.kda_prefill._tuning import TUNING
     from tests.experimental.b12x.conftest import require_b12x
 
     device = require_b12x()
-    if torch.cuda.get_device_capability(device) != (12, 1):
-        pytest.skip("SM121 default-path verification requires an SM121 GPU")
 
     tokens = sum(lengths)
     max_seqs = len(lengths)
@@ -1704,16 +1707,13 @@ def test_sm121_kda_prefill_default_matches_reference_under_frozen_graph_replay(
     )
     plan = kda_prefill.plan(caps, invocation=inv)
     props = torch.cuda.get_device_properties(device)
-    dev_id = DeviceIdentity("nvidia", (12, 1), props.multi_processor_count, props.name)
-    selected = TUNING.default_config(plan.query, dev_id)
-    expected_stages_for_sku = (
-        2 if (max_seqs == 1 and heads >= props.multi_processor_count) else 3
-    )
-    assert selected.stages == expected_stages_for_sku
-    expected_budget = 9 << 20 if (max_seqs * heads <= 64) else (112 << 20)
-    assert selected.window_tiles == default_window_tiles(
-        heads, tokens, max_seqs, window_bytes_budget=expected_budget
-    )
+    if (props.major, props.minor) == (12, 1):
+        stages = 2 if max_seqs == 1 and heads >= props.multi_processor_count else 3
+        expected = (64, stages, sm121_window)
+    elif props.multi_processor_count in (170, 188):
+        expected = sm120_geometry
+    else:
+        expected = (64, 3, sm120_geometry[2])
 
     with PreparationSession(device=device, autotune=False) as sess:
         sess.prepare(
@@ -1723,7 +1723,8 @@ def test_sm121_kda_prefill_default_matches_reference_under_frozen_graph_replay(
                 ),
             )
         )
-        assert plan.selection.config == selected
+        selected = plan.selection.config
+        assert (selected.v_split, selected.stages, selected.window_tiles) == expected
         scratch = torch.empty(
             plan.memory_requirements().scratch[0].nbytes,
             dtype=torch.uint8,
@@ -1770,9 +1771,9 @@ def test_sm121_kda_prefill_default_matches_reference_under_frozen_graph_replay(
         assert torch.isfinite(out).all()
         assert torch.equal(out, eager_out)
         assert torch.equal(state[inputs["final"]], eager_state)
-        assert_kda_close("sm121_default_output", ref_out, out, ratio=2e-2)
+        assert_kda_close("default_output", ref_out, out, ratio=2e-2)
         assert_kda_close(
-            "sm121_default_state",
+            "default_state",
             ref_pool[inputs["final"]],
             state[inputs["final"]],
             ratio=2e-2,
@@ -1912,8 +1913,9 @@ def test_sm121_kda_prefill_tuning_fuzz_and_defensive_sm_count() -> None:
                 if heads == 16 and max_seqs == 1 and max_tokens == 4096:
                     assert cfg_small.window_tiles == 41
 
-                for other in (sm120, sm103, sm89, None):
+                for other in (sm103, sm89, None):
                     cfg_other = TUNING.default_config(q, other)
+                    assert cfg_other.v_split == 64
                     assert cfg_other.stages == 3
                     assert cfg_other.window_tiles == default_window_tiles(
                         heads,
@@ -1921,6 +1923,8 @@ def test_sm121_kda_prefill_tuning_fuzz_and_defensive_sm_count() -> None:
                         max_seqs,
                         window_bytes_budget=WINDOW_BYTES_BUDGET,
                     )
+                selection = TUNING.configure(q, device=sm120)
+                selection.space.validate(TUNING.encode_config(selection.default))
 
 
 @pytest.mark.parametrize(

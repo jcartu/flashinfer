@@ -184,9 +184,10 @@ def test_sm121_low_occupancy_v_split_and_stages_defaults(
         max_state_slots=64,
         null_state_index=0,
     )
-    cfg_fp32 = TUNING.default_config(fp32_query, sm121)
-    assert (cfg_fp32.v_split, cfg_fp32.k_split, cfg_fp32.stages) == (64, 1, 3)
-    TUNING.validate_config(fp32_query, cfg_fp32, sm121)
+    for target in (sm121, DeviceIdentity("nvidia", (12, 0), 188, "SM120")):
+        cfg_fp32 = TUNING.default_config(fp32_query, target)
+        assert (cfg_fp32.v_split, cfg_fp32.k_split, cfg_fp32.stages) == (64, 1, 3)
+        TUNING.validate_config(fp32_query, cfg_fp32, target)
 
 
 def test_sm121_fp32_intermediate_preserves_large_state_window_budget() -> None:
@@ -236,7 +237,7 @@ def test_sm121_parameter_space_keeps_both_l2_and_amortized_windows_reachable(
         null_state_index=0,
         autotune_effort=autotune_effort,
     )
-    sm120 = DeviceIdentity("nvidia", (12, 0), 148, "synthetic SM120")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "synthetic SM120")
     sm121 = DeviceIdentity("nvidia", (12, 1), 48, "synthetic SM121")
 
     wt_9m = default_window_tiles(
@@ -1073,16 +1074,20 @@ def test_multiseq_default_window_matches_small_window_bit_exact(
 
 
 @pytest.mark.parametrize(
-    ("key_heads", "value_heads", "lengths"),
+    ("key_heads", "value_heads", "lengths", "sm170", "sm188"),
     [
-        (4, 12, (2048,)),
-        (8, 16, (2048,)),
+        (4, 12, (2048,), (64, 3), (64, 3)),
+        (8, 16, (2048,), (64, 3), (64, 3)),
+        (8, 16, (4096,), (16, 4), (16, 4)),
+        (16, 32, (4096,), (64, 3), (16, 3)),
     ],
 )
-def test_sm121_low_occupancy_default_matches_v64_s3_bit_exact(
+def test_low_occupancy_default_matches_v64_s3_bit_exact(
     key_heads: int,
     value_heads: int,
     lengths: tuple[int, ...],
+    sm170: tuple[int, int],
+    sm188: tuple[int, int],
 ):
     device = require_b12x()
     props = torch.cuda.get_device_properties(device)
@@ -1163,18 +1168,13 @@ def test_sm121_low_occupancy_default_matches_v64_s3_bit_exact(
 
         return prepare
 
-    expected_v = (
-        32
-        if is_sm121
-        and 2 * caps.max_seqs * caps.value_heads <= props.multi_processor_count
-        else 64
-    )
-    expected_st = (
-        4
-        if is_sm121
-        and 4 * caps.max_seqs * caps.value_heads <= props.multi_processor_count
-        else 3
-    )
+    if is_sm121:
+        expected_v = 32 if 2 * value_heads <= props.multi_processor_count else 64
+        expected_st = 4 if 4 * value_heads <= props.multi_processor_count else 3
+    else:
+        expected_v, expected_st = {170: sm170, 188: sm188}.get(
+            props.multi_processor_count, (64, 3)
+        )
 
     with PreparationSession(
         device=device, autotune=False, compile_workers=0
@@ -1195,10 +1195,17 @@ def test_sm121_low_occupancy_default_matches_v64_s3_bit_exact(
             1,
             expected_st,
         )
-        for tag in ("default", "ref"):
-            state, binding, _ = saved[tag]
-            state.run(binding)
+        graph = torch.cuda.CUDAGraph()
+        with session.capture(), torch.cuda.graph(graph):
+            for tag in ("default", "ref"):
+                state, binding, _ = saved[tag]
+                state.run(binding)
+        session.freeze()
+        args_default["output"].fill_(float("nan"))
+        args_ref["output"].fill_(float("nan"))
+        graph.replay()
         torch.cuda.synchronize(device)
+        graph.reset()
 
     assert torch.isfinite(args_default["output"]).all()
     torch.testing.assert_close(
