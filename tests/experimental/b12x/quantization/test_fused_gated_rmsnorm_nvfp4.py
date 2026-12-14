@@ -1197,6 +1197,7 @@ def test_gpu_nonfinite_extreme_fp64_and_zero_rows():
         global_scale_out=gs_out,
         normed_out=normed_out,
         eps=0.0,
+        fp64_norm=True,
     )
     torch.cuda.synchronize()
 
