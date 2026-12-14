@@ -22,6 +22,7 @@ from b12x._lib.compiler import KernelCompileSpec
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.compile_plan import (
     compile_only_launches_enabled,
+    planning,
     program_keys,
     record_program,
 )
@@ -496,7 +497,7 @@ def compile_score_representatives(
     with torch.cuda.device(device_index):
         compile_key = (geometry, tuple(t.dtype for t in tensors))
         key = (device_index, compile_key)
-        raw = _CACHE.get(key)
+        raw = None if planning() else _CACHE.get(key)
         if raw is None:
             kernel = _RepresentativeScoreKernel(*geometry)
             raise_if_kernel_resolution_frozen(
@@ -520,7 +521,8 @@ def compile_score_representatives(
                     compile_key,
                 ),
             )
-            _CACHE[key] = raw
+            if not planning():
+                _CACHE[key] = raw
     return raw
 
 

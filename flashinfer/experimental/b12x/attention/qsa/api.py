@@ -36,6 +36,13 @@ from ._score_cute import (
     compile_score_representatives,
     launch_score_representatives,
 )
+from ._draft_selection import build_anchor_union_selection
+from ._score_grouped_cute import (
+    QSA_GROUPED_SCORE_MAX_QUERIES,
+    build_request_query_groups,
+    compile_score_representatives_grouped,
+    launch_score_representatives_grouped,
+)
 from ._sparse_gqa import (
     compile_sparse_paged_gqa,
     launch_sparse_paged_gqa,
@@ -61,7 +68,11 @@ __all__ = [
     "QsaQuery",
     "STABLE_TOPK_BLOCK",
     "cache_requirements",
+    "QSA_GROUPED_SCORE_MAX_QUERIES",
+    "build_anchor_union_selection",
+    "build_request_query_groups",
     "compile_score_representatives",
+    "compile_score_representatives_grouped",
     "compile_sparse_paged_gqa",
     "compile_stable_selection",
     "draft_selection_plan",
@@ -69,6 +80,7 @@ __all__ = [
     "invocation_from_tensors",
     "launch_prepare_index_query",
     "launch_score_representatives",
+    "launch_score_representatives_grouped",
     "launch_score_representatives_tiled",
     "launch_sparse_paged_gqa",
     "launch_stabilize_topk",
