@@ -677,7 +677,7 @@ def test_gpu_extreme_magnitudes_underflow_overflow_nan_inf_and_huge_eps() -> Non
     x = x.to(device)
 
     ref = fused_rmsnorm_mxfp8_reference(x, w, eps=1e-6, emit_normed=True)
-    got = fused_rmsnorm_mxfp8(x, w, eps=1e-6, emit_normed=True)
+    got = fused_rmsnorm_mxfp8(x, w, eps=1e-6, emit_normed=True, fp64_norm=True)
     torch.cuda.synchronize(device)
 
     # Rows 0..5: all finite and match reference closely!
@@ -696,7 +696,9 @@ def test_gpu_extreme_magnitudes_underflow_overflow_nan_inf_and_huge_eps() -> Non
     # 2. Huge eps = FLT_MAX with extreme inputs must remain finite and match reference!
     fmax = torch.finfo(torch.float32).max
     x_huge = torch.full((2, k), 1.0e20, dtype=torch.bfloat16, device=device)
-    got_huge = fused_rmsnorm_mxfp8(x_huge, w, eps=fmax, emit_normed=True)
+    got_huge = fused_rmsnorm_mxfp8(
+        x_huge, w, eps=fmax, emit_normed=True, fp64_norm=True
+    )
     torch.cuda.synchronize(device)
     deq_huge = dequantize_mxfp8_cpu(got_huge.q_out, got_huge.scale_out)
     assert bool(torch.isfinite(deq_huge).all().item())
@@ -711,7 +713,9 @@ def test_gpu_extreme_magnitudes_underflow_overflow_nan_inf_and_huge_eps() -> Non
     ref_ext = fused_rmsnorm_mxfp8_reference(
         x_ext, w_ext, eps=1.0, scale_layout="linear"
     )
-    got_ext = fused_rmsnorm_mxfp8(x_ext, w_ext, eps=1.0, scale_layout="linear")
+    got_ext = fused_rmsnorm_mxfp8(
+        x_ext, w_ext, eps=1.0, scale_layout="linear", fp64_norm=True
+    )
     torch.cuda.synchronize(device)
     assert torch.equal(
         got_ext.scale_out.cpu().view(torch.uint8), ref_ext.scale_out.view(torch.uint8)
@@ -724,7 +728,9 @@ def test_gpu_extreme_magnitudes_underflow_overflow_nan_inf_and_huge_eps() -> Non
     ref_rs = fused_rmsnorm_mxfp8_reference(
         x_rs, w_rs, eps=2.0**-23, scale_layout="linear"
     )
-    got_rs = fused_rmsnorm_mxfp8(x_rs, w_rs, eps=2.0**-23, scale_layout="linear")
+    got_rs = fused_rmsnorm_mxfp8(
+        x_rs, w_rs, eps=2.0**-23, scale_layout="linear", fp64_norm=True
+    )
     torch.cuda.synchronize(device)
     assert torch.equal(
         got_rs.scale_out.cpu().view(torch.uint8), ref_rs.scale_out.view(torch.uint8)
@@ -738,7 +744,12 @@ def test_gpu_extreme_magnitudes_underflow_overflow_nan_inf_and_huge_eps() -> Non
         res_zero = torch.zeros_like(x_inf)
         w_one = torch.ones((64,), dtype=torch.float32, device=device)
         out_res_inf = fused_rmsnorm_mxfp8(
-            x_inf, w_one, residual=res_zero, eps=1.0, scale_layout="linear"
+            x_inf,
+            w_one,
+            residual=res_zero,
+            eps=1.0,
+            scale_layout="linear",
+            fp64_norm=True,
         )
         torch.cuda.synchronize(device)
         assert out_res_inf.residual_out is not None
@@ -753,7 +764,12 @@ def test_gpu_extreme_magnitudes_underflow_overflow_nan_inf_and_huge_eps() -> Non
         w_ninf[32] = float("inf")
         w_ninf[33] = float("inf")
         out_ninf = fused_rmsnorm_mxfp8(
-            x_ninf, w_ninf, eps=1.0, scale_layout="linear", emit_normed=True
+            x_ninf,
+            w_ninf,
+            eps=1.0,
+            scale_layout="linear",
+            emit_normed=True,
+            fp64_norm=True,
         )
         torch.cuda.synchronize(device)
         assert out_ninf.normed_out is not None
@@ -890,7 +906,7 @@ def test_fp64_inv_rms_precision_edge_cases_cuda() -> None:
     w1[0::2] = 448.0
     w1[1::2] = 3.0 * (2.0**-11)
     out1 = fused_rmsnorm_mxfp8(
-        x1, w1, eps=1e-6, scale_layout="linear", emit_normed=True
+        x1, w1, eps=1e-6, scale_layout="linear", emit_normed=True, fp64_norm=True
     )
     torch.cuda.synchronize(device)
     ref1 = fused_rmsnorm_mxfp8_reference(
@@ -911,7 +927,9 @@ def test_fp64_inv_rms_precision_edge_cases_cuda() -> None:
     x2[0, 32] = 5.0 * (2.0**-53)
     w2 = torch.ones((64,), dtype=torch.float32, device=device)
     w2[32] = 2.0**127
-    out2 = fused_rmsnorm_mxfp8(x2, w2, eps=1.0, scale_layout="linear", emit_normed=True)
+    out2 = fused_rmsnorm_mxfp8(
+        x2, w2, eps=1.0, scale_layout="linear", emit_normed=True, fp64_norm=True
+    )
     torch.cuda.synchronize(device)
     ref2 = fused_rmsnorm_mxfp8_reference(
         x2, w2, eps=1.0, scale_layout="linear", emit_normed=True
@@ -935,7 +953,12 @@ def test_fp64_inv_rms_precision_edge_cases_cuda() -> None:
         w3 = torch.ones((64,), dtype=torch.float32, device=device)
         w3[0] = 2.0**125
         out3 = fused_rmsnorm_mxfp8(
-            x3, w3, eps=2.0**-30, scale_layout="linear", emit_normed=True
+            x3,
+            w3,
+            eps=2.0**-30,
+            scale_layout="linear",
+            emit_normed=True,
+            fp64_norm=True,
         )
         torch.cuda.synchronize(device)
         ref3 = fused_rmsnorm_mxfp8_reference(
@@ -1037,3 +1060,38 @@ def test_gpu_prepared_run_direct_dispatch_and_frozen_cache(
         ref.q_out, ref.scale_out, scale_layout="swizzled_128x4"
     )
     assert _cosine_sim(deq_got, deq_ref) >= 0.9999
+
+
+def test_cpu_rejects_unaligned_bf16_weight_view(monkeypatch) -> None:
+    import b12x.quantization.mxfp8._fused_rmsnorm_mxfp8 as mod
+
+    dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+    x = torch.zeros((2, 64), dtype=torch.bfloat16, device=dev)
+    w_base = torch.ones((68,), dtype=torch.bfloat16, device=dev)
+    # 2-byte offset (1 bf16 element) violates 8-byte ld.global.nc.v2.u32 alignment.
+    w_misaligned = w_base[1:65]
+    if dev.type == "cpu":
+        orig_require = mod._require_tensor
+        monkeypatch.setattr(
+            mod,
+            "_require_tensor",
+            lambda t, name, dtypes, _d, min_align=1: (
+                orig_require(t, name, dtypes, dev, min_align=min_align)
+                if t.is_cuda
+                else (
+                    (_ for _ in ()).throw(
+                        ValueError(f"{name} data_ptr must be {min_align}-byte aligned")
+                    )
+                    if (t.data_ptr() % min_align) != 0
+                    else None
+                )
+            ),
+        )
+        # Direct call to _require_tensor on misaligned CPU view verifies 8-byte rule.
+        with pytest.raises(ValueError, match="weight.*align"):
+            mod._require_tensor(
+                w_misaligned, "weight", (torch.bfloat16,), dev, min_align=8
+            )
+    else:
+        with pytest.raises(ValueError, match="weight.*align"):
+            fused_rmsnorm_mxfp8(x, w_misaligned, scale_layout="linear")

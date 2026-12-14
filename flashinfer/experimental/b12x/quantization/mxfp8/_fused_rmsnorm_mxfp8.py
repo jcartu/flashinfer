@@ -437,6 +437,7 @@ class FusedRmsNormMxfp8Kernel:
         fuse_residual: bool = False,
         emit_normed: bool = False,
         emit_scale_rows: bool = False,
+        fp64_norm: bool = False,
         use_pdl: bool = False,
     ):
         k_int = int(k)
@@ -478,7 +479,10 @@ class FusedRmsNormMxfp8Kernel:
                 "use scale_out directly"
             )
         self.emit_scale_rows = bool(emit_scale_rows)
+        self.fp64_norm = bool(fp64_norm)
         self.use_pdl = bool(use_pdl)
+        self.is_weight_f32 = self.weight_dtype == "float32"
+        self.is_weight_bf16 = self.weight_dtype == "bfloat16"
 
     def _shared_storage_cls(self):
         class SharedStorage:
@@ -566,20 +570,9 @@ class FusedRmsNormMxfp8Kernel:
         warp_flags = storage.warp_flags.get_tensor(cute.make_layout((_WARPS,)))
         inv_rms_u32 = storage.inv_rms_u32.get_tensor(cute.make_layout((2,)))
 
-        # Preload per-lane weights once into registers across all grid-strided rows!
-        w_reg = cute.make_rmem_tensor((self.iters * 4,), Float32)
+        # Keep activations register-resident; reload L1-cached weights vectorized in pass 2
+        # to keep register usage <= 64 (2x SM120 occupancy at K=7168).
         h_reg = cute.make_rmem_tensor((self.iters * 4,), Float32)
-        if Int32(bx) < runtime_m:
-            for it in cutlass.range_constexpr(self.iters):
-                col0 = Int32(it * _ELEMS_PER_ITER) + tid * Int32(4)
-                if col0 < Int32(self.k):
-                    for j in cutlass.range_constexpr(4):
-                        w_reg[it * 4 + j] = (
-                            Float32(weight[Int64(col0 + Int32(j))]) + weight_offset
-                        )
-                else:
-                    for j in cutlass.range_constexpr(4):
-                        w_reg[it * 4 + j] = Float32(0.0)
 
         k_f32 = Float32(float(self.k))
         row = Int32(bx)
@@ -592,6 +585,7 @@ class FusedRmsNormMxfp8Kernel:
             # sum-of-squares and non-finite flag tracking (no overflow/underflow or
             # FP32 reduction loss across the full BF16/FP16 dynamic range).
             local_sum_sq = Float64(0.0)
+            local_sum_sq_f32 = Float32(0.0)
             local_flags = Int32(0)  # bit 0: has_nan, bit 1: has_inf
             for it in cutlass.range_constexpr(self.iters):
                 col0 = Int32(it * _ELEMS_PER_ITER) + tid * Int32(4)
@@ -623,67 +617,100 @@ class FusedRmsNormMxfp8Kernel:
                     h_reg[it * 4 + 2] = h2
                     h_reg[it * 4 + 3] = h3
 
-                    for j in cutlass.range_constexpr(4):
-                        hv = h_reg[it * 4 + j]
-                        is_n = _is_nan_f32(hv)
-                        is_i = _is_inf_f32(hv)
-                        local_flags = local_flags | is_n | (is_i << Int32(1))
-                        if is_n == Int32(0) and is_i == Int32(0):
-                            local_sum_sq = _f64_fma_f32_sq_ptx(hv, local_sum_sq)
+                    if cutlass.const_expr(self.fp64_norm):
+                        for j in cutlass.range_constexpr(4):
+                            hv = h_reg[it * 4 + j]
+                            is_n = _is_nan_f32(hv)
+                            is_i = _is_inf_f32(hv)
+                            local_flags = local_flags | is_n | (is_i << Int32(1))
+                            if is_n == Int32(0) and is_i == Int32(0):
+                                local_sum_sq = _f64_fma_f32_sq_ptx(hv, local_sum_sq)
+                    else:
+                        local_sum_sq_f32 = (
+                            local_sum_sq_f32 + h0 * h0 + h1 * h1 + h2 * h2 + h3 * h3
+                        )
                 else:
                     for j in cutlass.range_constexpr(4):
                         h_reg[it * 4 + j] = Float32(0.0)
 
-            # 2. Pure-FP64 warp + CTA reduction -> single unified FP64 inv_rms_f64.
-            for shift in (16, 8, 4, 2, 1):
-                peer_lo = cute.arch.shuffle_sync_bfly(
-                    _f64_lo_u32_ptx(local_sum_sq), offset=shift
-                )
-                peer_hi = cute.arch.shuffle_sync_bfly(
-                    _f64_hi_u32_ptx(local_sum_sq), offset=shift
-                )
-                local_sum_sq = _f64_add_ptx(
-                    local_sum_sq, _u32x2_to_f64_ptx(peer_lo, peer_hi)
-                )
-                local_flags = local_flags | cute.arch.shuffle_sync_bfly(
-                    local_flags, offset=shift
-                )
-            if lane == Int32(0):
-                warp_sum_lo[warp] = _f64_lo_u32_ptx(local_sum_sq)
-                warp_sum_hi[warp] = _f64_hi_u32_ptx(local_sum_sq)
-                warp_flags[warp] = local_flags
-            cute.arch.sync_threads()
-
-            if warp == Int32(0):
-                w_sq = Float64(0.0)
-                w_fl = Int32(0)
-                if lane < Int32(_WARPS):
-                    w_sq = _u32x2_to_f64_ptx(warp_sum_lo[lane], warp_sum_hi[lane])
-                    w_fl = warp_flags[lane]
-                for shift in (4, 2, 1):
-                    p_lo = cute.arch.shuffle_sync_bfly(
-                        _f64_lo_u32_ptx(w_sq), offset=shift
+            # 2. Warp + CTA reduction -> inv_rms (FP32 default for SM120 speed, optional FP64).
+            inv_rms_f64 = Float64(0.0)
+            inv_rms_f32 = Float32(0.0)
+            if cutlass.const_expr(self.fp64_norm):
+                for shift in (16, 8, 4, 2, 1):
+                    peer_lo = cute.arch.shuffle_sync_bfly(
+                        _f64_lo_u32_ptx(local_sum_sq), offset=shift
                     )
-                    p_hi = cute.arch.shuffle_sync_bfly(
-                        _f64_hi_u32_ptx(w_sq), offset=shift
+                    peer_hi = cute.arch.shuffle_sync_bfly(
+                        _f64_hi_u32_ptx(local_sum_sq), offset=shift
                     )
-                    w_sq = _f64_add_ptx(w_sq, _u32x2_to_f64_ptx(p_lo, p_hi))
-                    w_fl = w_fl | cute.arch.shuffle_sync_bfly(w_fl, offset=shift)
+                    local_sum_sq = _f64_add_ptx(
+                        local_sum_sq, _u32x2_to_f64_ptx(peer_lo, peer_hi)
+                    )
+                    local_flags = local_flags | cute.arch.shuffle_sync_bfly(
+                        local_flags, offset=shift
+                    )
                 if lane == Int32(0):
-                    has_row_nan = w_fl & Int32(1)
-                    has_row_inf = (w_fl >> Int32(1)) & Int32(1)
-                    row_inv_rms = Float64(0.0)
-                    if has_row_nan != Int32(0):
-                        row_inv_rms = _f32_to_f64_ptx(_u32_to_f32(Uint32(0x7FC00000)))
-                    elif has_row_inf != Int32(0):
+                    warp_sum_lo[warp] = _f64_lo_u32_ptx(local_sum_sq)
+                    warp_sum_hi[warp] = _f64_hi_u32_ptx(local_sum_sq)
+                    warp_flags[warp] = local_flags
+                cute.arch.sync_threads()
+
+                if warp == Int32(0):
+                    w_sq = Float64(0.0)
+                    w_fl = Int32(0)
+                    if lane < Int32(_WARPS):
+                        w_sq = _u32x2_to_f64_ptx(warp_sum_lo[lane], warp_sum_hi[lane])
+                        w_fl = warp_flags[lane]
+                    for shift in (4, 2, 1):
+                        p_lo = cute.arch.shuffle_sync_bfly(
+                            _f64_lo_u32_ptx(w_sq), offset=shift
+                        )
+                        p_hi = cute.arch.shuffle_sync_bfly(
+                            _f64_hi_u32_ptx(w_sq), offset=shift
+                        )
+                        w_sq = _f64_add_ptx(w_sq, _u32x2_to_f64_ptx(p_lo, p_hi))
+                        w_fl = w_fl | cute.arch.shuffle_sync_bfly(w_fl, offset=shift)
+                    if lane == Int32(0):
+                        has_row_nan = w_fl & Int32(1)
+                        has_row_inf = (w_fl >> Int32(1)) & Int32(1)
                         row_inv_rms = Float64(0.0)
-                    else:
-                        row_inv_rms = _inv_rms_from_sum_sq_f64_ptx(w_sq, k_f32, eps)
-                    inv_rms_u32[0] = _f64_lo_u32_ptx(row_inv_rms)
-                    inv_rms_u32[1] = _f64_hi_u32_ptx(row_inv_rms)
-            cute.arch.sync_threads()
-            inv_rms_f64 = _u32x2_to_f64_ptx(inv_rms_u32[0], inv_rms_u32[1])
-            cute.arch.sync_threads()
+                        if has_row_nan != Int32(0):
+                            row_inv_rms = _f32_to_f64_ptx(
+                                _u32_to_f32(Uint32(0x7FC00000))
+                            )
+                        elif has_row_inf != Int32(0):
+                            row_inv_rms = Float64(0.0)
+                        else:
+                            row_inv_rms = _inv_rms_from_sum_sq_f64_ptx(w_sq, k_f32, eps)
+                        inv_rms_u32[0] = _f64_lo_u32_ptx(row_inv_rms)
+                        inv_rms_u32[1] = _f64_hi_u32_ptx(row_inv_rms)
+                cute.arch.sync_threads()
+                inv_rms_f64 = _u32x2_to_f64_ptx(inv_rms_u32[0], inv_rms_u32[1])
+            else:
+                for shift in (16, 8, 4, 2, 1):
+                    local_sum_sq_f32 = local_sum_sq_f32 + cute.arch.shuffle_sync_bfly(
+                        local_sum_sq_f32, offset=shift
+                    )
+                if lane == Int32(0):
+                    warp_sum_lo[warp] = _f32_to_u32(local_sum_sq_f32)
+                cute.arch.sync_threads()
+                if warp == Int32(0):
+                    w_sq_f32 = Float32(0.0)
+                    if lane < Int32(_WARPS):
+                        w_sq_f32 = _u32_to_f32(warp_sum_lo[lane])
+                    for shift in (4, 2, 1):
+                        w_sq_f32 = w_sq_f32 + cute.arch.shuffle_sync_bfly(
+                            w_sq_f32, offset=shift
+                        )
+                    if lane == Int32(0):
+                        mean_sq = w_sq_f32 * Float32(1.0 / float(self.k)) + eps
+                        inv_rms_val = Float32(0.0)
+                        if mean_sq != Float32(0.0):
+                            inv_rms_val = cute.math.rsqrt(mean_sq, fastmath=False)
+                        inv_rms_u32[0] = _f32_to_u32(inv_rms_val)
+                cute.arch.sync_threads()
+                inv_rms_f32 = _u32_to_f32(inv_rms_u32[0])
 
             # 3. Apply weight, optional BF16/FP16 normed_out, and inline block-32 MXFP8 quant!
             row32 = row & Int32(31)
@@ -708,22 +735,38 @@ class FusedRmsNormMxfp8Kernel:
                 y2 = Float32(0.0)
                 y3 = Float32(0.0)
                 if in_k:
-                    y0 = (
-                        _mul_f32_f64_to_f32_ptx(h_reg[it * 4 + 0], inv_rms_f64)
-                        * w_reg[it * 4 + 0]
-                    )
-                    y1 = (
-                        _mul_f32_f64_to_f32_ptx(h_reg[it * 4 + 1], inv_rms_f64)
-                        * w_reg[it * 4 + 1]
-                    )
-                    y2 = (
-                        _mul_f32_f64_to_f32_ptx(h_reg[it * 4 + 2], inv_rms_f64)
-                        * w_reg[it * 4 + 2]
-                    )
-                    y3 = (
-                        _mul_f32_f64_to_f32_ptx(h_reg[it * 4 + 3], inv_rms_f64)
-                        * w_reg[it * 4 + 3]
-                    )
+                    if cutlass.const_expr(self.is_weight_f32):
+                        w0 = Float32(weight[Int64(col0 + Int32(0))]) + weight_offset
+                        w1 = Float32(weight[Int64(col0 + Int32(1))]) + weight_offset
+                        w2 = Float32(weight[Int64(col0 + Int32(2))]) + weight_offset
+                        w3 = Float32(weight[Int64(col0 + Int32(3))]) + weight_offset
+                    else:
+                        ww0, ww1 = ld_global_nc_v2_u32(
+                            get_ptr_as_int64(weight, Int64(col0))
+                        )
+                        w0, w1, w2, w3 = _unpack_act4(ww0, ww1, self.is_weight_bf16)
+                        w0 = w0 + weight_offset
+                        w1 = w1 + weight_offset
+                        w2 = w2 + weight_offset
+                        w3 = w3 + weight_offset
+                    if cutlass.const_expr(self.fp64_norm):
+                        y0 = (
+                            _mul_f32_f64_to_f32_ptx(h_reg[it * 4 + 0], inv_rms_f64) * w0
+                        )
+                        y1 = (
+                            _mul_f32_f64_to_f32_ptx(h_reg[it * 4 + 1], inv_rms_f64) * w1
+                        )
+                        y2 = (
+                            _mul_f32_f64_to_f32_ptx(h_reg[it * 4 + 2], inv_rms_f64) * w2
+                        )
+                        y3 = (
+                            _mul_f32_f64_to_f32_ptx(h_reg[it * 4 + 3], inv_rms_f64) * w3
+                        )
+                    else:
+                        y0 = (h_reg[it * 4 + 0] * inv_rms_f32) * w0
+                        y1 = (h_reg[it * 4 + 1] * inv_rms_f32) * w1
+                        y2 = (h_reg[it * 4 + 2] * inv_rms_f32) * w2
+                        y3 = (h_reg[it * 4 + 3] * inv_rms_f32) * w3
                     if cutlass.const_expr(self.emit_normed):
                         nw0, nw1 = _pack_act4(y0, y1, y2, y3, self.is_act_bf16)
                         st_global_v2_u32(
@@ -812,6 +855,8 @@ class FusedRmsNormMxfp8Kernel:
                                 scale_out[sr_row_base + Int64(group)] = Uint8(sb_u)
 
             row = row + step
+            if row < runtime_m:
+                cute.arch.sync_threads()
 
         # 4. Deterministic UE8M0 1.0 (0x7F) row-padding fill for [runtime_m, align_up(runtime_m, 128)).
         if cutlass.const_expr(self.is_swizzled):
@@ -1057,6 +1102,7 @@ def _compile_fused_rmsnorm_mxfp8_cached(
     fuse_residual: bool,
     emit_normed: bool,
     emit_scale_rows: bool,
+    fp64_norm: bool,
     use_pdl: bool,
 ):
     key = (
@@ -1067,6 +1113,7 @@ def _compile_fused_rmsnorm_mxfp8_cached(
         bool(fuse_residual),
         bool(emit_normed),
         bool(emit_scale_rows),
+        bool(fp64_norm),
         bool(use_pdl),
     )
     raise_if_kernel_resolution_frozen(
@@ -1087,6 +1134,7 @@ def _compile_fused_rmsnorm_mxfp8_cached(
         fuse_residual=fuse_residual,
         emit_normed=emit_normed,
         emit_scale_rows=emit_scale_rows,
+        fp64_norm=fp64_norm,
         use_pdl=use_pdl,
     )
     act_cute = BFloat16 if act_dtype == "bfloat16" else Float16
@@ -1101,7 +1149,7 @@ def _compile_fused_rmsnorm_mxfp8_cached(
     fake = (
         _dummy_pointer(act_cute, 8),  # x
         _dummy_pointer(act_cute, 8),  # residual
-        _dummy_pointer(w_cute, 4 if w_cute is Float32 else 2),  # weight
+        _dummy_pointer(w_cute, 4 if w_cute is Float32 else 8),  # weight
         _dummy_pointer(act_cute, 8),  # residual_out
         _dummy_pointer(act_cute, 8),  # normed_out
         _dummy_pointer(Uint32, 4),  # q_out (u32-packed e4m3x4)
@@ -1152,7 +1200,7 @@ def _compile_fused_rmsnorm_mxfp8_cached(
             _pointer(residual, align=8)
             if fuse_residual and residual is not None
             else _dummy_pointer(act_cute, 8),
-            _pointer(weight, align=4 if w_cute is Float32 else 2),
+            _pointer(weight, align=4 if w_cute is Float32 else 8),
             _pointer(residual_out, align=8)
             if fuse_residual and residual_out is not None
             else _dummy_pointer(act_cute, 8),
@@ -1200,6 +1248,7 @@ class PreparedFusedRmsNormMxfp8:
     fuse_residual: bool
     emit_normed: bool
     emit_scale_rows: bool
+    fp64_norm: bool
     use_pdl: bool
     _compiled: object
 
@@ -1253,6 +1302,7 @@ class PreparedFusedRmsNormMxfp8:
             emit_scale_rows=self.emit_scale_rows,
             runtime_m=runtime_m,
             outputs=outputs,
+            fp64_norm=self.fp64_norm,
             use_pdl=self.use_pdl,
             compiled_fn=self._compiled,
         )
@@ -1268,6 +1318,7 @@ def compile_fused_rmsnorm_mxfp8(
     fuse_residual: bool = False,
     emit_normed: bool = False,
     emit_scale_rows: bool = False,
+    fp64_norm: bool = False,
     use_pdl: bool | None = None,
 ) -> PreparedFusedRmsNormMxfp8:
     """Compile or fetch a validated SM120 ``FusedRmsNormMxfp8Kernel`` handle."""
@@ -1285,6 +1336,7 @@ def compile_fused_rmsnorm_mxfp8(
         bool(fuse_residual),
         bool(emit_normed),
         bool(emit_scale_rows),
+        bool(fp64_norm),
         bool(resolved_pdl),
     )
     return PreparedFusedRmsNormMxfp8(
@@ -1296,6 +1348,7 @@ def compile_fused_rmsnorm_mxfp8(
         fuse_residual=bool(fuse_residual),
         emit_normed=bool(emit_normed),
         emit_scale_rows=bool(emit_scale_rows),
+        fp64_norm=bool(fp64_norm),
         use_pdl=bool(resolved_pdl),
         _compiled=compiled,
     )
@@ -1315,6 +1368,7 @@ def _validate_and_launch_fused_rmsnorm_mxfp8(
     emit_scale_rows: bool = False,
     runtime_m: int | None = None,
     outputs: FusedRmsNormMxfp8Outputs | None = None,
+    fp64_norm: bool = False,
     use_pdl: bool | None = None,
     compiled_fn: object | None = None,
 ) -> FusedRmsNormMxfp8Outputs:
@@ -1375,7 +1429,7 @@ def _validate_and_launch_fused_rmsnorm_mxfp8(
         "weight",
         (torch.bfloat16, torch.float16, torch.float32),
         device,
-        min_align=4 if weight.dtype == torch.float32 else 2,
+        min_align=4 if weight.dtype == torch.float32 else 8,
     )
     if tuple(weight.shape) != (k,):
         raise ValueError(f"weight must have shape ({k},), got {tuple(weight.shape)}")
@@ -1526,6 +1580,7 @@ def _validate_and_launch_fused_rmsnorm_mxfp8(
             fuse_residual=fuse_residual,
             emit_normed=emit_normed,
             emit_scale_rows=emit_scale_rows,
+            fp64_norm=fp64_norm,
             use_pdl=use_pdl,
         )
         fn = prepared._compiled
@@ -1573,6 +1628,7 @@ def fused_rmsnorm_mxfp8(
     emit_scale_rows: bool = False,
     runtime_m: int | None = None,
     outputs: FusedRmsNormMxfp8Outputs | None = None,
+    fp64_norm: bool = False,
     use_pdl: bool | None = None,
 ) -> FusedRmsNormMxfp8Outputs:
     """Run SM120 single-launch fused [Residual-Add] + RMSNorm + MXFP8 quantization.
@@ -1595,6 +1651,7 @@ def fused_rmsnorm_mxfp8(
         emit_scale_rows=emit_scale_rows,
         runtime_m=runtime_m,
         outputs=outputs,
+        fp64_norm=fp64_norm,
         use_pdl=use_pdl,
         compiled_fn=None,
     )
