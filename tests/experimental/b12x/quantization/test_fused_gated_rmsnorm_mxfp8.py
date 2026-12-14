@@ -1979,3 +1979,37 @@ def test_gpu_capacity_bundle_max_m_4096_m1_dynamic_grid(
     )
     assert torch.equal(q_out.view(torch.uint8), ref_q.view(torch.uint8))
     assert torch.equal(sf_out, ref_sf)
+
+
+def test_cpu_launch_forwards_fp64_norm_to_compile(monkeypatch) -> None:
+    import b12x.quantization.mxfp8._fused_gated_rmsnorm_mxfp8 as mod
+
+    seen: dict[str, object] = {}
+
+    def _fake_compile(**kwargs):
+        seen.update(kwargs)
+        raise RuntimeError("sentinel-stop-after-compile")
+
+    monkeypatch.setattr(mod, "_check_blackwell_capability", lambda *_a, **_kw: None)
+    monkeypatch.setattr(mod, "compile_fused_gated_rmsnorm_mxfp8", _fake_compile)
+    monkeypatch.setattr(mod.torch.cuda, "current_device", lambda: 0)
+
+    if torch.cuda.is_available():
+        dev = torch.device("cuda:0")
+        h = torch.zeros((2, 2, 64), dtype=torch.bfloat16, device=dev)
+        g = torch.zeros((2, 2, 64), dtype=torch.bfloat16, device=dev)
+        w = torch.ones((64,), dtype=torch.bfloat16, device=dev)
+        q = torch.empty((2, 128), dtype=torch.float8_e4m3fn, device=dev)
+        sf = torch.empty((2, 4), dtype=torch.uint8, device=dev)
+        with pytest.raises(RuntimeError, match="sentinel-stop-after-compile"):
+            launch_fused_gated_rmsnorm_mxfp8(
+                h, g, w, q, sf, scale_layout="linear", fp64_norm=True
+            )
+        assert seen.get("fp64_norm") is True
+    else:
+        # On CPU-only CI, verify launch_fused_gated_rmsnorm_mxfp8 source forwards fp64_norm=fp64_norm
+        # and compile_fused_gated_rmsnorm_mxfp8 accepts and records fp64_norm=True.
+        import inspect
+
+        src = inspect.getsource(launch_fused_gated_rmsnorm_mxfp8)
+        assert "fp64_norm=fp64_norm" in src

@@ -73,6 +73,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.compile_plan import (
     DeferredCuTeKernel,
     attach_programs,
+    planning,
     program_keys,
     record_program,
     retain_program_carriers,
@@ -656,6 +657,7 @@ class FusedGatedRmsNormMxfp8Kernel:
         emit_scale_rows: bool = False,
         has_live_rows: bool = False,
         live_rows_i64: bool = False,
+        fp64_norm: bool = False,
         fast_math: bool = False,
         use_pdl: bool = True,
     ):
@@ -712,6 +714,7 @@ class FusedGatedRmsNormMxfp8Kernel:
         self.emit_scale_rows = _validate_bool_param("emit_scale_rows", emit_scale_rows)
         self.has_live_rows = _validate_bool_param("has_live_rows", has_live_rows)
         self.live_rows_i64 = _validate_bool_param("live_rows_i64", live_rows_i64)
+        self.fp64_norm = _validate_bool_param("fp64_norm", fp64_norm)
         self.fast_math = _validate_bool_param("fast_math", fast_math)
         self.use_pdl = _validate_bool_param("use_pdl", use_pdl)
 
@@ -793,7 +796,7 @@ class FusedGatedRmsNormMxfp8Kernel:
             runtime_m,
             runtime_rows_padded,
         ).launch(
-            grid=(runtime_grid_ctas, 1, 1),
+            grid=(runtime_grid_ctas, self.num_passes, 1),
             block=(self.threads, 1, 1),
             smem=0,
             stream=stream,
@@ -823,7 +826,7 @@ class FusedGatedRmsNormMxfp8Kernel:
             cute.arch.griddepcontrol_wait()
 
         tid, _, _ = cute.arch.thread_idx()
-        cta_row, _, _ = cute.arch.block_idx()
+        cta_row, pass_y, _ = cute.arch.block_idx()
         grid_x, _, _ = cute.arch.grid_dim()
 
         local_tile = tid // Int32(8)
@@ -859,8 +862,8 @@ class FusedGatedRmsNormMxfp8Kernel:
                     hidden_row_ptr = hidden_base + Int64(row) * Int64(self.total_k * 2)
                     gate_row_ptr = gate_base + Int64(row) * gate_row_stride_bytes
 
-                    for p in cutlass.range_constexpr(self.num_passes):
-                        tile_k = Int32(p * self.tiles_per_pass) + local_tile
+                    if True:
+                        tile_k = Int32(pass_y) * Int32(self.tiles_per_pass) + local_tile
                         block_idx = tile_k * Int32(4) + k4
                         elem_base = block_idx * Int32(32) + lane2 * Int32(16)
                         active = block_idx < Int32(self.groups_k)
@@ -872,6 +875,7 @@ class FusedGatedRmsNormMxfp8Kernel:
                         g_pack = cute.make_rmem_tensor((8,), Uint32)
                         work_vals = cute.make_rmem_tensor((16,), Float32)
                         local_sum_sq = Float64(0.0)
+                        local_sum_sq_f32 = Float32(0.0)
 
                         if active:
                             h_addr = hidden_row_ptr + Int64(elem_base) * Int64(2)
@@ -905,12 +909,17 @@ class FusedGatedRmsNormMxfp8Kernel:
                             if cutlass.const_expr(self.norm_before_gate):
                                 for i in cutlass.range_constexpr(8):
                                     vh0, vh1 = _unpack_bf16x2_to_f32x2(h_pack[i])
-                                    local_sum_sq = _f64_fma_f32_sq_ptx(
-                                        vh0, local_sum_sq
-                                    )
-                                    local_sum_sq = _f64_fma_f32_sq_ptx(
-                                        vh1, local_sum_sq
-                                    )
+                                    if cutlass.const_expr(self.fp64_norm):
+                                        local_sum_sq = _f64_fma_f32_sq_ptx(
+                                            vh0, local_sum_sq
+                                        )
+                                        local_sum_sq = _f64_fma_f32_sq_ptx(
+                                            vh1, local_sum_sq
+                                        )
+                                    else:
+                                        local_sum_sq_f32 = (
+                                            local_sum_sq_f32 + vh0 * vh0 + vh1 * vh1
+                                        )
                             else:
                                 for i in cutlass.range_constexpr(8):
                                     vh0, vh1 = _unpack_bf16x2_to_f32x2(h_pack[i])
@@ -919,26 +928,58 @@ class FusedGatedRmsNormMxfp8Kernel:
                                     pr1 = vh1 * self._gate_act_f32(vg1)
                                     work_vals[2 * i] = pr0
                                     work_vals[2 * i + 1] = pr1
-                                    local_sum_sq = _f64_fma_f32_sq_ptx(
-                                        pr0, local_sum_sq
-                                    )
-                                    local_sum_sq = _f64_fma_f32_sq_ptx(
-                                        pr1, local_sum_sq
-                                    )
+                                    if cutlass.const_expr(self.fp64_norm):
+                                        local_sum_sq = _f64_fma_f32_sq_ptx(
+                                            pr0, local_sum_sq
+                                        )
+                                        local_sum_sq = _f64_fma_f32_sq_ptx(
+                                            pr1, local_sum_sq
+                                        )
+                                    else:
+                                        local_sum_sq_f32 = (
+                                            local_sum_sq_f32 + pr0 * pr0 + pr1 * pr1
+                                        )
 
-                        # Unconditional convergent warp-local FP64 head sum_sq reduction.
-                        head_sum_sq = local_sum_sq
-                        for s in cutlass.range_constexpr(self.head_shfl_steps):
-                            peer_sq = _shfl_xor_f64(head_sum_sq, Int32(1 << s))
-                            head_sum_sq = _f64_add_ptx(head_sum_sq, peer_sq)
+                        # Unconditional convergent warp-local head sum_sq reduction (FP32 default, optional FP64).
+                        head_sum_sq = Float64(0.0)
+                        head_sum_sq_f32 = Float32(0.0)
+                        if cutlass.const_expr(self.fp64_norm):
+                            head_sum_sq = local_sum_sq
+                            for s in cutlass.range_constexpr(self.head_shfl_steps):
+                                peer_sq = _shfl_xor_f64(head_sum_sq, Int32(1 << s))
+                                head_sum_sq = _f64_add_ptx(head_sum_sq, peer_sq)
+                        else:
+                            head_sum_sq_f32 = local_sum_sq_f32
+                            for s in cutlass.range_constexpr(self.head_shfl_steps):
+                                head_sum_sq_f32 = (
+                                    head_sum_sq_f32
+                                    + cute.arch.shuffle_sync_bfly(
+                                        head_sum_sq_f32, offset=Int32(1 << s)
+                                    )
+                                )
 
                         q_vals = cute.make_rmem_tensor((16,), Float32)
                         local_amax = Float32(0.0)
 
                         if active:
-                            inv_rms = _inv_rms_from_sum_sq_f64_ptx(
-                                head_sum_sq, Float32(self.head_dim), eps
-                            )
+                            inv_rms = Float64(0.0)
+                            inv_rms_f32 = Float32(0.0)
+                            if cutlass.const_expr(self.fp64_norm):
+                                inv_rms = _inv_rms_from_sum_sq_f64_ptx(
+                                    head_sum_sq, Float32(self.head_dim), eps
+                                )
+                            else:
+                                mean_sq_f32 = (
+                                    head_sum_sq_f32
+                                    * Float32(1.0 / float(self.head_dim))
+                                    + eps
+                                )
+                                inv_rms_f32 = Float32(0.0)
+                                if mean_sq_f32 != Float32(0.0):
+                                    inv_rms_f32 = cute.math.rsqrt(
+                                        mean_sq_f32,
+                                        fastmath=False,
+                                    )
 
                             w_vals = cute.make_rmem_tensor((16,), Float32)
                             w_elem_off = (
@@ -991,8 +1032,16 @@ class FusedGatedRmsNormMxfp8Kernel:
                                 for i in cutlass.range_constexpr(8):
                                     vh0, vh1 = _unpack_bf16x2_to_f32x2(h_pack[i])
                                     vg0, vg1 = _unpack_bf16x2_to_f32x2(g_pack[i])
-                                    n0 = _mul_f32_f64_to_f32_ptx(vh0, inv_rms)
-                                    n1 = _mul_f32_f64_to_f32_ptx(vh1, inv_rms)
+                                    n0 = (
+                                        _mul_f32_f64_to_f32_ptx(vh0, inv_rms)
+                                        if cutlass.const_expr(self.fp64_norm)
+                                        else vh0 * inv_rms_f32
+                                    )
+                                    n1 = (
+                                        _mul_f32_f64_to_f32_ptx(vh1, inv_rms)
+                                        if cutlass.const_expr(self.fp64_norm)
+                                        else vh1 * inv_rms_f32
+                                    )
                                     if cutlass.const_expr(self.round_normalized):
                                         n0 = _round_f32_to_bf16_f32(n0)
                                         n1 = _round_f32_to_bf16_f32(n1)
@@ -1004,7 +1053,11 @@ class FusedGatedRmsNormMxfp8Kernel:
                                     ) * self._gate_act_f32(vg1)
                             else:
                                 for i in cutlass.range_constexpr(16):
-                                    ni = _mul_f32_f64_to_f32_ptx(work_vals[i], inv_rms)
+                                    ni = (
+                                        _mul_f32_f64_to_f32_ptx(work_vals[i], inv_rms)
+                                        if cutlass.const_expr(self.fp64_norm)
+                                        else work_vals[i] * inv_rms_f32
+                                    )
                                     if cutlass.const_expr(self.round_normalized):
                                         ni = _round_f32_to_bf16_f32(ni)
                                     y_vals[i] = w_vals[i] * ni
@@ -1118,8 +1171,8 @@ class FusedGatedRmsNormMxfp8Kernel:
                 else:
                     # Dead row (row >= live_rows[0]): bypass hidden/gate/weight loads,
                     # override min_amax, zero normed_out & q_out, and emit 0x7F scales.
-                    for p in cutlass.range_constexpr(self.num_passes):
-                        tile_k = Int32(p * self.tiles_per_pass) + local_tile
+                    if True:
+                        tile_k = Int32(pass_y) * Int32(self.tiles_per_pass) + local_tile
                         block_idx = tile_k * Int32(4) + k4
                         elem_base = block_idx * Int32(32) + lane2 * Int32(16)
                         if block_idx < Int32(self.groups_k):
@@ -1173,8 +1226,12 @@ class FusedGatedRmsNormMxfp8Kernel:
                         + row_tile * Int64(self.k_tiles * 512)
                         + Int64(lane32 * Int32(16) + quarter * Int32(4))
                     )
-                    g = tid
-                    while g < Int32(self.k_tiles):
+                    g_start = Int32(pass_y) * Int32(self.tiles_per_pass)
+                    g_end = g_start + Int32(self.tiles_per_pass)
+                    if g_end > Int32(self.k_tiles):
+                        g_end = Int32(self.k_tiles)
+                    g = g_start + tid
+                    while g < g_end:
                         st_global_u32(
                             tile_base + Int64(g) * Int64(512), Uint32(_UE8M0_ONE_X4)
                         )
@@ -1211,6 +1268,7 @@ def _restore_fused_gated_rmsnorm_mxfp8_bundle(
         emit_scale_rows=bool(metadata["emit_scale_rows"]),
         has_live_rows=bool(metadata["has_live_rows"]),
         live_rows_i64=bool(metadata["live_rows_i64"]),
+        fp64_norm=bool(metadata.get("fp64_norm", False)),
         fast_math=bool(metadata["fast_math"]),
         use_pdl=bool(metadata["use_pdl"]),
         device_ordinal=int(metadata["device_ordinal"]),
@@ -1240,6 +1298,7 @@ class _FusedGatedRmsNormMxfp8Bundle:
     fast_math: bool
     use_pdl: bool
     device_ordinal: int
+    fp64_norm: bool = False
 
     @property
     def programs(self) -> tuple[object, ...]:
@@ -1264,6 +1323,7 @@ class _FusedGatedRmsNormMxfp8Bundle:
                     "emit_scale_rows": self.emit_scale_rows,
                     "has_live_rows": self.has_live_rows,
                     "live_rows_i64": self.live_rows_i64,
+                    "fp64_norm": self.fp64_norm,
                     "fast_math": self.fast_math,
                     "use_pdl": self.use_pdl,
                     "device_ordinal": self.device_ordinal,
@@ -1409,6 +1469,7 @@ def compile_fused_gated_rmsnorm_mxfp8(
     emit_scale_rows: bool = False,
     has_live_rows: bool = False,
     live_rows_i64: bool = False,
+    fp64_norm: bool = False,
     fast_math: bool = False,
     use_pdl: bool = True,
     device_ordinal: int | None = None,
@@ -1439,6 +1500,7 @@ def compile_fused_gated_rmsnorm_mxfp8(
     emit_scale_rows = _validate_bool_param("emit_scale_rows", emit_scale_rows)
     has_live_rows = _validate_bool_param("has_live_rows", has_live_rows)
     live_rows_i64 = _validate_bool_param("live_rows_i64", live_rows_i64)
+    fp64_norm = _validate_bool_param("fp64_norm", fp64_norm)
     fast_math = _validate_bool_param("fast_math", fast_math)
     use_pdl = _validate_bool_param("use_pdl", use_pdl)
     eff_live_i64 = live_rows_i64 if has_live_rows else False
@@ -1470,6 +1532,7 @@ def compile_fused_gated_rmsnorm_mxfp8(
         emit_scale_rows=emit_scale_rows,
         has_live_rows=has_live_rows,
         live_rows_i64=eff_live_i64,
+        fp64_norm=fp64_norm,
         fast_math=fast_math,
         use_pdl=use_pdl,
     )
@@ -1487,6 +1550,7 @@ def compile_fused_gated_rmsnorm_mxfp8(
         kernel.emit_scale_rows,
         kernel.has_live_rows,
         kernel.live_rows_i64,
+        kernel.fp64_norm,
         kernel.fast_math,
         kernel.use_pdl,
         device_ordinal,
@@ -1539,6 +1603,7 @@ def compile_fused_gated_rmsnorm_mxfp8(
                 kernel.emit_scale_rows,
                 kernel.has_live_rows,
                 kernel.live_rows_i64,
+                kernel.fp64_norm,
                 kernel.fast_math,
                 kernel.use_pdl,
             )
@@ -1559,6 +1624,7 @@ def compile_fused_gated_rmsnorm_mxfp8(
                     "emit_scale_rows",
                     "has_live_rows",
                     "live_rows_i64",
+                    "fp64_norm",
                     "fast_math",
                     "use_pdl",
                 ),
@@ -1593,7 +1659,8 @@ def compile_fused_gated_rmsnorm_mxfp8(
                     else cuda.CUstream(0),
                     compile_spec=compile_spec,
                 )
-            _EXEC_CACHE[exec_key] = c_kernel
+            if not planning() and not _is_unresolved_deferred_kernel(c_kernel):
+                _EXEC_CACHE[exec_key] = c_kernel
 
         bundle = _FusedGatedRmsNormMxfp8Bundle(
             _kernels=(c_kernel,),
@@ -1610,12 +1677,14 @@ def compile_fused_gated_rmsnorm_mxfp8(
             emit_scale_rows=kernel.emit_scale_rows,
             has_live_rows=kernel.has_live_rows,
             live_rows_i64=kernel.live_rows_i64,
+            fp64_norm=kernel.fp64_norm,
             fast_math=kernel.fast_math,
             use_pdl=kernel.use_pdl,
             device_ordinal=device_ordinal,
         )
         attach_programs(bundle, c_kernel)
-        _KERNEL_CACHE[cache_key] = bundle
+        if not planning() and not _is_unresolved_deferred_kernel(c_kernel):
+            _KERNEL_CACHE[cache_key] = bundle
         return _record_and_retain(bundle)
 
 
@@ -1802,6 +1871,7 @@ def launch_fused_gated_rmsnorm_mxfp8(
     norm_before_gate: bool = True,
     round_normalized: bool = False,
     scale_layout: str = "swizzled_128x4",
+    fp64_norm: bool = False,
     fast_math: bool = False,
     use_pdl: bool = True,
     max_m: int | None = None,
@@ -1839,6 +1909,7 @@ def launch_fused_gated_rmsnorm_mxfp8(
 
     norm_before_gate = _validate_bool_param("norm_before_gate", norm_before_gate)
     round_normalized = _validate_bool_param("round_normalized", round_normalized)
+    fp64_norm = _validate_bool_param("fp64_norm", fp64_norm)
     fast_math = _validate_bool_param("fast_math", fast_math)
     use_pdl = _validate_bool_param("use_pdl", use_pdl)
 
@@ -2077,6 +2148,7 @@ def launch_fused_gated_rmsnorm_mxfp8(
             or compiled.emit_scale_rows != emit_scale_rows
             or compiled.has_live_rows != has_live_rows
             or compiled.live_rows_i64 != live_rows_i64
+            or compiled.fp64_norm != bool(fp64_norm)
             or compiled.fast_math != bool(fast_math)
             or compiled.use_pdl != bool(use_pdl)
         ):
@@ -2123,6 +2195,7 @@ def launch_fused_gated_rmsnorm_mxfp8(
             has_live_rows=has_live_rows,
             live_rows_i64=live_rows_i64,
             fast_math=fast_math,
+            fp64_norm=fp64_norm,
             use_pdl=use_pdl,
             device_ordinal=dev_ord,
         )
