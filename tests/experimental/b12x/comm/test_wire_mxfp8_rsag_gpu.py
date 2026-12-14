@@ -238,14 +238,19 @@ def test_wire_mxfp8_rsag_compressed_rs_wire_parity_and_snr(
 
 
 @pytest.mark.parametrize("rs_wire", ["bf16", "mxfp8", "wht_mxfp8"])
-def test_wire_mxfp8_rsag_cuda_graph_replay(rs_wire: str) -> None:
+@pytest.mark.parametrize(("first_shard", "second_shard"), [(64, 64), (65, 1)])
+def test_wire_mxfp8_rsag_cuda_graph_replay(
+    rs_wire: str, first_shard: int, second_shard: int
+) -> None:
+    # Also alternate a multi-row CTA grid and a single CTA on one allocation.
     rank, world_size, device = _init_dist()
-    rows, row_elems = 64 * world_size, 4096
+    rows, row_elems = first_shard * world_size, 4096
+    rows2 = second_shard * world_size
     groups_k = row_elems // 32
     mma_bytes = scale_mma_num_bytes(rows, row_elems)
 
     inp1 = torch.empty((rows, row_elems), dtype=torch.bfloat16, device=device)
-    inp2 = torch.empty((rows, row_elems), dtype=torch.bfloat16, device=device)
+    inp2 = torch.empty((rows2, row_elems), dtype=torch.bfloat16, device=device)
     gw = torch.Generator(device="cpu").manual_seed(909)
     norm_weight = (
         (torch.randn((row_elems,), generator=gw, dtype=torch.float32) * 0.25 + 1.0)
@@ -255,9 +260,11 @@ def test_wire_mxfp8_rsag_cuda_graph_replay(rs_wire: str) -> None:
     out1_val = torch.empty((rows, row_elems), dtype=torch.float8_e4m3fn, device=device)
     out1_sf = torch.empty((rows, groups_k), dtype=torch.uint8, device=device)
     out1_mma = torch.empty((mma_bytes,), dtype=torch.uint8, device=device)
-    out2_val = torch.empty((rows, row_elems), dtype=torch.float8_e4m3fn, device=device)
-    out2_sf = torch.empty((rows, groups_k), dtype=torch.uint8, device=device)
-    out2_mma = torch.empty((mma_bytes,), dtype=torch.uint8, device=device)
+    out2_val = torch.empty((rows2, row_elems), dtype=torch.float8_e4m3fn, device=device)
+    out2_sf = torch.empty((rows2, groups_k), dtype=torch.uint8, device=device)
+    out2_mma = torch.empty(
+        (scale_mma_num_bytes(rows2, row_elems),), dtype=torch.uint8, device=device
+    )
 
     runtime = PCIeWireMxfp8RSAG(
         rank=rank,
@@ -269,7 +276,7 @@ def test_wire_mxfp8_rsag_cuda_graph_replay(rs_wire: str) -> None:
     )
     stream = torch.cuda.Stream(device=device)
     try:
-        # Warmup populates the exact device_slot_selection=True specialization before capture.
+        # Warm up the specialization shared by both graph nodes.
         inp1.fill_(float(rank + 1))
         inp2.fill_(-float(rank + 1))
         stream.wait_stream(torch.cuda.current_stream())
@@ -322,7 +329,7 @@ def test_wire_mxfp8_rsag_cuda_graph_replay(rs_wire: str) -> None:
                     .to(device)
                 )
                 all_in2.append(
-                    (torch.randn((rows, row_elems), generator=g2) * 0.5)
+                    (torch.randn((rows2, row_elems), generator=g2) * 0.5)
                     .to(torch.bfloat16)
                     .to(device)
                 )

@@ -43,20 +43,30 @@ def test_wire_mxfp8_layout_alignment_and_disjoint_regions(
     assert layout.ag_sf_offset % 256 == 0
     assert layout.ag_sf_shard_bytes % 256 == 0
     assert layout.slot_bytes % 256 == 0
-    assert layout.slab_bytes == layout.signal_bytes + 2 * layout.slot_bytes
-
-    # RS and AG regions must be strictly disjoint within each slot to eliminate
-    # Phase-2 peer AG-write vs local RS-read hazards.
-    rs_end = (
-        layout.rs_sf_offset + world_size * layout.rs_sf_shard_bytes
-        if rs_wire in ("mxfp8", "wht_mxfp8")
-        else world_size * layout.rs_shard_bytes
-    )
+    # Each receiver needs one live shard per remote peer, with independently
+    # aligned scales. A fast AG writer can still race a slow RS reader.
+    peers = world_size - 1
+    rows = max_rows // world_size
+    values = rows * 7168
+    scales = values // 32
+    rs = 2 * values if rs_wire == "bf16" else values
+    planes = [rs, values, scales]
+    if rs_wire != "bf16":
+        planes.append(scales)
+    budget = peers * sum(math.ceil(n / 256) * 256 for n in planes)
+    assert layout.slab_bytes <= layout.signal_bytes + budget
+    assert layout.rs_shard_bytes >= rs
+    assert layout.ag_shard_bytes >= values
+    assert layout.ag_sf_shard_bytes >= scales
+    rs_end = peers * layout.rs_shard_bytes
+    if rs_wire != "bf16":
+        assert layout.rs_sf_shard_bytes >= scales
+        assert rs_end <= layout.rs_sf_offset
+        rs_end = layout.rs_sf_offset + peers * layout.rs_sf_shard_bytes
     assert rs_end <= layout.ag_offset
-    assert layout.ag_offset + world_size * layout.ag_shard_bytes <= layout.ag_sf_offset
-    assert (
-        layout.ag_sf_offset + world_size * layout.ag_sf_shard_bytes <= layout.slot_bytes
-    )
+    assert layout.ag_offset + peers * layout.ag_shard_bytes <= layout.ag_sf_offset
+    assert layout.ag_sf_offset + peers * layout.ag_sf_shard_bytes <= layout.slot_bytes
+    assert layout.signal_bytes + layout.slot_bytes <= layout.slab_bytes
 
     if rs_wire in ("mxfp8", "wht_mxfp8"):
         bf16_layout = _make_layout(max_rows, 7168, world_size, rs_wire="bf16")
@@ -229,17 +239,11 @@ def test_rs_rmsnorm_mxfp8_ag_references_run_and_agree_closely() -> None:
 
 
 def test_wire_mxfp8_cute_ptx_and_protocol_contracts() -> None:
-    """Pin system-coherent PTX instructions, 2-barrier separation, and epoch retirement."""
+    """Pin system-coherent PTX instructions and the two inter-rank barriers."""
     assert "ld.relaxed.sys.global.u32" in inspect.getsource(
         _wire_mxfp8_cute._ld_relaxed_sys_u32
     )
     kernel_src = inspect.getsource(_wire_mxfp8_cute._WireMxfp8RSAGLaunch.kernel)
-    # Graph epoch must retire before Phase 1 push, matching _twoshot_cute contract.
-    gen_pos = kernel_src.index("generation = ld_relaxed_gpu_u32(")
-    sync_pos = kernel_src.index("sync_threads_after_u32(generation)", gen_pos)
-    arrive_pos = kernel_src.index("graph_epoch_arrive_serialized(", sync_pos)
-    phase1_pos = kernel_src.index("# Phase 1: Push RS shards", arrive_pos)
-    assert gen_pos < sync_pos < arrive_pos < phase1_pos
     # Exactly two full barriers separate RS push -> Reduce/Norm/AG push -> AG receive.
     assert kernel_src.count("self._barrier(signals, local_rank)") == 2
 
@@ -271,38 +275,9 @@ def _make_stub_runtime(
     rt._closed = False
     rt._capture_context_depth = 0
     rt._capture_stream = None
-    rt._device_slot_selection = True
-    rt._device_slot_bias = 0
     rt._signal_ptrs = (1000,) * 8
-    rt._staging_ptrs = ((2000,) * 8, (4000,) * 8)
+    rt._staging_ptrs = (2000,) * 8
     return rt
-
-
-def test_capture_slot_selection_is_sticky_with_constant_bias() -> None:
-    """Eager and captured calls share device_slot_selection=True and bias=0 (no capture-time JIT flip)."""
-    rt = _make_stub_runtime()
-    ptrs0, bias0 = rt._next_slot(capturing=False)
-    assert ptrs0 == rt._staging_ptrs[0] and bias0 == 0
-    assert rt._device_slot_selection is True
-
-    # Capture without entering runtime.capture() must fail closed.
-    with pytest.raises(RuntimeError, match="runtime.capture"):
-        rt._next_slot(capturing=True)
-
-    # Inside runtime.capture(), staging_ptrs[0] and bias=0 stay constant across
-    # consecutive captured launches while device-side epoch alternates 0, 1, 0.
-    with rt.capture():
-        p1, b1 = rt._next_slot(capturing=True)
-        p2, b2 = rt._next_slot(capturing=True)
-        p3, b3 = rt._next_slot(capturing=True)
-        assert p1 == p2 == p3 == rt._staging_ptrs[0]
-        assert (b1, b2, b3) == (0, 0, 0)
-        assert rt._device_slot_selection is True
-
-    # Subsequent eager calls continue using the same device epoch specialization.
-    p4, b4 = rt._next_slot(capturing=False)
-    assert p4 == rt._staging_ptrs[0] and b4 == 0
-    assert rt._device_slot_selection is True
 
 
 def test_rs_rmsnorm_mxfp8_ag_rejects_capture_without_context_and_aliases(
@@ -416,7 +391,6 @@ def test_pcie_wire_mxfp8_runtime_lifecycle_and_helper_signatures(
     """Exercise PCIeWireMxfp8RSAG __init__, eager/capture launch, and strict close on CPU."""
     from contextlib import contextmanager
     import inspect
-    from pathlib import Path
 
     from b12x.comm.pcie import pcie_oneshot as po
     from b12x.comm.pcie import pcie_wire_mxfp8 as pwm
@@ -546,14 +520,12 @@ def test_pcie_wire_mxfp8_runtime_lifecycle_and_helper_signatures(
     rt = pwm.PCIeWireMxfp8RSAG(
         rank=0,
         world_size=2,
-        max_rows=16,
+        max_rows=130,
         row_elems=128,
         rs_wire="bf16",
         exchange_group=None,
         device=torch.device("cpu"),
     )
-    assert rt._device_slot_selection is True
-    assert rt._device_slot_bias == 0
 
     inp = torch.zeros((8, 128), dtype=torch.bfloat16)
     norm_w = torch.ones((128,), dtype=torch.bfloat16)
@@ -564,9 +536,6 @@ def test_pcie_wire_mxfp8_runtime_lifecycle_and_helper_signatures(
     assert out_res is None
     assert capture_checked_inside_guard == [True]
     assert len(launch_calls) == 1
-    assert launch_calls[0]["device_slot_selection"] is True
-    assert launch_calls[0]["slot_bias"] == 0
-    assert launch_calls[0]["staging_ptrs"] == rt._staging_ptrs[0]
 
     # Capturing outside runtime.capture() must fail closed.
     capturing_flag[0] = True
@@ -579,7 +548,7 @@ def test_pcie_wire_mxfp8_runtime_lifecycle_and_helper_signatures(
             out_scale_mma=out_mma,
         )
 
-    # Inside runtime.capture(), consecutive launches reuse device_slot_selection=True.
+    # Graph calls use the same staging base as eager, without reallocation.
     with rt.capture():
         rt.rs_rmsnorm_mxfp8_ag(
             inp,
@@ -597,9 +566,16 @@ def test_pcie_wire_mxfp8_runtime_lifecycle_and_helper_signatures(
         )
     capturing_flag[0] = False
     assert len(launch_calls) == 3
-    assert all(c["device_slot_selection"] is True for c in launch_calls)
-    assert all(c["slot_bias"] == 0 for c in launch_calls)
+    assert all(
+        c["staging_ptrs"] == launch_calls[0]["staging_ptrs"] for c in launch_calls
+    )
     assert all(capture_checked_inside_guard)
+
+    # A 65-row shard with a 64-block budget needs two rows per CTA. No
+    # trailing block should enter both peer barriers without owning a row.
+    rt.rs_rmsnorm_mxfp8_ag(torch.zeros(130, 128, dtype=inp.dtype), norm_w, grid_x=64)
+    blocks = launch_calls[-1]["grid_x"]
+    assert (blocks - 1) * 2 < 65 <= blocks * 2
 
     # Verify CUDA __init__ defaults exchange_group=None to dist.group.WORLD when initialized.
     monkeypatch.setattr(pwm.dist, "is_available", lambda: True)
@@ -753,7 +729,6 @@ def test_wire_mxfp8_launchers_frozen_guard_sms_and_compile_spec(monkeypatch) -> 
         ag_shard_bytes=512,
         ag_sf_offset=4608,
         ag_sf_shard_bytes=16,
-        slot_bytes=8192,
         shard_rows=4,
         grid_x=32,
         stream=0,

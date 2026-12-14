@@ -386,31 +386,19 @@ def _make_layout(
     max_shard_rows = max_rows // world_size
     groups_k = row_elems // 32
 
-    # Region 1: RS payload (+ RS scales when rs_wire == "wht_mxfp8").
+    # Local inputs and locally generated outputs never visit IPC staging.
+    # Keep RS and AG disjoint: the two barriers protect reuse across calls,
+    # but a peer can start its AG push before this rank consumes all its RS.
+    peers = world_size - 1
     rs_row_bytes = row_elems * 2 if rs_wire == "bf16" else row_elems
     rs_shard_bytes = _align_up(max_shard_rows * rs_row_bytes, IPC_SLAB_ALIGNMENT)
-    rs_payload_total = world_size * rs_shard_bytes
-
-    if rs_wire in ("mxfp8", "wht_mxfp8"):
-        rs_sf_offset = _align_up(rs_payload_total, IPC_SLAB_ALIGNMENT)
-        rs_sf_shard_bytes = _align_up(max_shard_rows * groups_k, IPC_SLAB_ALIGNMENT)
-        ag_offset = _align_up(
-            rs_sf_offset + world_size * rs_sf_shard_bytes, IPC_SLAB_ALIGNMENT
-        )
-    else:
-        rs_sf_offset = 0
-        rs_sf_shard_bytes = 0
-        ag_offset = _align_up(rs_payload_total, IPC_SLAB_ALIGNMENT)
-
-    # Region 2 (strictly disjoint from Region 1): MXFP8 AG values + UE8M0 scales.
     ag_shard_bytes = _align_up(max_shard_rows * row_elems, IPC_SLAB_ALIGNMENT)
-    ag_sf_offset = _align_up(
-        ag_offset + world_size * ag_shard_bytes, IPC_SLAB_ALIGNMENT
-    )
     ag_sf_shard_bytes = _align_up(max_shard_rows * groups_k, IPC_SLAB_ALIGNMENT)
-    slot_bytes = _align_up(
-        ag_sf_offset + world_size * ag_sf_shard_bytes, IPC_SLAB_ALIGNMENT
-    )
+    rs_sf_offset = peers * rs_shard_bytes if rs_wire != "bf16" else 0
+    rs_sf_shard_bytes = ag_sf_shard_bytes if rs_wire != "bf16" else 0
+    ag_offset = peers * (rs_shard_bytes + rs_sf_shard_bytes)
+    ag_sf_offset = ag_offset + peers * ag_shard_bytes
+    slot_bytes = ag_sf_offset + peers * ag_sf_shard_bytes
     signal_bytes = _align_up(_SIGNAL_BYTES, IPC_SLAB_ALIGNMENT)
 
     return _WireMxfp8Layout(
@@ -424,7 +412,7 @@ def _make_layout(
         ag_sf_offset=ag_sf_offset,
         ag_sf_shard_bytes=ag_sf_shard_bytes,
         slot_bytes=slot_bytes,
-        slab_bytes=signal_bytes + 2 * slot_bytes,
+        slab_bytes=signal_bytes + slot_bytes,
     )
 
 
@@ -494,14 +482,9 @@ class PCIeWireMxfp8RSAG:
         self._closed = False
         self._capture_context_depth = 0
         self._capture_stream: Optional[torch.cuda.Stream] = None
-        # Always use device-side 2-slot epoch selection (slot_bias=0) so eager
-        # warmup compiles the exact same kernel specialization used during CUDA
-        # graph capture and never triggers a capture-time JIT compile.
-        self._device_slot_selection = True
-        self._device_slot_bias = 0
         self._owned_buffers: list[_OwnedSharedBuffer] = []
         self._signal_ptrs: tuple[int, ...] = ()
-        self._staging_ptrs: tuple[tuple[int, ...], tuple[int, ...]] = ((), ())
+        self._staging_ptrs: tuple[int, ...] = ()
         self._ipc_imports_closed = False
         self._ipc_exports_freed = False
         self._coordinated_close_complete = False
@@ -562,20 +545,10 @@ class PCIeWireMxfp8RSAG:
                 signal_ptrs = _pad_scalar_peer_ptrs(
                     peer_ptrs, rank=self.rank, world_size=self.world_size
                 )
-                staging_ptrs = (
-                    _pad_scalar_peer_ptrs(
-                        [p + layout.signal_bytes for p in peer_ptrs],
-                        rank=self.rank,
-                        world_size=self.world_size,
-                    ),
-                    _pad_scalar_peer_ptrs(
-                        [
-                            p + layout.signal_bytes + layout.slot_bytes
-                            for p in peer_ptrs
-                        ],
-                        rank=self.rank,
-                        world_size=self.world_size,
-                    ),
+                staging_ptrs = _pad_scalar_peer_ptrs(
+                    [p + layout.signal_bytes for p in peer_ptrs],
+                    rank=self.rank,
+                    world_size=self.world_size,
                 )
                 self._owned_buffers = [shared]
                 self._signal_ptrs = signal_ptrs
@@ -630,19 +603,9 @@ class PCIeWireMxfp8RSAG:
             "total_compression_ratio": baseline_total / fused_total,
         }
 
-    def _next_slot(self, *, capturing: bool) -> tuple[tuple[int, ...], int]:
-        if capturing and self._capture_context_depth <= 0:
-            raise RuntimeError(
-                "PCIeWireMxfp8RSAG capture requires entering runtime.capture()"
-            )
-        # Device-side epoch selection is always active (slot_bias=0): the kernel
-        # alternates slot 0 / slot 1 via graph_epoch_arrive_serialized for both
-        # eager and captured invocations with zero capture-time recompilation.
-        return self._staging_ptrs[0], self._device_slot_bias
-
     @contextmanager
     def capture(self, stream: Optional[torch.cuda.Stream] = None):
-        """Enable device-side alternating 2-slot selection during CUDA graph capture."""
+        """Bind graph capture to the stream that serializes this runtime's calls."""
         if self._closed:
             raise RuntimeError("PCIeWireMxfp8RSAG is closed")
         if self._capture_context_depth > 0:
@@ -701,8 +664,8 @@ class PCIeWireMxfp8RSAG:
 
         Preconditions: all ranks in the collective must launch in SPMD order with
         identical ``(rows, grid_x)`` and serialize consecutive calls on the same
-        CUDA stream (or ordered via cross-stream events) so the alternating
-        2-slot IPC epoch protocol cannot overlap two active collectives.
+        CUDA stream (or ordered via cross-stream events). The peer barriers
+        protect reuse of the single RS and AG staging regions between calls.
 
         Returns ``(out_values, out_scale_rows, out_scale_mma, residual_out)``.
         """
@@ -893,8 +856,10 @@ class PCIeWireMxfp8RSAG:
             raise ValueError(
                 f"grid_x must be in [1, {_MAX_BLOCKS}], got {requested_blocks}"
             )
-        blocks = min(requested_blocks, max(1, shard_rows))
-        staging_ptrs, slot_bias = self._next_slot(capturing=capturing)
+        # Preserve the kernel's contiguous row slices, but do not launch
+        # trailing empty CTAs that would still rendezvous twice with every peer.
+        rows_per_cta = (shard_rows + requested_blocks - 1) // requested_blocks
+        blocks = (shard_rows + rows_per_cta - 1) // rows_per_cta
         # Non-null fallback pointer for disabled optional outputs/inputs.
         dummy_ptr = int(out_values.data_ptr())
         with _device_guard(self.device):
@@ -914,7 +879,7 @@ class PCIeWireMxfp8RSAG:
                 residual_out_ptr=int(residual_out.data_ptr())
                 if residual_out is not None
                 else dummy_ptr,
-                staging_ptrs=staging_ptrs,
+                staging_ptrs=self._staging_ptrs,
                 signal_ptrs=self._signal_ptrs,
                 world_size=self.world_size,
                 rank=self.rank,
@@ -928,7 +893,6 @@ class PCIeWireMxfp8RSAG:
                 ag_shard_bytes=self._layout.ag_shard_bytes,
                 ag_sf_offset=self._layout.ag_sf_offset,
                 ag_sf_shard_bytes=self._layout.ag_sf_shard_bytes,
-                slot_bytes=self._layout.slot_bytes,
                 shard_rows=shard_rows,
                 grid_x=blocks,
                 has_residual=has_residual,
@@ -936,8 +900,6 @@ class PCIeWireMxfp8RSAG:
                 write_scale_rows=write_scale_rows,
                 write_scale_mma=write_scale_mma,
                 zero_centered=zero_centered,
-                device_slot_selection=self._device_slot_selection,
-                slot_bias=slot_bias,
                 threads=self.threads,
                 pairwise=self.pairwise,
                 release_dependents=release_dependents,
@@ -1012,7 +974,7 @@ class PCIeWireMxfp8RSAG:
         if not remaining:
             self._ipc_exports_freed = True
             self._signal_ptrs = ()
-            self._staging_ptrs = ((), ())
+            self._staging_ptrs = ()
         if failures:
             _raise_local_cleanup_errors(
                 "PCIe wire-mxfp8 RSAG", "IPC export free", failures

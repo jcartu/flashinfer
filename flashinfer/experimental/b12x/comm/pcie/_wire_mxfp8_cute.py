@@ -15,9 +15,12 @@ Fuses four sequential TP/SP stages into one CUDA-graph-capturable launch:
   4. Second per-CTA barrier + peer MXFP8 receive with fused CUTLASS 128x4 MMA
      scale swizzling.
 
-RS and AG staging occupy disjoint byte ranges inside each alternating IPC slot
-so Phase 2 peer AG writes cannot race with peer Phase 2 RS reads, and two full
-all-rank barriers separate consecutive reuses of either slot.
+RS and AG use separate regions, each with one shard per remote sender. A rank
+cannot finish a call until every matching peer CTA has passed its last RS
+read and signaled barrier 2. Its next RS push is therefore safe. The next AG
+push must pass barrier 1 of the new call, so every peer has finished its old
+AG reads. This holds for changing grids because launches are serialized per
+rank and every CTA participates in both barriers. No payload epoch is needed.
 """
 
 from __future__ import annotations
@@ -55,19 +58,14 @@ from b12x._lib.utils.device import current_cuda_stream, require_min_compute_sms
 from b12x._lib.utils.pointers import make_ptr
 
 from ._cute_intrinsics import (
-    graph_epoch_arrive_serialized,
-    ld_relaxed_gpu_u32,
     ld_relaxed_sys_global_v4_u32,
     pack_f32x2_to_bf16x2,
     st_relaxed_sys_global_v4_u32,
-    sync_threads_after_u32,
     unpack_bf16x2,
 )
 from ._dcp_cute_common import _fence_acquire_sys
 from ._twoshot_cute import (
     _FLAG_STRIDE,
-    _GRAPH_BLOCKS_ARRIVED_OFFSET,
-    _GRAPH_EPOCH_OFFSET,
     _MAX_BLOCKS,
     _MAX_RANKS,
     _SELF_COUNTER_BYTES,
@@ -168,8 +166,6 @@ class _WireMxfp8RSAGLaunch:
         write_scale_rows: bool,
         write_scale_mma: bool,
         zero_centered: bool,
-        device_slot_selection: bool,
-        slot_bias: int,
         threads: int = _DEFAULT_THREADS,
         pairwise: bool = False,
         release_dependents: bool = False,
@@ -201,8 +197,6 @@ class _WireMxfp8RSAGLaunch:
         self._write_scale_rows = bool(write_scale_rows)
         self._write_scale_mma = bool(write_scale_mma)
         self._zero_centered = bool(zero_centered)
-        self._device_slot_selection = bool(device_slot_selection)
-        self._slot_bias = int(slot_bias) & 1
         self._threads = int(threads)
         self._warps = self._threads // _WARP_SIZE
         self._pairwise = bool(pairwise)
@@ -242,7 +236,6 @@ class _WireMxfp8RSAGLaunch:
         ag_shard_bytes: Int64,
         ag_sf_offset: Int64,
         ag_sf_shard_bytes: Int64,
-        slot_bytes: Int64,
         shard_rows: Int32,
         grid_x: Int32,
         stream: cuda.CUstream,
@@ -279,7 +272,6 @@ class _WireMxfp8RSAGLaunch:
             ag_shard_bytes,
             ag_sf_offset,
             ag_sf_shard_bytes,
-            slot_bytes,
             shard_rows,
         ).launch(
             grid=(grid_x, 1, 1),
@@ -329,12 +321,20 @@ class _WireMxfp8RSAGLaunch:
         return (local_rank + peer_index) % Int32(self._world_size)
 
     @cute.jit
+    def _send_slot(self, peer_index: Int32) -> Int64:
+        # Receivers read slots 0..W-2 in their original peer order. XOR is
+        # self-inverse; rotating by i is undone by rotating by W-i.
+        if cutlass.const_expr(self._pairwise):
+            return Int64(peer_index - Int32(1))
+        return Int64(Int32(self._world_size - 1) - peer_index)
+
+    @cute.jit
     def _barrier(self, signals: Sequence[cute.Pointer], local_rank: Int32) -> None:
         tidx, _, _ = cute.arch.thread_idx()
         bidx, _, _ = cute.arch.block_idx()
         _fence_sc_sys()
         cute.arch.barrier()
-        if tidx < Int32(self._world_size):
+        if tidx < Int32(self._world_size) and tidx != local_rank:
             self_base = Int64(signals[self._rank].toint())
             self_counter_address = self_base + (
                 Int64(bidx) * Int64(_MAX_RANKS) + Int64(tidx)
@@ -376,7 +376,6 @@ class _WireMxfp8RSAGLaunch:
         self,
         inp_base: Int64,
         staging: Sequence[cute.Pointer],
-        staging_slot_offset: Int64,
         local_rank: Int32,
         rs_shard_bytes: Int64,
         shard_rows: Int32,
@@ -391,8 +390,7 @@ class _WireMxfp8RSAGLaunch:
             dst = self._peer_rank(local_rank, peer_index)
             dst_base = (
                 self._select_address(staging, dst)
-                + staging_slot_offset
-                + Int64(local_rank) * rs_shard_bytes
+                + self._send_slot(peer_index) * rs_shard_bytes
             )
             src_shard_base = inp_base + Int64(dst) * Int64(shard_rows) * row_bytes
             row = row_begin
@@ -413,7 +411,6 @@ class _WireMxfp8RSAGLaunch:
         self,
         inp_base: Int64,
         staging: Sequence[cute.Pointer],
-        staging_slot_offset: Int64,
         local_rank: Int32,
         rs_shard_bytes: Int64,
         rs_sf_offset: Int64,
@@ -435,11 +432,10 @@ class _WireMxfp8RSAGLaunch:
         peer_index = Int32(1)
         while peer_index < Int32(self._world_size):
             dst = self._peer_rank(local_rank, peer_index)
-            dst_slot = self._select_address(staging, dst) + staging_slot_offset
-            dst_val_shard = dst_slot + Int64(local_rank) * rs_shard_bytes
-            dst_sf_shard = (
-                dst_slot + rs_sf_offset + Int64(local_rank) * rs_sf_shard_bytes
-            )
+            dst_slot = self._select_address(staging, dst)
+            slot = self._send_slot(peer_index)
+            dst_val_shard = dst_slot + slot * rs_shard_bytes
+            dst_sf_shard = dst_slot + rs_sf_offset + slot * rs_sf_shard_bytes
             src_shard_base = inp_base + Int64(dst) * Int64(shard_rows) * bf16_row_bytes
 
             row = row_begin
@@ -538,9 +534,10 @@ class _WireMxfp8RSAGLaunch:
 
             peer_index = Int32(1)
             while peer_index < Int32(self._world_size):
-                src = self._peer_rank(local_rank, peer_index)
                 peer_row = (
-                    local_slot + Int64(src) * rs_shard_bytes + Int64(row) * row_bytes
+                    local_slot
+                    + Int64(peer_index - Int32(1)) * rs_shard_bytes
+                    + Int64(row) * row_bytes
                 )
                 pw0, pw1, pw2, pw3 = ld_relaxed_sys_global_v4_u32(peer_row + off)
                 p0, p1 = unpack_bf16x2(pw0)
@@ -641,11 +638,10 @@ class _WireMxfp8RSAGLaunch:
         while group_tile < Int32(self._k_tiles_4):
             # Load each remote peer's packed 4-group UE8M0 word once per tile.
             for peer_idx in cutlass.range_constexpr(1, self._world_size):
-                src = self._peer_rank(local_rank, Int32(peer_idx))
                 peer_sf_row = (
                     local_slot
                     + rs_sf_offset
-                    + Int64(src) * rs_sf_shard_bytes
+                    + Int64(peer_idx - 1) * rs_sf_shard_bytes
                     + Int64(row) * sf_row_bytes
                 )
                 sf_w = Uint32(0)
@@ -666,10 +662,9 @@ class _WireMxfp8RSAGLaunch:
                 )
 
                 for peer_idx in cutlass.range_constexpr(1, self._world_size):
-                    src = self._peer_rank(local_rank, Int32(peer_idx))
                     peer_val_row = (
                         local_slot
-                        + Int64(src) * rs_shard_bytes
+                        + Int64(peer_idx - 1) * rs_shard_bytes
                         + Int64(row) * fp8_row_bytes
                     )
                     sf_byte = (peer_sf_words[peer_idx] >> Uint32(j * 8)) & Uint32(0xFF)
@@ -734,7 +729,6 @@ class _WireMxfp8RSAGLaunch:
         out_scale_rows_base: Int64,
         out_scale_mma_base: Int64,
         staging: Sequence[cute.Pointer],
-        staging_slot_offset: Int64,
         ag_offset: Int64,
         ag_shard_bytes: Int64,
         ag_sf_offset: Int64,
@@ -855,12 +849,13 @@ class _WireMxfp8RSAGLaunch:
             peer_index = Int32(1)
             while peer_index < Int32(self._world_size):
                 dst = self._peer_rank(local_rank, peer_index)
-                dst_slot = self._select_address(staging, dst) + staging_slot_offset
+                dst_slot = self._select_address(staging, dst)
+                slot = self._send_slot(peer_index)
                 if in_bounds and ((lane & Int32(1)) == Int32(0)):
                     dst_val_row = (
                         dst_slot
                         + ag_offset
-                        + Int64(local_rank) * ag_shard_bytes
+                        + slot * ag_shard_bytes
                         + Int64(row) * fp8_row_bytes
                     )
                     st_relaxed_sys_global_v4_u32(
@@ -870,7 +865,7 @@ class _WireMxfp8RSAGLaunch:
                     dst_sf_row = (
                         dst_slot
                         + ag_sf_offset
-                        + Int64(local_rank) * ag_sf_shard_bytes
+                        + slot * ag_sf_shard_bytes
                         + Int64(row) * sf_row_bytes
                     )
                     _st_relaxed_sys_u32(dst_sf_row + Int64(half_group0), packed_sf)
@@ -912,7 +907,6 @@ class _WireMxfp8RSAGLaunch:
         ag_shard_bytes: Int64,
         ag_sf_offset: Int64,
         ag_sf_shard_bytes: Int64,
-        slot_bytes: Int64,
         shard_rows: Int32,
     ) -> None:
         staging = (
@@ -961,22 +955,6 @@ class _WireMxfp8RSAGLaunch:
         if row_end > shard_rows:
             row_end = shard_rows
 
-        # Graph-safe 2-slot epoch selection (retire before Phase 1 push).
-        staging_slot_offset = Int64(0)
-        if cutlass.const_expr(self._device_slot_selection):
-            self_signal = Int64(signals[self._rank].toint())
-            generation = ld_relaxed_gpu_u32(self_signal + Int64(_GRAPH_EPOCH_OFFSET))
-            generation = sync_threads_after_u32(generation)
-            staging_slot_offset = (
-                Int64((generation + Uint32(self._slot_bias)) % Uint32(2)) * slot_bytes
-            )
-            if Int32(tidx) == Int32(self._threads - 1):
-                graph_epoch_arrive_serialized(
-                    self_signal + Int64(_GRAPH_EPOCH_OFFSET),
-                    self_signal + Int64(_GRAPH_BLOCKS_ARRIVED_OFFSET),
-                    Uint32(gdim),
-                )
-
         inp_base = Int64(inp.toint())
         residual_base = Int64(residual.toint())
         norm_weight_base = Int64(norm_weight.toint())
@@ -984,14 +962,13 @@ class _WireMxfp8RSAGLaunch:
         out_scale_rows_base = Int64(out_scale_rows.toint())
         out_scale_mma_base = Int64(out_scale_mma.toint())
         residual_out_base = Int64(residual_out.toint())
-        local_slot = Int64(staging[self._rank].toint()) + staging_slot_offset
+        local_slot = Int64(staging[self._rank].toint())
 
         # Phase 1: Push RS shards to remote peers.
         if cutlass.const_expr(self._rs_wire == "bf16"):
             self._push_rs_bf16(
                 inp_base,
                 staging,
-                staging_slot_offset,
                 local_rank,
                 rs_shard_bytes,
                 shard_rows,
@@ -1002,7 +979,6 @@ class _WireMxfp8RSAGLaunch:
             self._push_rs_wht_mxfp8(
                 inp_base,
                 staging,
-                staging_slot_offset,
                 local_rank,
                 rs_shard_bytes,
                 rs_sf_offset,
@@ -1070,7 +1046,6 @@ class _WireMxfp8RSAGLaunch:
                 out_scale_rows_base,
                 out_scale_mma_base,
                 staging,
-                staging_slot_offset,
                 ag_offset,
                 ag_shard_bytes,
                 ag_sf_offset,
@@ -1095,8 +1070,9 @@ class _WireMxfp8RSAGLaunch:
         peer_index = Int32(1)
         while peer_index < Int32(self._world_size):
             src = self._peer_rank(local_rank, peer_index)
-            src_val_shard = local_slot + ag_offset + Int64(src) * ag_shard_bytes
-            src_sf_shard = local_slot + ag_sf_offset + Int64(src) * ag_sf_shard_bytes
+            slot = Int64(peer_index - Int32(1))
+            src_val_shard = local_slot + ag_offset + slot * ag_shard_bytes
+            src_sf_shard = local_slot + ag_sf_offset + slot * ag_sf_shard_bytes
             row = row_begin
             while row < row_end:
                 global_row = src * shard_rows + row
@@ -1170,8 +1146,6 @@ def _compiled_wire_mxfp8_rsag(
     write_scale_rows: bool,
     write_scale_mma: bool,
     zero_centered: bool,
-    device_slot_selection: bool,
-    slot_bias: int,
     threads: int,
     pairwise: bool,
     release_dependents: bool,
@@ -1188,8 +1162,6 @@ def _compiled_wire_mxfp8_rsag(
         write_scale_rows=write_scale_rows,
         write_scale_mma=write_scale_mma,
         zero_centered=zero_centered,
-        device_slot_selection=device_slot_selection,
-        slot_bias=slot_bias,
         threads=threads,
         pairwise=pairwise,
         release_dependents=release_dependents,
@@ -1204,8 +1176,6 @@ def _compiled_wire_mxfp8_rsag(
         bool(write_scale_rows),
         bool(write_scale_mma),
         bool(zero_centered),
-        bool(device_slot_selection),
-        int(slot_bias) & 1,
         int(threads),
         bool(pairwise),
         bool(release_dependents),
@@ -1215,7 +1185,7 @@ def _compiled_wire_mxfp8_rsag(
     )
     spec = KernelCompileSpec.from_key(
         "comm.pcie_wire_mxfp8.rs_rmsnorm_mxfp8_ag",
-        1,
+        2,
         cache_key,
         labels=(
             "world_size",
@@ -1227,8 +1197,6 @@ def _compiled_wire_mxfp8_rsag(
             "write_scale_rows",
             "write_scale_mma",
             "zero_centered",
-            "device_slot_selection",
-            "slot_bias",
             "threads",
             "pairwise",
             "release_dependents",
@@ -1257,7 +1225,6 @@ def _compiled_wire_mxfp8_rsag(
         Int64(0),
         Int64(0),
         Int64(0),
-        Int64(0),
         Int32(0),
         Int32(1),
         current_cuda_stream(),
@@ -1276,8 +1243,6 @@ def get_wire_mxfp8_rsag_launcher(
     write_scale_rows: bool = True,
     write_scale_mma: bool = True,
     zero_centered: bool = False,
-    device_slot_selection: bool = False,
-    slot_bias: int = 0,
     threads: int = _DEFAULT_THREADS,
     pairwise: bool = False,
     release_dependents: bool = False,
@@ -1295,8 +1260,6 @@ def get_wire_mxfp8_rsag_launcher(
         bool(write_scale_rows),
         bool(write_scale_mma),
         bool(zero_centered),
-        bool(device_slot_selection),
-        int(slot_bias) & 1,
         int(threads),
         bool(pairwise),
         bool(release_dependents),
@@ -1327,7 +1290,6 @@ def launch_wire_mxfp8_rsag(
     ag_shard_bytes: int,
     ag_sf_offset: int,
     ag_sf_shard_bytes: int,
-    slot_bytes: int,
     shard_rows: int,
     grid_x: int,
     has_residual: bool = False,
@@ -1335,8 +1297,6 @@ def launch_wire_mxfp8_rsag(
     write_scale_rows: bool = True,
     write_scale_mma: bool = True,
     zero_centered: bool = False,
-    device_slot_selection: bool = False,
-    slot_bias: int = 0,
     threads: int = _DEFAULT_THREADS,
     pairwise: bool = False,
     release_dependents: bool = False,
@@ -1356,8 +1316,6 @@ def launch_wire_mxfp8_rsag(
         write_scale_rows=write_scale_rows,
         write_scale_mma=write_scale_mma,
         zero_centered=zero_centered,
-        device_slot_selection=device_slot_selection,
-        slot_bias=slot_bias,
         threads=threads,
         pairwise=pairwise,
         release_dependents=release_dependents,
@@ -1417,7 +1375,6 @@ def launch_wire_mxfp8_rsag(
         Int64(ag_shard_bytes),
         Int64(ag_sf_offset),
         Int64(ag_sf_shard_bytes),
-        Int64(slot_bytes),
         Int32(shard_rows),
         Int32(grid_x),
         cuda_stream,
