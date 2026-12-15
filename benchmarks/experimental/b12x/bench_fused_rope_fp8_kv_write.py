@@ -86,11 +86,11 @@ def _eager_rmsnorm_f64(
     eps: float,
     weight_offset: float,
 ) -> torch.Tensor:
-    """Arithmetic-equivalent eager FP64 RMSNorm matching the fused kernel contract."""
+    """Use FP64 RMSNorm as a fixed reference for both fused precisions."""
     xf = x.to(torch.float64)
     eps_f32 = float(torch.tensor(eps, dtype=torch.float32).item())
     denom = (xf * xf).mean(dim=-1, keepdim=True) + eps_f32
-    inv_rms = torch.where(denom > 0.0, torch.rsqrt(denom), torch.zeros_like(denom))
+    inv_rms = torch.where(denom == 0.0, 0.0, torch.rsqrt(denom))
     y = (xf * inv_rms).to(torch.float32)
     if w is not None:
         y = y * (w.to(torch.float32) + float(weight_offset)).view(1, 1, -1)
@@ -243,6 +243,7 @@ def _run_case(
     *,
     kv_dtype: str,
     emit_q_fp8: bool,
+    fp64_norm: bool,
     warmup: int,
     iters: int,
     flush_buf: torch.Tensor,
@@ -320,7 +321,7 @@ def _run_case(
         dtype=kv_torch_dtype,
     )
 
-    # Eager FP64 oracle buffers (parity reference + eager_us column)
+    # Shared eager reference buffers for both fused precisions (eager_us).
     q_out_base = torch.empty_like(q)
     q_fp8_base = (
         torch.empty(q.shape, device=device, dtype=torch.float8_e4m3fn)
@@ -471,6 +472,7 @@ def _run_case(
         emit_v_bf16=False,
         positions_i64=True,
         slot_mapping_i64=True,
+        fp64_norm=fp64_norm,
         use_pdl=True,
         device_ordinal=device.index,
     )
@@ -523,8 +525,7 @@ def _run_case(
     ) as kv_decl:
 
         def _staged_baseline():
-            # Arithmetic-equivalent eager FP64 RMSNorm + FP32 RoPE + b12x paged_kv_write
-            # (+ b12x static_fp8_quant when emit_q_fp8=True), used as parity oracle.
+            # Keep the reference at FP64 RMSNorm and FP32 RoPE regardless of fp64_norm.
             qf = (
                 _eager_rmsnorm_f64(q, qw, eps=eps, weight_offset=shape.weight_offset)
                 if shape.has_q_norm
@@ -619,6 +620,7 @@ def _run_case(
             rope_style=shape.rope_style,
             eps=eps,
             weight_offset=shape.weight_offset,
+            fp64_norm=fp64_norm,
             use_pdl=True,
             compiled=bundle,
         )
@@ -651,6 +653,7 @@ def _run_case(
                 rope_style=shape.rope_style,
                 eps=eps,
                 weight_offset=shape.weight_offset,
+                fp64_norm=fp64_norm,
                 use_pdl=True,
                 compiled=bundle,
             )
@@ -902,6 +905,11 @@ def main() -> int:
         default="float8_e4m3fn",
     )
     parser.add_argument("--emit-q-fp8", action="store_true")
+    parser.add_argument(
+        "--fp64-norm",
+        action="store_true",
+        help="Use FP64 RMSNorm in the fused kernel instead of FP32.",
+    )
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=60)
     parser.add_argument("--flush-mib", type=int, default=128)
@@ -922,10 +930,11 @@ def main() -> int:
     if not shapes:
         raise SystemExit(f"Unknown --shape {args.shape!r}")
 
+    norm_precision = "fp64" if args.fp64_norm else "fp32"
     if args.dry_run:
         print(
             f"[DRY-RUN] FusedRopeFp8KvWriteKernel vs shipping FlashInfer/b12x "
-            f"(prod + prod_rope + eager_fp64 oracle) | "
+            f"(prod + prod_rope + eager reference) | norm={norm_precision} oracle_norm=fp64 "
             f"kv_dtype={args.kv_dtype} emit_q_fp8={args.emit_q_fp8} "
             f"shapes={len(shapes)} tokens={len(DEFAULT_TOKENS)}"
         )
@@ -964,7 +973,8 @@ def main() -> int:
         f"FusedRopeFp8KvWriteKernel Benchmark vs shipping FlashInfer/b12x "
         f"(prod=fi.norm + fi.rope + {'b12x.static_fp8_quant + ' if args.emit_q_fp8 else ''}"
         f"b12x.paged_kv_write; rope=fi.norm + fi.rope_quantize_fp8_append_paged_kv_cache; "
-        f"eager=FP64 parity oracle) | kv_dtype={args.kv_dtype} | timing=median after "
+        f"eager=reference) | norm={norm_precision} oracle_norm=fp64 "
+        f"kv_dtype={args.kv_dtype} | timing=median after "
         f"{eff_flush_bytes / (1024 * 1024):.1f} MiB RMW L2 eviction sweep "
         f"(L2={l2_bytes / (1024 * 1024):.1f} MiB) | iters={args.iters}"
     )
@@ -980,6 +990,7 @@ def main() -> int:
                 t,
                 kv_dtype=args.kv_dtype,
                 emit_q_fp8=args.emit_q_fp8,
+                fp64_norm=args.fp64_norm,
                 warmup=args.warmup,
                 iters=args.iters,
                 flush_buf=flush_buf,

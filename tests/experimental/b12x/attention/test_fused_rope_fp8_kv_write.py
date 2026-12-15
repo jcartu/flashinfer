@@ -125,7 +125,7 @@ def _ref_rmsnorm_f64(
     mean_sq = (xf * xf).mean(dim=-1, keepdim=True)
     eps_f32 = float(torch.tensor(eps, dtype=torch.float32).item())
     denom = mean_sq + eps_f32
-    inv_rms = torch.where(denom > 0.0, torch.rsqrt(denom), torch.zeros_like(denom))
+    inv_rms = torch.where(denom == 0.0, 0.0, torch.rsqrt(denom))
     normed = (xf * inv_rms).to(torch.float32)
     if weight is not None:
         wf = weight.to(torch.float32) + float(weight_offset)
@@ -405,6 +405,7 @@ def test_kernel_param_validation_cpu():
         "emit_v_bf16",
         "positions_i64",
         "slot_mapping_i64",
+        "fp64_norm",
         "use_pdl",
     ):
         with pytest.raises(TypeError):
@@ -1074,6 +1075,59 @@ def test_offline_sm120_compile_exec_cache_and_plan_compilations_cpu():
             assert len(b.programs) == 1
 
 
+def test_fp64_norm_cache_and_launch_mismatch_cpu():
+    clear_fused_rope_fp8_kv_write_cache()
+    with (
+        mock.patch.object(torch.cuda, "is_available", return_value=False),
+        mock.patch.object(mod, "b12x_compile", wraps=mod.b12x_compile) as compiler,
+    ):
+        bundles = [
+            compile_fused_rope_fp8_kv_write(
+                max_tokens=4,
+                num_q_heads=1,
+                num_kv_heads=1,
+                head_dim_k=64,
+                rotary_dim=0,
+                kv_dtype="bfloat16",
+                has_v_norm=True,
+                fp64_norm=fp64_norm,
+                device_ordinal=0,
+            )
+            for fp64_norm in (False, True)
+        ]
+    assert len(mod._EXEC_CACHE) == 2
+    assert program_keys(bundles[0]) != program_keys(bundles[1])
+    spec32, spec64 = (call.kwargs["compile_spec"] for call in compiler.call_args_list)
+    assert spec32.hash_key != spec64.hash_key
+
+    q, k, v = torch.empty((3, 4, 1, 64), dtype=torch.bfloat16)
+    kc, vc = torch.empty((2, 1, 16, 1, 64), dtype=torch.bfloat16)
+    slots = torch.arange(4)
+    weight = torch.ones(64, dtype=torch.bfloat16)
+    for compiled_fp64, bundle in zip((False, True), bundles):
+        # Only a matching specialization should reach the device check.
+        for fp64_norm, error in (
+            (compiled_fp64, "requires CUDA tensors"),
+            (not compiled_fp64, "compiled bundle specialization does not match"),
+        ):
+            with pytest.raises(ValueError, match=error):
+                launch_fused_rope_fp8_kv_write(
+                    q,
+                    k,
+                    v,
+                    kc,
+                    vc,
+                    slots,
+                    q_out=q,
+                    q_norm_weight=weight,
+                    k_norm_weight=weight,
+                    v_norm=True,
+                    fp64_norm=fp64_norm,
+                    compiled=bundle,
+                )
+    clear_fused_rope_fp8_kv_write_cache()
+
+
 def test_cold_plan_compilations_does_not_poison_caches_cpu():
     from b12x._lib.compile_plan import DeferredCuTeKernel, ProgramKey
 
@@ -1350,6 +1404,47 @@ def test_all_9_head_dim_pairs_and_dual_oracle_gpu(
     )
     assert torch.equal(k_cache.view(torch.uint8), kc_ref.view(torch.uint8))
     assert torch.equal(v_cache.view(torch.uint8), vc_ref.view(torch.uint8))
+
+
+def test_fp64_norm_oracle_and_fp32_agreement_gpu():
+    device = _require_sm120()
+    qkv = torch.arange(3 * 4 * 64, device=device).to(torch.bfloat16)
+    q, k, v = qkv.view(3, 4, 1, 64)
+    q[1].zero_()
+    q[2, 0, 0] = float("nan")
+    # Squaring this head overflows FP32, so an ignored FP64 opt-in cannot pass.
+    q[3].fill_(2.0**64)
+    weight = torch.linspace(0.5, 1.5, 64, device=device, dtype=torch.bfloat16)
+    slots = torch.arange(4, device=device)
+
+    def run(fp64_norm):
+        q_out = torch.empty_like(q)
+        kc, vc = torch.empty((2, 1, 16, 1, 64), device=device, dtype=torch.bfloat16)
+        launch_fused_rope_fp8_kv_write(
+            q,
+            k,
+            v,
+            kc,
+            vc,
+            slots,
+            q_out=q_out,
+            q_norm_weight=weight,
+            k_norm_weight=weight,
+            v_norm=True,
+            eps=0.0,
+            fp64_norm=fp64_norm,
+        )
+        return q_out, kc[0, :4], vc[0, :4]
+
+    fp32 = run(False)
+    fp64 = run(True)
+    for x, w, out32, out64 in zip((q, k, v), (weight, weight, None), fp32, fp64):
+        ref = _ref_rmsnorm_f64(x, w, eps=0.0, weight_offset=0.0).to(torch.bfloat16)
+        torch.testing.assert_close(out64, ref, rtol=0, atol=0, equal_nan=True)
+        n = 3 if x is q else 4
+        torch.testing.assert_close(
+            out32[:n], out64[:n], rtol=1e-2, atol=0, equal_nan=True
+        )
 
 
 def test_discriminating_fp8_q_mul_inv_vs_kv_div_scale_gpu():
