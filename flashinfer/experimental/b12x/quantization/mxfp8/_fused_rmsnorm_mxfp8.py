@@ -3,12 +3,10 @@
 ``FusedRmsNormMxfp8Kernel`` fuses:
 1. Optional residual addition (``h = x + residual``, storing ``residual_out``
    either in-place or out-of-place).
-2. Pure-FP64 single-pass RMSNorm reduction (single HBM read per row across the
-   entire ``K in [64, 8192]``, ``K % 64 == 0`` range, zero SMEM activation
-   staging, overflow/underflow-safe across full BF16/FP16 dynamic range and
-   ``eps`` up to ``FLT_MAX``, single-rounding FP64->FP32 normalization, exact
-   ``NaN`` and ``+inf`` propagation; uses IEEE 754 FP64 warp-butterfly + CTA
-   tree reduction with standard FP64 reduction-order non-associativity).
+2. RMSNorm with FP32 reduction by default (``fp64_norm=False``). Rows at risk
+   of overflow or underflow are reduced again in FP64 from registers, without
+   rereading activations. ``fp64_norm=True`` uses FP64 reduction and normalization
+   for every row. All-zero rows stay zero even with ``eps=0``.
 3. Optional BF16/FP16 normed activation output (``normed_out``) and Gemma-style
    ``weight_offset``.
 4. Inline block-32 MXFP8 E4M3 quantization (``cvt.rn.satfinite.e4m3x2.f32``)
@@ -45,7 +43,7 @@ from b12x._lib.intrinsics.conversion import (
     pack_f32x2_to_bf16x2,
     pack_f32x2_to_f16x2,
 )
-from b12x._lib.intrinsics.math import fabs_f32, fmax_f32
+from b12x._lib.intrinsics.math import div_rn_f32, fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_nc_v2_u32,
@@ -123,24 +121,6 @@ def _u32_to_f32(bits: Uint32, *, loc=None, ip=None) -> Float32:
             [Uint32(bits).ir_value(loc=loc, ip=ip)],
             "mov.b32 $0, $1;",
             "=f,r",
-            has_side_effects=False,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
-
-
-@dsl_user_op
-def _f32_to_f64_ptx(val: Float32, *, loc=None, ip=None) -> Float64:
-    """Exact widening conversion from FP32 to FP64."""
-    return Float64(
-        llvm.inline_asm(
-            T.f64(),
-            [Float32(val).ir_value(loc=loc, ip=ip)],
-            "cvt.f64.f32 $0, $1;",
-            "=d,f",
             has_side_effects=False,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -424,7 +404,7 @@ class FusedRmsNormMxfp8Kernel:
     each 8-lane subgroup owns one block-32 MXFP8 group; each 32-lane warp owns
     one 4-group ``k_tile`` (128 elements) and emits a single 32-bit packed UE8M0
     scale word. Keeps activations 100% in registers across ``K in [64, 8192]``
-    with 104 bytes payload (112 bytes 16-byte-aligned) of static shared memory.
+    with 72 bytes payload (80 bytes 16-byte-aligned) of static shared memory.
     """
 
     def __init__(
@@ -491,7 +471,6 @@ class FusedRmsNormMxfp8Kernel:
         SharedStorage.__annotations__ = {
             "warp_sum_lo": cute.struct.Align[cute.struct.MemRange[Uint32, _WARPS], 16],
             "warp_sum_hi": cute.struct.Align[cute.struct.MemRange[Uint32, _WARPS], 16],
-            "warp_flags": cute.struct.Align[cute.struct.MemRange[Int32, _WARPS], 16],
             "inv_rms_u32": cute.struct.Align[cute.struct.MemRange[Uint32, 2], 16],
         }
         return cute.struct(SharedStorage)
@@ -567,11 +546,9 @@ class FusedRmsNormMxfp8Kernel:
         storage = cutlass.utils.SmemAllocator().allocate(self._shared_storage_cls())
         warp_sum_lo = storage.warp_sum_lo.get_tensor(cute.make_layout((_WARPS,)))
         warp_sum_hi = storage.warp_sum_hi.get_tensor(cute.make_layout((_WARPS,)))
-        warp_flags = storage.warp_flags.get_tensor(cute.make_layout((_WARPS,)))
         inv_rms_u32 = storage.inv_rms_u32.get_tensor(cute.make_layout((2,)))
 
-        # Keep activations register-resident; reload L1-cached weights vectorized in pass 2
-        # to keep register usage <= 64 (2x SM120 occupancy at K=7168).
+        # Keep activations in registers and defer weight loads until normalization.
         h_reg = cute.make_rmem_tensor((self.iters * 4,), Float32)
 
         k_f32 = Float32(float(self.k))
@@ -581,12 +558,9 @@ class FusedRmsNormMxfp8Kernel:
             row_i64 = Int64(row)
             row_elem_base = row_i64 * Int64(self.k)
 
-            # 1. Single HBM read per row (+ optional residual add/store) + pure-FP64
-            # sum-of-squares and non-finite flag tracking (no overflow/underflow or
-            # FP32 reduction loss across the full BF16/FP16 dynamic range).
-            local_sum_sq = Float64(0.0)
+            # 1. Accumulate FP32 squares while loading unless every row uses FP64.
+            # Keep the rounded residual in h_reg for the range fallback as well.
             local_sum_sq_f32 = Float32(0.0)
-            local_flags = Int32(0)  # bit 0: has_nan, bit 1: has_inf
             for it in cutlass.range_constexpr(self.iters):
                 col0 = Int32(it * _ELEMS_PER_ITER) + tid * Int32(4)
                 if col0 < Int32(self.k):
@@ -617,15 +591,7 @@ class FusedRmsNormMxfp8Kernel:
                     h_reg[it * 4 + 2] = h2
                     h_reg[it * 4 + 3] = h3
 
-                    if cutlass.const_expr(self.fp64_norm):
-                        for j in cutlass.range_constexpr(4):
-                            hv = h_reg[it * 4 + j]
-                            is_n = _is_nan_f32(hv)
-                            is_i = _is_inf_f32(hv)
-                            local_flags = local_flags | is_n | (is_i << Int32(1))
-                            if is_n == Int32(0) and is_i == Int32(0):
-                                local_sum_sq = _f64_fma_f32_sq_ptx(hv, local_sum_sq)
-                    else:
+                    if cutlass.const_expr(not self.fp64_norm):
                         local_sum_sq_f32 = (
                             local_sum_sq_f32 + h0 * h0 + h1 * h1 + h2 * h2 + h3 * h3
                         )
@@ -633,61 +599,10 @@ class FusedRmsNormMxfp8Kernel:
                     for j in cutlass.range_constexpr(4):
                         h_reg[it * 4 + j] = Float32(0.0)
 
-            # 2. Warp + CTA reduction -> inv_rms (FP32 default for SM120 speed, optional FP64).
-            inv_rms_f64 = Float64(0.0)
+            # 2. Use the existing CTA broadcast to select the precision uniformly.
+            # A safe FP32 inverse is always positive; zero requests FP64 instead.
             inv_rms_f32 = Float32(0.0)
-            if cutlass.const_expr(self.fp64_norm):
-                for shift in (16, 8, 4, 2, 1):
-                    peer_lo = cute.arch.shuffle_sync_bfly(
-                        _f64_lo_u32_ptx(local_sum_sq), offset=shift
-                    )
-                    peer_hi = cute.arch.shuffle_sync_bfly(
-                        _f64_hi_u32_ptx(local_sum_sq), offset=shift
-                    )
-                    local_sum_sq = _f64_add_ptx(
-                        local_sum_sq, _u32x2_to_f64_ptx(peer_lo, peer_hi)
-                    )
-                    local_flags = local_flags | cute.arch.shuffle_sync_bfly(
-                        local_flags, offset=shift
-                    )
-                if lane == Int32(0):
-                    warp_sum_lo[warp] = _f64_lo_u32_ptx(local_sum_sq)
-                    warp_sum_hi[warp] = _f64_hi_u32_ptx(local_sum_sq)
-                    warp_flags[warp] = local_flags
-                cute.arch.sync_threads()
-
-                if warp == Int32(0):
-                    w_sq = Float64(0.0)
-                    w_fl = Int32(0)
-                    if lane < Int32(_WARPS):
-                        w_sq = _u32x2_to_f64_ptx(warp_sum_lo[lane], warp_sum_hi[lane])
-                        w_fl = warp_flags[lane]
-                    for shift in (4, 2, 1):
-                        p_lo = cute.arch.shuffle_sync_bfly(
-                            _f64_lo_u32_ptx(w_sq), offset=shift
-                        )
-                        p_hi = cute.arch.shuffle_sync_bfly(
-                            _f64_hi_u32_ptx(w_sq), offset=shift
-                        )
-                        w_sq = _f64_add_ptx(w_sq, _u32x2_to_f64_ptx(p_lo, p_hi))
-                        w_fl = w_fl | cute.arch.shuffle_sync_bfly(w_fl, offset=shift)
-                    if lane == Int32(0):
-                        has_row_nan = w_fl & Int32(1)
-                        has_row_inf = (w_fl >> Int32(1)) & Int32(1)
-                        row_inv_rms = Float64(0.0)
-                        if has_row_nan != Int32(0):
-                            row_inv_rms = _f32_to_f64_ptx(
-                                _u32_to_f32(Uint32(0x7FC00000))
-                            )
-                        elif has_row_inf != Int32(0):
-                            row_inv_rms = Float64(0.0)
-                        else:
-                            row_inv_rms = _inv_rms_from_sum_sq_f64_ptx(w_sq, k_f32, eps)
-                        inv_rms_u32[0] = _f64_lo_u32_ptx(row_inv_rms)
-                        inv_rms_u32[1] = _f64_hi_u32_ptx(row_inv_rms)
-                cute.arch.sync_threads()
-                inv_rms_f64 = _u32x2_to_f64_ptx(inv_rms_u32[0], inv_rms_u32[1])
-            else:
+            if cutlass.const_expr(not self.fp64_norm):
                 for shift in (16, 8, 4, 2, 1):
                     local_sum_sq_f32 = local_sum_sq_f32 + cute.arch.shuffle_sync_bfly(
                         local_sum_sq_f32, offset=shift
@@ -704,13 +619,60 @@ class FusedRmsNormMxfp8Kernel:
                             w_sq_f32, offset=shift
                         )
                     if lane == Int32(0):
-                        mean_sq = w_sq_f32 * Float32(1.0 / float(self.k)) + eps
+                        mean_sq = div_rn_f32(w_sq_f32, k_f32) + eps
                         inv_rms_val = Float32(0.0)
-                        if mean_sq != Float32(0.0):
+                        if mean_sq >= Float32(1.0e-30) and mean_sq <= Float32(1.0e30):
                             inv_rms_val = cute.math.rsqrt(mean_sq, fastmath=False)
                         inv_rms_u32[0] = _f32_to_u32(inv_rms_val)
                 cute.arch.sync_threads()
                 inv_rms_f32 = _u32_to_f32(inv_rms_u32[0])
+
+            if inv_rms_f32 == Float32(0.0):
+                # IEEE FMA and addition preserve NaNs and positive infinity. Even
+                # the largest finite BF16 square times K fits comfortably in FP64.
+                local_sum_sq = Float64(0.0)
+                for j in cutlass.range_constexpr(self.iters * 4):
+                    local_sum_sq = _f64_fma_f32_sq_ptx(h_reg[j], local_sum_sq)
+                for shift in (16, 8, 4, 2, 1):
+                    peer_lo = cute.arch.shuffle_sync_bfly(
+                        _f64_lo_u32_ptx(local_sum_sq), offset=shift
+                    )
+                    peer_hi = cute.arch.shuffle_sync_bfly(
+                        _f64_hi_u32_ptx(local_sum_sq), offset=shift
+                    )
+                    local_sum_sq = _f64_add_ptx(
+                        local_sum_sq, _u32x2_to_f64_ptx(peer_lo, peer_hi)
+                    )
+                if lane == Int32(0):
+                    warp_sum_lo[warp] = _f64_lo_u32_ptx(local_sum_sq)
+                    warp_sum_hi[warp] = _f64_hi_u32_ptx(local_sum_sq)
+                cute.arch.sync_threads()
+
+                if warp == Int32(0):
+                    w_sq = Float64(0.0)
+                    if lane < Int32(_WARPS):
+                        w_sq = _u32x2_to_f64_ptx(warp_sum_lo[lane], warp_sum_hi[lane])
+                    for shift in (4, 2, 1):
+                        p_lo = cute.arch.shuffle_sync_bfly(
+                            _f64_lo_u32_ptx(w_sq), offset=shift
+                        )
+                        p_hi = cute.arch.shuffle_sync_bfly(
+                            _f64_hi_u32_ptx(w_sq), offset=shift
+                        )
+                        w_sq = _f64_add_ptx(w_sq, _u32x2_to_f64_ptx(p_lo, p_hi))
+                    if lane == Int32(0):
+                        row_inv_rms = Float64(0.0)
+                        if not (w_sq == Float64(0.0) and eps == Float32(0.0)):
+                            row_inv_rms = _inv_rms_from_sum_sq_f64_ptx(w_sq, k_f32, eps)
+                        inv_rms_u32[0] = _f64_lo_u32_ptx(row_inv_rms)
+                        inv_rms_u32[1] = _f64_hi_u32_ptx(row_inv_rms)
+                cute.arch.sync_threads()
+                inv_rms_f64 = _u32x2_to_f64_ptx(inv_rms_u32[0], inv_rms_u32[1])
+                for j in cutlass.range_constexpr(self.iters * 4):
+                    h_reg[j] = _mul_f32_f64_to_f32_ptx(h_reg[j], inv_rms_f64)
+            else:
+                for j in cutlass.range_constexpr(self.iters * 4):
+                    h_reg[j] = h_reg[j] * inv_rms_f32
 
             # 3. Apply weight, optional BF16/FP16 normed_out, and inline block-32 MXFP8 quant!
             row32 = row & Int32(31)
@@ -749,24 +711,10 @@ class FusedRmsNormMxfp8Kernel:
                         w1 = w1 + weight_offset
                         w2 = w2 + weight_offset
                         w3 = w3 + weight_offset
-                    if cutlass.const_expr(self.fp64_norm):
-                        y0 = (
-                            _mul_f32_f64_to_f32_ptx(h_reg[it * 4 + 0], inv_rms_f64) * w0
-                        )
-                        y1 = (
-                            _mul_f32_f64_to_f32_ptx(h_reg[it * 4 + 1], inv_rms_f64) * w1
-                        )
-                        y2 = (
-                            _mul_f32_f64_to_f32_ptx(h_reg[it * 4 + 2], inv_rms_f64) * w2
-                        )
-                        y3 = (
-                            _mul_f32_f64_to_f32_ptx(h_reg[it * 4 + 3], inv_rms_f64) * w3
-                        )
-                    else:
-                        y0 = (h_reg[it * 4 + 0] * inv_rms_f32) * w0
-                        y1 = (h_reg[it * 4 + 1] * inv_rms_f32) * w1
-                        y2 = (h_reg[it * 4 + 2] * inv_rms_f32) * w2
-                        y3 = (h_reg[it * 4 + 3] * inv_rms_f32) * w3
+                    y0 = h_reg[it * 4 + 0] * w0
+                    y1 = h_reg[it * 4 + 1] * w1
+                    y2 = h_reg[it * 4 + 2] * w2
+                    y3 = h_reg[it * 4 + 3] * w3
                     if cutlass.const_expr(self.emit_normed):
                         nw0, nw1 = _pack_act4(y0, y1, y2, y3, self.is_act_bf16)
                         st_global_v2_u32(
@@ -1408,21 +1356,14 @@ def _validate_and_launch_fused_rmsnorm_mxfp8(
         raise ValueError(f"runtime_m must be in [0, {max_m}], got {eff_m}")
 
     eps_f32 = _narrow_f32(eps, "eps")
-    if eps_f32 <= 0.0:
-        raise ValueError(f"eps must be strictly positive in float32, got {eps}")
+    if eps_f32 < 0.0:
+        raise ValueError(f"eps must be nonnegative in float32, got {eps}")
     woff_f32 = _narrow_f32(weight_offset, "weight_offset")
     min_amax_f32 = _narrow_f32(min_amax, "min_amax")
     if min_amax_f32 < 0.0:
         raise ValueError(f"min_amax must be >= 0.0, got {min_amax}")
 
     device = x.device
-    if device.type != "cuda":
-        raise ValueError(f"fused_rmsnorm_mxfp8 requires CUDA tensors, got {device}")
-    ordinal = int(
-        device.index if device.index is not None else torch.cuda.current_device()
-    )
-    device = torch.device("cuda", ordinal)
-
     _require_tensor(x, "x", (torch.bfloat16, torch.float16), device, min_align=8)
     _require_tensor(
         weight,
@@ -1433,6 +1374,9 @@ def _validate_and_launch_fused_rmsnorm_mxfp8(
     )
     if tuple(weight.shape) != (k,):
         raise ValueError(f"weight must have shape ({k},), got {tuple(weight.shape)}")
+    if device.type != "cuda":
+        raise ValueError(f"fused_rmsnorm_mxfp8 requires CUDA tensors, got {device}")
+    ordinal = int(device.index)
 
     fuse_residual = residual is not None
     if fuse_residual:
