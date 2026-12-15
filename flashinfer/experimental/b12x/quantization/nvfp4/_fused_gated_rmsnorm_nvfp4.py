@@ -14,7 +14,9 @@ between gated per-head/per-group RMSNorm and NVFP4 quantization before o_proj:
    - ``sigmoid``: ``sigmoid(gate)``
    Supports contiguous ``gate`` or strided 2D/3D ``gate`` slices (for example
    views into a fused QKVZ projection buffer with 16-byte-aligned row stride).
-3. Per-head/per-group IEEE 754 FP64 RMSNorm (``D in {64, 128, 256, 512}``):
+3. Per-head/per-group RMSNorm (``D in {64, 128, 256, 512}``). The default
+   (``fp64_norm=False``) uses FP32 with adaptive overflow/underflow rescaling.
+   Set ``fp64_norm=True`` for IEEE 754 FP64 normalization.
    - ``norm_before_gate=True``: ``y = weight * rmsnorm(hidden) * act(gate)``
    - ``norm_before_gate=False``: ``y = weight * rmsnorm(hidden * act(gate))``
    Supports shared ``[D]`` or per-head ``[H, D]`` weights in BF16 or FP32,
@@ -36,8 +38,8 @@ between gated per-head/per-group RMSNorm and NVFP4 quantization before o_proj:
    access and dependent launch trigger after ``sync_threads()`` at exit.
 
 Memory hierarchy (256 threads / 8 warps per CTA, 1 thread = 16 elements = 1 NVFP4 block):
-- Per-head RMSNorm reduction is 100% warp-local via convergent FP64 butterfly
-  shuffles (2..5 shuffles for D=64..512), requiring 0 bytes SMEM and 0 CTA barriers.
+- Per-head RMSNorm uses warp-local FP32 or FP64 butterfly reductions with no
+  SMEM or CTA barriers. Extreme FP32 heads repeat the reduction from registers.
 - Static ``global_scale`` (``64 <= H * D <= 32768``): 0 bytes static SMEM,
   pure register streaming, single HBM read per row.
 - Dynamic per-row ``global_scale`` (``64 <= H * D <= 8192``): 80 B static SMEM
@@ -812,6 +814,30 @@ class FusedGatedRmsNormNvfp4Kernel:
         return sig
 
     @cute.jit
+    def _rescale_head_f32(
+        self, h_vals: cute.Tensor, mean_sq: Float32, eps: Float32, lane_id: Int32
+    ) -> Float32:
+        # A power of two keeps the second reduction normal even for the
+        # smallest nonzero FP32 gate product or 512 maximal BF16 inputs.
+        scale = Float32(2.0**96) if mean_sq < Float32(1.0) else Float32(2.0**-72)
+        total = Float32(0.0)
+        for i in cutlass.range_constexpr(16):
+            h = h_vals[i] * scale
+            h_vals[i] = h
+            total = total + h * h
+
+        # Only this head is guaranteed to take the branch. Never name a
+        # neighboring head (or inactive tail lanes) in these shuffles.
+        first_lane = lane_id - lane_id % Int32(self.threads_per_head)
+        mask = Uint32((1 << self.threads_per_head) - 1) << Uint32(first_lane)
+        for step in cutlass.range_constexpr(5):
+            if cutlass.const_expr((1 << step) < self.threads_per_head):
+                total = total + cute.arch.shuffle_sync_bfly(
+                    total, offset=Int32(1 << step), mask=mask
+                )
+        return total * Float32(1.0 / float(self.head_dim)) + (eps * scale) * scale
+
+    @cute.jit
     def _apply_weight_f32(self, normed: Float32, w: Float32) -> Float32:
         if cutlass.const_expr(self.round_normalized):
             n_bf = _round_f32_to_bf16_f32(normed)
@@ -1183,11 +1209,19 @@ class FusedGatedRmsNormNvfp4Kernel:
                                     * Float32(1.0 / float(self.head_dim))
                                     + eps
                                 )
-                                inv_rms_f32 = Float32(0.0)
-                                if mean_sq_f32 > Float32(0.0):
+                                # The reduced mean is head-uniform. Ordered comparisons
+                                # leave NaNs on the rsqrt path, not the zero path.
+                                if mean_sq_f32 < Float32(
+                                    1.17549435e-38
+                                ) or mean_sq_f32 > Float32(3.4028235e38):
+                                    mean_sq_f32 = self._rescale_head_f32(
+                                        h_vals, mean_sq_f32, eps, lane_id
+                                    )
+                                if mean_sq_f32 == Float32(0.0):
+                                    inv_rms_f32 = Float32(0.0)
+                                else:
                                     inv_rms_f32 = cute.math.rsqrt(
-                                        mean_sq_f32,
-                                        fastmath=False,
+                                        mean_sq_f32, fastmath=False
                                     )
                             y_vals = cute.make_rmem_tensor((16,), Float32)
                             for i in cutlass.range_constexpr(16):
@@ -1446,10 +1480,14 @@ class FusedGatedRmsNormNvfp4Kernel:
                 # Padded scale rows [runtime_m, runtime_rows_padded) for swizzled_128x4.
                 if cutlass.const_expr(self.is_swizzled):
                     tile_base = scale_base + self._swizzled_scale_row_off(row)
-                    g = tid
-                    while g < Int32(self.num_k_groups):
+                    # Four block scales per word. Dynamic GS owns all passes
+                    # in one CTA, while static GS assigns one pass per grid Y.
+                    groups_per_cta = (
+                        self.threads // 4 if self.split_k_grid else self.num_k_groups
+                    )
+                    g = pass_y * Int32(groups_per_cta) + tid
+                    if tid < Int32(groups_per_cta) and g < Int32(self.num_k_groups):
                         st_global_u32(tile_base + Int64(g) * Int64(512), Uint32(0))
-                        g = g + Int32(self.threads)
 
             row = row + grid_x
 
