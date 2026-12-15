@@ -1,14 +1,22 @@
 """Single-launch SM120 CuTe-DSL Fused QK(V)-RMSNorm + RoPE + FP8/BF16 Paged KV Write.
 
+This experimental, inference-only module targets SM12x and is not registered
+in ``b12x._OPS``. Opt in by calling ``launch_fused_rope_fp8_kv_write`` directly.
+Clear its caches with ``clear_fused_rope_fp8_kv_write_cache()`` or evict
+unretained programs across b12x with ``program_cache.evict_unretained(keep=())``.
+
+``fp64_norm: bool = False`` selects FP32 RMSNorm by default. Set it to True
+at both compile and launch for FP64 accumulation and normalization. In either
+mode a zero mean square with zero epsilon gives a zero inverse RMS.
+
 Fuses the full attention preparation boundary for FP8 and BF16 paged KV-cache
 models (Qwen3.8/Qwen4, Gemma-4, Llama-4, MiMo-V2, Step-5, Nemotron-H) into a
 single GPU launch with 0 bytes static shared memory and 0 compute CTA barriers:
 
-1. Optional per-head IEEE 754 FP64 Q-RMSNorm and K-RMSNorm (with BF16 or FP32
-   weights of shape ``[Dk]``, optional additive ``weight_offset`` such as
-   ``+1.0`` for Gemma-4, and exact ``sum_sq == 0 && eps == 0 -> inv_rms = 0.0``
-   via PTX ``selp.f64``).
-2. Optional parameterless FP64 V-RMSNorm (``v_norm=True`` for Gemma-4).
+1. Optional per-head Q-RMSNorm and K-RMSNorm with BF16 or FP32 weights of
+   shape ``[Dk]`` and an optional additive ``weight_offset`` such as ``+1.0``
+   for Gemma-4.
+2. Optional parameterless V-RMSNorm (``v_norm=True`` for Gemma-4).
 3. Exact FP32 Rotary Positional Embedding (RoPE) on Q and K:
    - ``rope_style="neox"``: half-split ``(x[i], x[i + R/2])`` for
      ``R in {0, 32, 64, 128, 256}`` with ``R <= Dk`` (full, partial, or NoPE).
@@ -43,9 +51,10 @@ single GPU launch with 0 bytes static shared memory and 0 compute CTA barriers:
 
 Memory hierarchy (256 threads / 8 warps per CTA, 1 warp = 32 lanes = 1 head):
 - Supports all 9 ``(Dk, Dv)`` combinations in ``{64, 128, 256} x {64, 128, 256}``.
-- Every warp runs 5 convergent FP64 butterfly shuffles for per-head RMSNorm,
-  1 convergent NeoX exchange stage (2/4/8 scalar shuffles per lane) for NeoX RoPE (0 for interleaved RoPE), and
-  coalesced per-lane loads/stores (4B/8B/16B BF16, 2B/4B/8B FP8).
+- Each normalized head uses 5 convergent FP32 or FP64 butterfly reduction stages.
+- NeoX RoPE uses one convergent exchange stage (2/4/8 scalar shuffles per lane).
+  Interleaved RoPE needs no exchange.
+- Loads and stores are coalesced (4B/8B/16B BF16, 2B/4B/8B FP8 per lane).
 """
 
 from __future__ import annotations
@@ -865,8 +874,11 @@ class FusedRopeFp8KvWriteKernel:
             peer = cute.arch.shuffle_sync_bfly(sum_sq, offset=Int32(1 << s))
             sum_sq = sum_sq + peer
         mean_sq = sum_sq * Float32(1.0 / float(head_dim)) + eps
+        # CuTe needs the result bound before the staged branch.
         inv_rms = Float32(0.0)
-        if mean_sq > Float32(0.0):
+        if mean_sq == Float32(0.0):
+            inv_rms = Float32(0.0)
+        else:
             inv_rms = cute.math.rsqrt(mean_sq, fastmath=False)
         out = cute.make_rmem_tensor((vec_elems,), Float32)
         for i in cutlass.range_constexpr(vec_elems):
