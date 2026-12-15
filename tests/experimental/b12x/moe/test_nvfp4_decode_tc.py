@@ -2597,8 +2597,14 @@ def test_nvfp4_decode_tc_geometry_scale_and_bundle_validation() -> None:
     assert nvfp4_decode_tc_supported(
         k=2560, inter=640, m=8, top_k=10, csf_inline_scales=True
     )
-    assert not nvfp4_decode_tc_supported(
+    assert nvfp4_decode_tc_supported(
         k=2560, inter=640, m=32, top_k=10, csf_inline_scales=True
+    )
+    assert nvfp4_decode_tc_supported(
+        k=2560, inter=640, m=320, top_k=8, csf_inline_scales=True
+    )
+    assert not nvfp4_decode_tc_supported(
+        k=2560, inter=640, m=321, top_k=8, csf_inline_scales=True
     )
     assert not nvfp4_decode_tc_supported(
         k=2560, inter=640, m=8, top_k=10, split_fc1_scales=True, csf_inline_scales=True
@@ -2915,10 +2921,10 @@ def test_nvfp4_decode_tc_geometry_scale_and_bundle_validation() -> None:
                 csf_inline_scales=False,
             )
 
-    # Oversized routed rows (> 256) and role-swapped routing dtypes must fail closed.
-    with pytest.raises(ValueError, match="<= 256"):
+    # Oversized routed rows (> 2560) and role-swapped routing dtypes must fail closed.
+    with pytest.raises(ValueError, match="<= 2560"):
         compile_nvfp4_decode_tc(
-            m=32,
+            m=257,
             k=k,
             inter=inter,
             top_k=10,
@@ -2926,11 +2932,11 @@ def test_nvfp4_decode_tc_geometry_scale_and_bundle_validation() -> None:
             csf_inline_scales=True,
             device_ordinal=0,
         )
-    with pytest.raises(ValueError, match="<= 256"):
+    with pytest.raises(ValueError, match="<= 2560"):
         launch_nvfp4_decode_tc(
-            a=torch.zeros((32, k), dtype=torch.bfloat16),
-            topk_ids=torch.zeros((32, 10), dtype=torch.int32),
-            topk_weights=torch.ones((32, 10), dtype=torch.float32),
+            a=torch.zeros((257, k), dtype=torch.bfloat16),
+            topk_ids=torch.zeros((257, 10), dtype=torch.int32),
+            topk_weights=torch.ones((257, 10), dtype=torch.float32),
             w1_base=w1,
             w1s_base=valid_zero_13,
             w2_base=w2,
@@ -2940,7 +2946,7 @@ def test_nvfp4_decode_tc_geometry_scale_and_bundle_validation() -> None:
             a1_gscale=ones,
             a2_gscale=ones,
             scratch=scratch,
-            output=torch.zeros((32, k), dtype=torch.bfloat16),
+            output=torch.zeros((257, k), dtype=torch.bfloat16),
             num_experts=num_experts,
             inter=inter,
             csf_inline_scales=True,
@@ -4455,9 +4461,12 @@ def test_nvfp4_decode_tc_default_on_sm121(monkeypatch) -> None:
         TUNING.validate_config(q, cfg_gb10, gb10)
         assert TUNING.lower(q, gb10, TUNING.config_payload(cfg_gb10)) == cfg_gb10
 
-        # SM120 default remains unchanged.
+        # SM120 also defaults to nvfp4_decode_tc with chunk_groups=1 for routed_rows <= 256.
         cfg_rtx = TUNING.default_config(q, rtx)
-        assert cfg_rtx.nvfp4_decode_tc is False
+        assert cfg_rtx.nvfp4_decode_tc is True
+        assert cfg_rtx.nvfp4_decode_tc_chunk_groups == 1
+        TUNING.validate_config(q, cfg_rtx, rtx)
+        assert cfg_rtx in {c for _, c in TUNING.choices(q, rtx)}
 
     # CSF-capable checkpoints on SM121 keep expanded scales and also select nvfp4_decode_tc.
     q_csf = replace(base_query, csf_inline_scales=True)
@@ -4852,3 +4861,468 @@ def test_nvfp4_decode_tc_direct_pool_csf_inline_parity_and_capture(
     assert compile_cache_info()["compile_misses"] == misses_before
     assert _cos(out_graph, out_exp) >= 0.99998
     del graph
+
+
+def test_sm120_nvfp4_decode_tc_2560_rows_chunk_groups_and_cold_plan_guard(monkeypatch):
+    from dataclasses import replace
+
+    from b12x._lib.compile_plan import DeferredCuTeKernel, plan_compilations
+    from b12x.moe._shared.kernels import nvfp4_decode_tc as tc
+    from b12x.moe.fused_moe._tuning import TUNING, MoeDecodeQuery
+    from b12x.preparation import DeviceIdentity, FrozenMapping
+
+    rtx = DeviceIdentity("nvidia", (12, 0), 188, "RTX PRO 6000")
+    sm103 = DeviceIdentity("nvidia", (10, 3), 148, "SM103")
+    base_query = MoeDecodeQuery(
+        quant_mode="nvfp4",
+        quant_modes=("nvfp4",),
+        source_format="modelopt_nvfp4",
+        activation="silu",
+        io_dtype="bfloat16",
+        num_experts=256,
+        route_num_experts=256,
+        route_logits_dtype="float32",
+        hidden_size=4096,
+        intermediate_size=1536,
+        top_k=8,
+        num_tokens=1,
+        routed_rows=8,
+        output_layout="token",
+        deterministic_output=False,
+        prequantized_input=False,
+        shared_input_scales=True,
+        csf_inline_scales=True,
+        csf_inline_scales_versioned=True,
+        split_fc1_scales=False,
+        apply_router_weight_on_input=False,
+        collect_activation_amax=False,
+        swiglu_limit=None,
+        swiglu_clamp_after_silu=False,
+        swiglu_alpha=None,
+        swiglu_beta=None,
+        w13_layout="w13",
+        weight_layouts=("w13",),
+        w4a16_weight_layout=None,
+        w4a16_scale_format=None,
+        w4a16_block_size_m=None,
+        fast_math=True,
+        numerical_recipe="nvfp4",
+        controls=FrozenMapping({}),
+    )
+
+    native_query = replace(
+        base_query, csf_inline_scales=False, csf_inline_scales_versioned=False
+    )
+    for tokens, expected_cg in (
+        (16, 1),
+        (32, 1),
+        (33, 2),
+        (64, 2),
+        (128, 2),
+    ):
+        q = replace(native_query, num_tokens=tokens, routed_rows=tokens * 8)
+        cfg = TUNING.default_config(q, rtx)
+        assert cfg.backend == "micro"
+        assert cfg.nvfp4_decode_tc is True
+        assert cfg.nvfp4_decode_tc_chunk_groups == expected_cg
+        assert cfg.csf_inline_scales is False
+        TUNING.validate_config(q, cfg, rtx)
+        choices = {c for _, c in TUNING.choices(q, rtx)}
+        assert cfg in choices
+        assert {
+            c.nvfp4_decode_tc_chunk_groups for c in choices if c.nvfp4_decode_tc
+        } == {
+            1,
+            2,
+            4,
+        }
+
+    # Above 1024 routed rows the default keeps grouped dynamic, while every
+    # chunk_groups value stays a tuning candidate through 2560 routed rows.
+    for tokens in (129, 320):
+        q_over = replace(base_query, num_tokens=tokens, routed_rows=tokens * 8)
+        cfg_over = TUNING.default_config(q_over, rtx)
+        assert cfg_over.backend == "dynamic"
+        assert cfg_over.nvfp4_decode_tc is False
+        assert {
+            c.nvfp4_decode_tc_chunk_groups
+            for _, c in TUNING.choices(q_over, rtx)
+            if c.nvfp4_decode_tc
+        } == {1, 2, 4}
+    q_over = replace(base_query, num_tokens=321, routed_rows=321 * 8)
+    assert not any(c.nvfp4_decode_tc for _, c in TUNING.choices(q_over, rtx))
+
+    # More than 16 routed rows per expert keeps the prior default.
+    q_e40 = replace(native_query, num_experts=40, route_num_experts=40)
+    for tokens, use_tc in ((80, True), (81, False)):
+        q = replace(q_e40, num_tokens=tokens, routed_rows=tokens * 8)
+        assert TUNING.default_config(q, rtx).nvfp4_decode_tc is use_tc
+
+    # CSF scales keep the prior default at hidden_size >= 2048 and select
+    # nvfp4_decode_tc with expanded scales below it.
+    for hidden_size, use_tc in ((2048, False), (1536, True)):
+        q = replace(base_query, hidden_size=hidden_size, num_tokens=16, routed_rows=128)
+        cfg = TUNING.default_config(q, rtx)
+        assert cfg.nvfp4_decode_tc is use_tc
+        if use_tc:
+            assert cfg.csf_inline_scales is False
+
+    # SM103 never selects nvfp4_decode_tc.
+    cfg_103 = TUNING.default_config(
+        replace(base_query, num_tokens=16, routed_rows=128), sm103
+    )
+    assert cfg_103.nvfp4_decode_tc is False
+
+    # Chunk capacity and scratch sizing invariants.
+    assert (
+        tc.nvfp4_decode_tc_max_chunks(320, 8, num_experts=256, chunk_groups=1) == 2560
+    )
+    assert tc.nvfp4_decode_tc_max_chunks(320, 8, num_experts=256, chunk_groups=2) == 400
+    assert tc.nvfp4_decode_tc_max_chunks(320, 8, num_experts=256, chunk_groups=4) == 328
+    s1_bytes = tc.nvfp4_decode_tc_scratch_nbytes(
+        320, 7168, 2048, 8, chunk_groups=1, num_experts=256
+    )
+    s4_bytes = tc.nvfp4_decode_tc_scratch_nbytes(
+        320, 7168, 2048, 8, chunk_groups=4, num_experts=256
+    )
+    assert s4_bytes < s1_bytes
+
+    # Cold plan_compilations() must never poison _COMPILED_CACHE with DeferredCuTeKernel.
+    from b12x._lib.compile_plan import ProgramKey
+
+    tc._COMPILED_CACHE.clear()
+    monkeypatch.setattr(tc, "sm120_consumer_pdl_enabled", lambda *_a, **_kw: True)
+    monkeypatch.setattr(tc, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(tc.torch.cuda, "device", lambda *_a, **_kw: tc.nullcontext())
+    monkeypatch.setattr(
+        tc,
+        "b12x_compile",
+        lambda *_a, compile_spec=None, **_kw: DeferredCuTeKernel(
+            ProgramKey("cute", getattr(compile_spec, "hash_key", "k")), "mem"
+        ),
+    )
+    with plan_compilations():
+        bundle = tc.compile_nvfp4_decode_tc(
+            m=16,
+            k=512,
+            inter=256,
+            top_k=4,
+            num_experts=16,
+            chunk_groups=2,
+            device_ordinal=0,
+        )
+    assert bundle.chunk_groups == 2
+    assert any(isinstance(k, DeferredCuTeKernel) for k in bundle)
+    assert len(tc._COMPILED_CACHE) == 0
+
+
+def test_nvfp4_decode_tc_compile_spec_distinct_warm_plan_and_num_experts_validation(
+    monkeypatch,
+) -> None:
+    from b12x._lib.compile_plan import DeferredCuTeKernel, ProgramKey, plan_compilations
+    from b12x.moe._shared.kernels import nvfp4_decode_tc as tc
+    from b12x.moe.fused_moe import _tuning
+    from b12x.preparation import DeviceIdentity
+
+    tc._COMPILED_CACHE.clear()
+    monkeypatch.setattr(tc, "sm120_consumer_pdl_enabled", lambda *_a, **_kw: True)
+    monkeypatch.setattr(tc, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(tc.torch.cuda, "device", lambda *_a, **_kw: tc.nullcontext())
+
+    recorded: list[tuple[str, str]] = []
+
+    def _fake_compile(*_a, compile_spec=None, **_kw):
+        recorded.append((compile_spec.kernel_id, compile_spec.hash_key))
+        return DeferredCuTeKernel(ProgramKey("cute", compile_spec.hash_key), "mem")
+
+    monkeypatch.setattr(tc, "b12x_compile", _fake_compile)
+
+    # 1. All 4 kernel compile_spec.hash_keys must be distinct across chunk_groups (1, 2, 4)
+    # and across num_experts when cg > 1 changes u_max.
+    per_cfg: dict[tuple[int, int], tuple[str, ...]] = {}
+    for cg, experts in ((1, 256), (2, 256), (4, 256), (2, 128)):
+        recorded.clear()
+        with plan_compilations():
+            tc.compile_nvfp4_decode_tc(
+                m=320,
+                k=7168,
+                inter=2048,
+                top_k=8,
+                num_experts=experts,
+                chunk_groups=cg,
+                device_ordinal=0,
+            )
+        assert len(recorded) == 4
+        per_cfg[(cg, experts)] = tuple(h for _, h in recorded)
+
+    for kernel_idx in range(4):
+        cg_keys = {per_cfg[(cg, 256)][kernel_idx] for cg in (1, 2, 4)}
+        assert len(cg_keys) == 3, (
+            f"collision across chunk_groups for kernel {kernel_idx}"
+        )
+        assert per_cfg[(2, 256)][kernel_idx] != per_cfg[(2, 128)][kernel_idx], (
+            f"collision across num_experts for kernel {kernel_idx}"
+        )
+
+    # 2. Warm _COMPILED_CACHE must NOT bypass plan_compilations() program recording.
+    live_calls: list[str] = []
+
+    def _fake_live_compile(*_a, compile_spec=None, **_kw):
+        live_calls.append(compile_spec.hash_key)
+        return ("live", compile_spec.hash_key)
+
+    monkeypatch.setattr(tc, "b12x_compile", _fake_live_compile)
+    warm_bundle = tc.compile_nvfp4_decode_tc(
+        m=16,
+        k=512,
+        inter=256,
+        top_k=4,
+        num_experts=16,
+        chunk_groups=2,
+        device_ordinal=0,
+    )
+    assert len(live_calls) == 4
+    assert len(tc._COMPILED_CACHE) == 1
+
+    # Calling again outside planning hits cache (0 new compiles).
+    live_calls.clear()
+    cached_bundle = tc.compile_nvfp4_decode_tc(
+        m=16,
+        k=512,
+        inter=256,
+        top_k=4,
+        num_experts=16,
+        chunk_groups=2,
+        device_ordinal=0,
+    )
+    assert cached_bundle is warm_bundle
+    assert len(live_calls) == 0
+
+    # Calling inside plan_compilations() with warm cache MUST still compile/record
+    # without clobbering the live cached bundle.
+    recorded.clear()
+    monkeypatch.setattr(tc, "b12x_compile", _fake_compile)
+    with plan_compilations():
+        planned_bundle = tc.compile_nvfp4_decode_tc(
+            m=16,
+            k=512,
+            inter=256,
+            top_k=4,
+            num_experts=16,
+            chunk_groups=2,
+            device_ordinal=0,
+        )
+    assert len(recorded) == 4
+    assert any(isinstance(k, DeferredCuTeKernel) for k in planned_bundle)
+    assert next(iter(tc._COMPILED_CACHE.values())) is warm_bundle
+
+    # 3. Direct-pool query validation must reject num_experts > 8192.
+    sm120 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 0),
+        sm_count=188,
+        product_name="RTX PRO 6000",
+    )
+    bad_query = _tuning.MoeNvfp4DecodeTcDirectPoolQuery(
+        max_tokens=8,
+        hidden_size=2560,
+        intermediate_size=640,
+        num_experts=tc.NVFP4_DECODE_TC_MAX_EXPERTS + 1,
+        top_k=8,
+        ids_dtype="int32",
+        weights_dtype="float32",
+        activation="silu",
+        w13_layout="gate_up",
+        csf_inline_scales=False,
+        swiglu_limit=None,
+        swiglu_clamp_after_silu=False,
+        swiglu_alpha=1.0,
+        swiglu_beta=0.0,
+    )
+    with pytest.raises(ValueError, match="unsupported NVFP4 decode TC direct-pool"):
+        _tuning._validate_nvfp4_decode_tc_direct_pool_query(bad_query, sm120)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires SM120+ CUDA GPU")
+def test_nvfp4_decode_tc_multi_chunk_groups_large_experts_and_int64_overflow() -> None:
+    require_b12x()
+    device = torch.device("cuda:0")
+    num_experts, hidden_size, intermediate_size, top_k = 288, 512, 256, 8
+    m_max = 320  # R_max = 2560 across E = 288 (> 256 multi-tile SMEM scan)
+    if not nvfp4_decode_tc_supported(
+        k=hidden_size,
+        inter=intermediate_size,
+        m=m_max,
+        top_k=top_k,
+        num_experts=num_experts,
+    ):
+        pytest.skip("SM120+ NVFP4 decode TC MoE not supported for this geometry")
+
+    w1_fp4, w1_s, w1_alpha, a1_gs, w2_fp4, w2_s, w2_alpha, a2_gs = _make_nvfp4_weights(
+        num_experts, hidden_size, intermediate_size, device, seed=2026
+    )
+    torch.manual_seed(2026)
+    a = (
+        torch.randn(m_max, hidden_size, device=device, dtype=torch.bfloat16) * 0.25
+    ).contiguous()
+    experts = prepare_tp_moe_fp4_experts(
+        a=a,
+        a1_gscale=a1_gs,
+        w1_fp4=w1_fp4,
+        w1_blockscale=w1_s,
+        w1_alphas=w1_alpha,
+        a2_gscale=a2_gs,
+        w2_fp4=w2_fp4,
+        w2_blockscale=w2_s,
+        w2_alphas=w2_alpha,
+        activation="silu",
+        quant_mode="nvfp4",
+        w13_layout="w13",
+    )
+    # Mix hot experts (>32 rows -> multi-chunk), partial tails (1..31), and invalid int64 > 2^32.
+    topk_ids = torch.randint(
+        0, num_experts, (m_max, top_k), device=device, dtype=torch.int64
+    )
+    topk_ids[:40, 0] = 7
+    topk_ids[0, 1] = -1
+    topk_ids[1, 1] = (1 << 32) + 1  # must NOT wrap to expert 1 under int32 narrowing
+    topk_ids[2, 1] = num_experts
+    topk_weights = torch.softmax(
+        torch.randn(m_max, top_k, device=device, dtype=torch.float32), dim=-1
+    ).contiguous()
+    topk_weights[3, 0] = 0.0
+
+    # Dynamic reference uses sanitized -1 for out-of-range int64 to prove decode_tc ignores (1<<32)+1.
+    ref_ids = topk_ids.clone()
+    ref_ids[1, 1] = -1
+    ref_ids[2, 1] = -1
+    ref_out = torch.empty(m_max, hidden_size, device=device, dtype=torch.bfloat16)
+    with _prepare_nvfp4_binding(
+        a=a,
+        experts=experts,
+        topk_weights=topk_weights,
+        topk_ids=ref_ids,
+        output=ref_out,
+        decode_config=MoeDecodeConfig(
+            backend="dynamic",
+            route_planner="internal",
+            max_active_clusters=None,
+            dynamic_tile_m=16,
+            dynamic_route_mode="grouped",
+            nvfp4_decode_tc=False,
+        ),
+    ) as (ref_binding, _):
+        fused_moe.run(binding=ref_binding)
+    torch.cuda.synchronize(device)
+
+    # Exercise chunk_groups in (1, 2, 4) sequentially in one process + CUDA graph replay.
+    for cg in (1, 2, 4):
+        tc_out = torch.empty_like(ref_out)
+        with _prepare_nvfp4_binding(
+            a=a,
+            experts=experts,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            output=tc_out,
+            decode_config=MoeDecodeConfig(
+                backend="micro",
+                route_planner="internal",
+                max_active_clusters=None,
+                nvfp4_decode_tc=True,
+                nvfp4_decode_tc_chunk_groups=cg,
+            ),
+        ) as (tc_binding, tc_state):
+            assert tc_state.config.nvfp4_decode_tc is True
+            assert tc_state.config.nvfp4_decode_tc_chunk_groups == cg
+            fused_moe.run(binding=tc_binding)
+            torch.cuda.synchronize(device)
+            assert _cos(tc_out, ref_out) >= 0.999
+
+            tc_out.zero_()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                fused_moe.run(binding=tc_binding)
+            tc_out.zero_()
+            with kernel_resolution_guard(f"nvfp4_decode_tc cg={cg} graph replay"):
+                graph.replay()
+            torch.cuda.synchronize(device)
+            assert _cos(tc_out, ref_out) >= 0.999
+
+
+def test_nvfp4_decode_tc_workspace_pool_growth_never_shrinks_scratch(
+    monkeypatch,
+) -> None:
+    from b12x.moe.fused_moe import _impl
+
+    monkeypatch.setattr(_impl.torch.cuda, "is_current_stream_capturing", lambda: False)
+    # hidden_size >> intermediate_size keeps the decode TC scratch above the
+    # routed_rows * intermediate_size floor of micro_intermediate.
+    num_experts, hidden_size, intermediate_size, top_k = 64, 2048, 256, 8
+    weight_plan = _impl.plan_b12x_fp4_moe_weights(
+        quant_modes="nvfp4",
+        source_format="modelopt_nvfp4",
+        activation="silu",
+        params_dtype=torch.bfloat16,
+        num_experts=num_experts,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+    )
+    gscale = torch.ones(num_experts, dtype=torch.float32)
+
+    def _plan(tokens: int, chunk_groups: int):
+        return _impl.plan_tp_moe_execution(
+            num_tokens=tokens,
+            num_topk=top_k,
+            device=torch.device("cpu"),
+            weight_plan=weight_plan,
+            quant_mode="nvfp4",
+            decode_config=MoeDecodeConfig(
+                backend="micro",
+                route_planner="internal",
+                max_active_clusters=None,
+                nvfp4_decode_tc=True,
+                nvfp4_decode_tc_chunk_groups=chunk_groups,
+            ),
+        )
+
+    def _resolve(pool, plan):
+        return _impl._resolve_workspace(
+            pool,
+            plan=plan,
+            a1_gscale=gscale,
+            a2_gscale=gscale,
+            input_scales_static=True,
+        )
+
+    def _required(tokens: int, chunk_groups: int) -> int:
+        return nvfp4_decode_tc_scratch_nbytes(
+            tokens,
+            hidden_size,
+            intermediate_size,
+            top_k,
+            chunk_groups=chunk_groups,
+            num_experts=num_experts,
+        )
+
+    # SM120 default chunk_groups at E=64: M=32 (cg=1, 2048 slots) needs more
+    # scratch than M=128 (cg=2, 1984 slots).
+    plan_small, plan_large = _plan(32, 1), _plan(128, 2)
+    assert _required(32, 1) > _required(128, 2)
+
+    pool = _impl.TPMoEWorkspacePool()
+    warmed_small = _resolve(pool, plan_small).micro_intermediate.nbytes
+    grown = _resolve(pool, plan_large)
+    assert grown.micro_intermediate.nbytes >= warmed_small
+    pool.frozen = True
+    assert _resolve(pool, plan_small) is grown
+    assert _resolve(pool, plan_large) is grown
+
+    # Growing from the larger launch sizes the scratch for the requested
+    # launch instead of applying its chunk_groups to the retained row capacity.
+    pool = _impl.TPMoEWorkspacePool()
+    _resolve(pool, plan_large)
+    grown = _resolve(pool, plan_small)
+    assert grown.micro_intermediate.nbytes >= _required(32, 1)
+    assert grown.micro_intermediate.nbytes < _required(128, 1)
+    pool.frozen = True
+    assert _resolve(pool, plan_large) is grown

@@ -139,7 +139,11 @@ def test_inline_tuning_races_repeated_expert_tiles(tokens, mode):
         csf_inline_scales=True,
     )
     configs = [c for _, c in TUNING.eligible_plan(query, DEVICE).candidates]
-    assert {c.dynamic_tile_m for c in configs if c.csf_inline_scales} == {16, 32}
+    assert {
+        c.dynamic_tile_m
+        for c in configs
+        if c.backend == "dynamic" and c.csf_inline_scales
+    } == {16, 32}
     assert any(not c.csf_inline_scales for c in configs)
     override = MoeDecodeConfig(
         backend="dynamic",

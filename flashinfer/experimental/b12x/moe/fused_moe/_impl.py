@@ -3870,6 +3870,18 @@ _COMPACT_W4A8_MAX_TOKENS_SM121 = 64
 # pair-direct routing wins through M=4 for the common top-k=8 regime.
 _W4A8_DECODE_MAX_ROUTED_ROWS = 64
 _DIRECT_ROUTING_MAX_ROUTED_ROWS = 32
+# SM120 defaults gated SiLU NVFP4 decode to nvfp4_decode_tc through 1024 routed
+# rows and 16 routed rows per expert (chunk_groups=1 through 256 routed rows,
+# chunk_groups=2 above). Paired cold-L2 RTX 5090 runs measured 1.05x-1.53x over
+# the prior micro/dynamic default inside that band, 0.90x-1.05x from 1536 to
+# 2560 routed rows, and 0.89x-0.94x at 25.6 routed rows per expert, so launches
+# outside the band keep the prior default unless tuned. CSF scales at
+# hidden_size >= 2048 also keep the prior default: nvfp4_decode_tc measured
+# 0.65x-0.92x with inline CSF and 0.98x-1.29x with expanded scales there.
+_SM120_NVFP4_DECODE_TC_DEFAULT_MAX_ROUTED_ROWS = 1024
+_SM120_NVFP4_DECODE_TC_DEFAULT_MAX_ROWS_PER_EXPERT = 16
+_SM120_NVFP4_DECODE_TC_CG1_MAX_ROUTED_ROWS = 256
+_SM120_NVFP4_DECODE_TC_CSF_HIDDEN_LIMIT = 2048
 _MICRO_DYNAMIC_CUTOVER_PAIRS_CACHE: Dict[str, int] = {}
 _DYNAMIC_MULTICTA_CACHE: bool | None = None
 _DYNAMIC_DOWN_SCALE_CACHE: bool | None = None
@@ -3878,6 +3890,18 @@ _LAST_WEIGHTS: Tuple = (None, None)  # (cache_key, views)
 _MICRO_DIRECT_LAUNCH_CAP_CACHE: Dict[Tuple[int, int], bool] = {}
 _CURRENT_DISPATCH_STAGE: str | None = None
 _DIRECT_MICRO_SHAPE_ATTR = "_b12x_direct_micro_shape"
+
+
+def _sm120_nvfp4_decode_tc_default_band(query: MoeDecodeQuery) -> bool:
+    return (
+        query.routed_rows <= _SM120_NVFP4_DECODE_TC_DEFAULT_MAX_ROUTED_ROWS
+        and query.routed_rows
+        <= _SM120_NVFP4_DECODE_TC_DEFAULT_MAX_ROWS_PER_EXPERT * query.num_experts
+        and not (
+            query.csf_inline_scales
+            and query.hidden_size >= _SM120_NVFP4_DECODE_TC_CSF_HIDDEN_LIMIT
+        )
+    )
 
 
 def _tensor_version(t: torch.Tensor) -> int:
@@ -4565,15 +4589,25 @@ def _heuristic_moe_decode_config(
         else _current_compute_capability()
     )
     if (
-        capability == (12, 1)
+        capability in ((12, 0), (12, 1))
         and query.activation == "silu"
-        and query.num_tokens <= 32
+        and (
+            _sm120_nvfp4_decode_tc_default_band(query)
+            if capability == (12, 0)
+            else query.num_tokens <= 32
+        )
         and _get_micro_dynamic_cutover_pairs(query.quant_mode) != 0
         and query.controls.get("dynamic_tile_mn") is None
     ):
         from ._tuning import _nvfp4_decode_tc_query_supported
 
         if _nvfp4_decode_tc_query_supported(query, device):
+            chunk_groups = 1
+            if (
+                capability == (12, 0)
+                and query.routed_rows > _SM120_NVFP4_DECODE_TC_CG1_MAX_ROUTED_ROWS
+            ):
+                chunk_groups = 2
             return MoeDecodeConfig(
                 backend="micro",
                 route_planner="internal",
@@ -4581,6 +4615,7 @@ def _heuristic_moe_decode_config(
                 dynamic_tile_m=None,
                 dynamic_route_mode=None,
                 nvfp4_decode_tc=True,
+                nvfp4_decode_tc_chunk_groups=chunk_groups,
             )
     if (
         backend == "micro"
@@ -5364,6 +5399,9 @@ def _plan_core_workspace(
     separate_w13_halves: bool | None = None,
     nvfp4_materialize_intermediate: bool = False,
     nvfp4_decode_tc: bool = False,
+    nvfp4_decode_tc_chunk_groups: int = 1,
+    nvfp4_decode_tc_tokens: int | None = None,
+    micro_intermediate_min_nbytes: int = 0,
     prequantized_input: bool = False,
     w4a8_repacked: bool = False,
     source_format: str = "modelopt_nvfp4",
@@ -6070,10 +6108,14 @@ def _plan_core_workspace(
                 micro_intermediate_elements,
                 (
                     nvfp4_decode_tc_scratch_nbytes(
-                        direct_micro_tokens,
+                        direct_micro_tokens
+                        if nvfp4_decode_tc_tokens is None
+                        else nvfp4_decode_tc_tokens,
                         k,
                         n,
                         num_topk,
+                        chunk_groups=nvfp4_decode_tc_chunk_groups,
+                        num_experts=weight_E,
                     )
                     + 3
                 )
@@ -6120,6 +6162,11 @@ def _plan_core_workspace(
                 direct_micro_tokens * num_topk * k
                 + direct_micro_tokens * num_topk * fc2_n_chunks * 128,
             )
+        # Pool growth passes the retained scratch size so a grown workspace
+        # still covers every previously warmed launch.
+        micro_intermediate_elements = max(
+            micro_intermediate_elements, (int(micro_intermediate_min_nbytes) + 3) // 4
+        )
         return _TPCoreWorkspacePlan(
             implementation=implementation,
             quant_mode=quant_mode,
@@ -6673,6 +6720,9 @@ def _alloc_workspace(
     separate_w13_halves: bool | None = None,
     nvfp4_materialize_intermediate: bool = False,
     nvfp4_decode_tc: bool = False,
+    nvfp4_decode_tc_chunk_groups: int = 1,
+    nvfp4_decode_tc_tokens: int | None = None,
+    micro_intermediate_min_nbytes: int = 0,
     prequantized_input: bool = False,
     w4a8_repacked: bool = False,
     source_format: str = "modelopt_nvfp4",
@@ -6708,6 +6758,9 @@ def _alloc_workspace(
         separate_w13_halves=separate_w13_halves,
         nvfp4_materialize_intermediate=nvfp4_materialize_intermediate,
         nvfp4_decode_tc=nvfp4_decode_tc,
+        nvfp4_decode_tc_chunk_groups=nvfp4_decode_tc_chunk_groups,
+        nvfp4_decode_tc_tokens=nvfp4_decode_tc_tokens,
+        micro_intermediate_min_nbytes=micro_intermediate_min_nbytes,
         prequantized_input=prequantized_input,
         w4a8_repacked=w4a8_repacked,
         source_format=source_format,
@@ -10591,6 +10644,8 @@ def _validate_workspace(
             plan.k,
             plan.n,
             plan.num_topk,
+            chunk_groups=plan.decode_config.nvfp4_decode_tc_chunk_groups,
+            num_experts=plan.weight_E,
         )
         if workspace.micro_intermediate.nbytes < required:
             raise ValueError(
@@ -11095,6 +11150,7 @@ def _resolve_workspace(
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
             nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
+            nvfp4_decode_tc_chunk_groups=plan.decode_config.nvfp4_decode_tc_chunk_groups,
             prequantized_input=prequantized_input,
             w4a8_repacked=w4a8_repacked,
             source_format=plan.spec.source_format,
@@ -11108,6 +11164,9 @@ def _resolve_workspace(
         return resolved
 
     nvfp4_tc_too_small = False
+    retained_micro_nbytes = 0
+    if isinstance(resolved, TPMicroWorkspace):
+        retained_micro_nbytes = int(resolved.micro_intermediate.nbytes)
     if (
         plan.implementation == "micro"
         and plan.decode_config.nvfp4_decode_tc
@@ -11117,14 +11176,16 @@ def _resolve_workspace(
             nvfp4_decode_tc_scratch_nbytes,
         )
 
-        nvfp4_tc_too_small = (
-            resolved.micro_intermediate.nbytes
-            < nvfp4_decode_tc_scratch_nbytes(
-                plan.max_rows // plan.num_topk,
-                plan.k,
-                plan.n,
-                plan.num_topk,
-            )
+        # Scratch depends on (tokens, chunk_groups, experts) and is not
+        # monotonic across chunk_groups, so size it for this launch alone and
+        # let micro_intermediate_min_nbytes keep earlier launches covered.
+        nvfp4_tc_too_small = retained_micro_nbytes < nvfp4_decode_tc_scratch_nbytes(
+            plan.max_rows // plan.num_topk,
+            plan.k,
+            plan.n,
+            plan.num_topk,
+            chunk_groups=plan.decode_config.nvfp4_decode_tc_chunk_groups,
+            num_experts=plan.weight_E,
         )
     req_packed_numel = 0
     req_scale_numel = 0
@@ -11228,6 +11289,9 @@ def _resolve_workspace(
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
             nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
+            nvfp4_decode_tc_chunk_groups=plan.decode_config.nvfp4_decode_tc_chunk_groups,
+            nvfp4_decode_tc_tokens=plan.max_rows // plan.num_topk,
+            micro_intermediate_min_nbytes=retained_micro_nbytes,
             prequantized_input=prequantized_input,
             w4a8_repacked=w4a8_repacked,
             source_format=plan.spec.source_format,
@@ -11384,6 +11448,7 @@ def plan_tp_moe_arena_layout(
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
             nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
+            nvfp4_decode_tc_chunk_groups=plan.decode_config.nvfp4_decode_tc_chunk_groups,
             prequantized_input=prequantized_input,
             w4a8_repacked=plan.execution.weight_layout
             is PreparedWeightLayout.QMMA_REPACKED,
@@ -12369,6 +12434,7 @@ def plan_tp_moe_scratch(
         dynamic_route_mode=launch_plan.decode_config.dynamic_route_mode,
         nvfp4_materialize_intermediate=launch_plan.decode_config.nvfp4_materialize_intermediate,
         nvfp4_decode_tc=launch_plan.decode_config.nvfp4_decode_tc,
+        nvfp4_decode_tc_chunk_groups=launch_plan.decode_config.nvfp4_decode_tc_chunk_groups,
         prequantized_input=caps.prequantized_input,
         w4a8_repacked=launch_plan.execution.weight_layout
         is PreparedWeightLayout.QMMA_REPACKED,
@@ -13053,6 +13119,7 @@ def materialize_tp_moe_arena_workspaces(
             dynamic_route_mode=plan.decode_config.dynamic_route_mode,
             nvfp4_materialize_intermediate=plan.decode_config.nvfp4_materialize_intermediate,
             nvfp4_decode_tc=plan.decode_config.nvfp4_decode_tc,
+            nvfp4_decode_tc_chunk_groups=plan.decode_config.nvfp4_decode_tc_chunk_groups,
             prequantized_input=caps.prequantized_input,
             w4a8_repacked=plan.execution.weight_layout
             is PreparedWeightLayout.QMMA_REPACKED,
@@ -18982,6 +19049,7 @@ def b12x_moe_fp4(
             ),
             compiled=compiled_tc,
             max_tokens=plan.max_rows // num_topk,
+            chunk_groups=plan.decode_config.nvfp4_decode_tc_chunk_groups,
         )
         return scatter_output
 

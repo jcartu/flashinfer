@@ -756,7 +756,7 @@ def test_nvfp4_decode_tc_compile_spec_isolation(
     )
 
     assert len(recorded) == 4
-    assert all(ver == 3 for _, ver, _, _, _, _ in recorded)
+    assert all(ver == 4 for _, ver, _, _, _, _ in recorded)
     fc1_keys = [key for _, _, key, _, _, _ in recorded]
     assert len(set(fc1_keys)) == 4
     assert b_silu.activation == "silu"
@@ -793,7 +793,7 @@ def test_fused_moe_tuning_candidates_and_defaults_for_swigluoai_and_relu2() -> N
 
             choices_rtx = {c for _, c in TUNING.choices(q, rtx)}
             tc_choices = {c for c in choices_rtx if c.nvfp4_decode_tc}
-            assert len(tc_choices) == (2 if csf else 1)
+            assert len(tc_choices) == (6 if csf else 3)
             assert {c.csf_inline_scales for c in tc_choices} == (
                 {False, True} if csf else {False}
             )
@@ -805,7 +805,7 @@ def test_fused_moe_tuning_candidates_and_defaults_for_swigluoai_and_relu2() -> N
 
             choices_gb10 = {c for _, c in TUNING.choices(q, gb10)}
             tc_choices_gb10 = {c for c in choices_gb10 if c.nvfp4_decode_tc}
-            assert len(tc_choices_gb10) == (2 if csf else 1)
+            assert len(tc_choices_gb10) == (6 if csf else 3)
             for cfg in tc_choices_gb10:
                 TUNING.validate_config(q, cfg, gb10)
 

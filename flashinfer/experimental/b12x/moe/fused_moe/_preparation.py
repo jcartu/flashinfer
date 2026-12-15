@@ -1315,6 +1315,7 @@ def _nvfp4_decode_tc_launches(plan, caps):
                 and plan.decode_config.csf_inline_scales
             ),
             device_ordinal=ordinal,
+            chunk_groups=plan.decode_config.nvfp4_decode_tc_chunk_groups,
         )
         for dtype in (torch.int32, torch.int64)
     }

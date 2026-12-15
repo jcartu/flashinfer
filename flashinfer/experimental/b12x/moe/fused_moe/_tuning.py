@@ -167,6 +167,7 @@ class MoeDecodeConfig:
     w4a16_packed_schedule: str = "fused"
     w4a16_small_m_occupancy: int = 1
     nvfp4_decode_tc: bool = False
+    nvfp4_decode_tc_chunk_groups: int = 1
     split_phase_pdl: bool = False
     packed_m32: bool = False
 
@@ -200,6 +201,7 @@ class MoeDecodeConfig:
                 "w4a16_packed_schedule",
                 "w4a16_small_m_occupancy",
                 "nvfp4_decode_tc",
+                "nvfp4_decode_tc_chunk_groups",
                 "csf_inline_phase2",
                 "split_phase_pdl",
                 "packed_m32",
@@ -285,6 +287,11 @@ class MoeDecodeConfig:
         nvfp4_decode_tc = payload.get("nvfp4_decode_tc", False)
         if type(nvfp4_decode_tc) is not bool:
             raise TypeError("nvfp4_decode_tc must be a boolean")
+        nvfp4_decode_tc_chunk_groups = payload.get("nvfp4_decode_tc_chunk_groups", 1)
+        if type(nvfp4_decode_tc_chunk_groups) is not int:
+            raise TypeError("nvfp4_decode_tc_chunk_groups must be an integer")
+        if nvfp4_decode_tc_chunk_groups not in (1, 2, 4):
+            raise ValueError("nvfp4_decode_tc_chunk_groups must be 1, 2, or 4")
         split_phase_pdl = payload.get("split_phase_pdl", False)
         if type(split_phase_pdl) is not bool:
             raise TypeError("split_phase_pdl must be a boolean")
@@ -316,6 +323,7 @@ class MoeDecodeConfig:
             w4a16_packed_schedule=payload.get("w4a16_packed_schedule", "fused"),
             w4a16_small_m_occupancy=w4a16_small_m_occupancy,
             nvfp4_decode_tc=nvfp4_decode_tc,
+            nvfp4_decode_tc_chunk_groups=nvfp4_decode_tc_chunk_groups,
             split_phase_pdl=split_phase_pdl,
             packed_m32=packed_m32,
         )
@@ -346,6 +354,7 @@ class MoeDecodeConfig:
             "w4a16_packed_schedule": self.w4a16_packed_schedule,
             "w4a16_small_m_occupancy": self.w4a16_small_m_occupancy,
             "nvfp4_decode_tc": self.nvfp4_decode_tc,
+            "nvfp4_decode_tc_chunk_groups": self.nvfp4_decode_tc_chunk_groups,
             "split_phase_pdl": self.split_phase_pdl,
             "packed_m32": self.packed_m32,
         }
@@ -1057,6 +1066,7 @@ def _nvfp4_decode_tc_query_supported(
         swiglu_clamp_after_silu=query.swiglu_clamp_after_silu,
         swiglu_alpha=query.swiglu_alpha,
         swiglu_beta=query.swiglu_beta,
+        num_experts=query.num_experts,
     )
 
 
@@ -1228,6 +1238,14 @@ def validate_moe_decode_config(
         )
     if type(config.nvfp4_decode_tc) is not bool:
         raise TypeError("nvfp4_decode_tc must be a boolean")
+    if type(config.nvfp4_decode_tc_chunk_groups) is not int:
+        raise TypeError("nvfp4_decode_tc_chunk_groups must be an integer")
+    if config.nvfp4_decode_tc_chunk_groups not in (1, 2, 4):
+        raise ValueError("nvfp4_decode_tc_chunk_groups must be 1, 2, or 4")
+    if config.nvfp4_decode_tc_chunk_groups != 1 and not config.nvfp4_decode_tc:
+        raise ValueError(
+            "nvfp4_decode_tc_chunk_groups > 1 requires nvfp4_decode_tc=True"
+        )
     if config.nvfp4_decode_tc and not (
         config.backend == "micro"
         and config.route_planner == "internal"
@@ -1614,6 +1632,9 @@ def _csf_default_config(query, config, device):
     if device.compute_capability == (12, 1):
         return _sm121_csf_default_config(query, config)
     if device.compute_capability != (12, 0):
+        return config
+    if config.backend == "micro" and config.nvfp4_decode_tc:
+        # The SM120 nvfp4_decode_tc default band keeps expanded CSF scales.
         return config
     nvfp4 = _nvfp4_query(query)
     if (
@@ -2618,6 +2639,7 @@ def _validate_nvfp4_decode_tc_direct_pool_query(
         inter=query.intermediate_size,
         m=query.max_tokens,
         top_k=query.top_k,
+        num_experts=query.num_experts,
         activation=query.activation,
         w13_layout=query.w13_layout,
         csf_inline_scales=query.csf_inline_scales,
@@ -2630,6 +2652,7 @@ def _validate_nvfp4_decode_tc_direct_pool_query(
             "unsupported NVFP4 decode TC direct-pool geometry "
             f"(max_tokens={query.max_tokens}, hidden_size={query.hidden_size}, "
             f"intermediate_size={query.intermediate_size}, top_k={query.top_k}, "
+            f"num_experts={query.num_experts}, "
             f"activation={query.activation!r}, w13_layout={query.w13_layout!r})"
         )
 
@@ -2726,7 +2749,7 @@ NVFP4_PREFILL_DIRECT_POOL_TUNING = replace(
 TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=34,
-    config_schema_version=38,
+    config_schema_version=39,
     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),
     encode_query=MoeDecodeQuery.to_dict,
@@ -2735,7 +2758,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=89,
+    candidate_contract_version=90,
     knobs=(
         Knob(
             name="backend",
@@ -2748,6 +2771,13 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
             when=FrozenMapping({"backend": "micro"}),
             otherwise=False,
+        ),
+        Knob(
+            name="nvfp4_decode_tc_chunk_groups",
+            values=(1, 2, 4),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"backend": "micro", "nvfp4_decode_tc": True}),
+            otherwise=1,
         ),
         Knob(
             name="micro_fc1_tile_n",

@@ -8,8 +8,9 @@ Uses SM120 ``mma.sync.aligned.block_scale.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4
 with transposed operands (weights as A[16, 64] and grouped token activations as
 B[8, 64]) across a 4-kernel SM120 PDL chain:
 
-1. ``Nvfp4DecodeRouteGroupAndZero``: parallel SMEM route grouping into <=8-token
-   expert chunks (supporting up to 256 routed rows) and BF16 output zeroing.
+1. ``Nvfp4DecodeRouteGroupAndZero``: deterministic SMEM route grouping into
+   8/16/32-token expert chunks (``chunk_groups`` 1/2/4, supporting up to 2560
+   routed rows) and BF16 output zeroing.
 2. ``Nvfp4DecodeQuantA``: per-group FP4 E2M1 + UE4M3 activation quantization.
 3. ``Nvfp4DecodeTcFc1``: FC1 with fused SiLU, SwiGLUOAI (alpha/beta/limit),
    or ungated ReLU2 activation and inline 16-element NVFP4 intermediate
@@ -35,6 +36,7 @@ from cutlass import BFloat16, Float32, Int32, Int64, Uint8, Uint32, Uint64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from b12x._lib.compile_plan import DeferredCuTeKernel, planning
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
 from b12x._lib.intrinsics.atomics import scatter_add_bf16x2
 from b12x._lib.intrinsics.math import fabs_f32
@@ -72,11 +74,79 @@ from b12x.moe._shared.kernels.activations import (
 )
 
 _LANES = 32
-NVFP4_DECODE_TC_MAX_ROUTED_ROWS = 256
+NVFP4_DECODE_TC_MAX_ROUTED_ROWS = 2560
+NVFP4_DECODE_TC_MAX_EXPERTS = 8192
+NVFP4_DECODE_TC_CHUNK_GROUPS = (1, 2, 4)
 NVFP4_DECODE_TC_MAX_K = 16384
 NVFP4_DECODE_TC_SUPPORTED_ACTIVATIONS = frozenset(
     {"silu", SWIGLUOAI_UNINTERLEAVE, "relu2"}
 )
+
+
+@dsl_user_op
+def _shfl_up_i32(val: Int32, delta: int, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(val).ir_value(loc=loc, ip=ip)],
+            f"shfl.sync.up.b32 $0, $1, {int(delta)}, 0x0, 0xffffffff;",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _match_any_sync_i32(val: Int32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(val).ir_value(loc=loc, ip=ip)],
+            "match.any.sync.b32 $0, $1, 0xffffffff;",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _popc_u32(val: Uint32, *, loc=None, ip=None) -> Int32:
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(val).ir_value(loc=loc, ip=ip)],
+            "popc.b32 $0, $1;",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _sync_warp(*, loc=None, ip=None) -> None:
+    llvm.inline_asm(
+        None,
+        [],
+        "bar.warp.sync 0xffffffff;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 @dsl_user_op
@@ -575,6 +645,7 @@ def nvfp4_decode_tc_supported(
     swiglu_clamp_after_silu: bool = False,
     swiglu_alpha: object = None,
     swiglu_beta: object = None,
+    num_experts: int | None = None,
 ) -> bool:
     del csf_inline_scales
     try:
@@ -596,6 +667,7 @@ def nvfp4_decode_tc_supported(
         and int(m) >= 1
         and int(top_k) >= 1
         and 0 < routed_rows <= NVFP4_DECODE_TC_MAX_ROUTED_ROWS
+        and (num_experts is None or 0 < int(num_experts) <= NVFP4_DECODE_TC_MAX_EXPERTS)
         and not apply_router_weight_on_input
         and not collect_activation_amax
         and not split_fc1_scales
@@ -608,23 +680,60 @@ def _align256(n: int) -> int:
     return (n + 255) & ~255
 
 
-def nvfp4_decode_tc_scratch_layout(
-    m: int, k: int, inter: int, top_k: int
-) -> tuple[dict[str, tuple[int, int]], int]:
+def _validate_chunk_groups(chunk_groups: int) -> int:
+    if (
+        type(chunk_groups) is not int
+        or chunk_groups not in NVFP4_DECODE_TC_CHUNK_GROUPS
+    ):
+        raise ValueError(
+            f"NVFP4 decode TC chunk_groups must be one of "
+            f"{NVFP4_DECODE_TC_CHUNK_GROUPS}, got {chunk_groups!r}"
+        )
+    return chunk_groups
+
+
+def nvfp4_decode_tc_max_chunks(
+    m: int,
+    top_k: int,
+    num_experts: int | None = None,
+    chunk_groups: int = 1,
+) -> int:
+    cg = _validate_chunk_groups(chunk_groups)
     r_max = int(m) * int(top_k)
+    if cg == 1 or num_experts is None or int(num_experts) <= 0:
+        return r_max
+    chunk_cap = 8 * cg
+    active_ub = min(r_max, int(num_experts))
+    return active_ub + (r_max - active_ub) // chunk_cap
+
+
+def nvfp4_decode_tc_scratch_layout(
+    m: int,
+    k: int,
+    inter: int,
+    top_k: int,
+    *,
+    chunk_groups: int = 1,
+    num_experts: int | None = None,
+) -> tuple[dict[str, tuple[int, int]], int]:
+    cg = _validate_chunk_groups(chunk_groups)
+    chunk_cap = 8 * cg
+    u_max = nvfp4_decode_tc_max_chunks(
+        m, top_k, num_experts=num_experts, chunk_groups=cg
+    )
     cursor = 0
     layout: dict[str, tuple[int, int]] = {}
     for name, nbytes in (
-        ("u_expert", r_max * 4),
-        ("u_slot", r_max * 4),
-        ("u_count", r_max * 4),
+        ("u_expert", u_max * 4),
+        ("u_slot", u_max * 4),
+        ("u_count", u_max * 4),
         ("u_num", 16),
-        ("u_tok", r_max * 8 * 4),
-        ("u_wt", r_max * 8 * 4),
-        ("a_fp4", r_max * 8 * (int(k) // 2)),
-        ("a_sf", r_max * 8 * (int(k) // 16)),
-        ("inter_fp4", r_max * 8 * (int(inter) // 2)),
-        ("inter_sf", r_max * 8 * (int(inter) // 16)),
+        ("u_tok", u_max * chunk_cap * 4),
+        ("u_wt", u_max * chunk_cap * 4),
+        ("a_fp4", u_max * chunk_cap * (int(k) // 2)),
+        ("a_sf", u_max * chunk_cap * (int(k) // 16)),
+        ("inter_fp4", u_max * chunk_cap * (int(inter) // 2)),
+        ("inter_sf", u_max * chunk_cap * (int(inter) // 16)),
     ):
         off = _align256(cursor)
         layout[name] = (off, nbytes)
@@ -632,12 +741,22 @@ def nvfp4_decode_tc_scratch_layout(
     return layout, _align256(cursor)
 
 
-def nvfp4_decode_tc_scratch_nbytes(m: int, k: int, inter: int, top_k: int) -> int:
-    return nvfp4_decode_tc_scratch_layout(m, k, inter, top_k)[1]
+def nvfp4_decode_tc_scratch_nbytes(
+    m: int,
+    k: int,
+    inter: int,
+    top_k: int,
+    *,
+    chunk_groups: int = 1,
+    num_experts: int | None = None,
+) -> int:
+    return nvfp4_decode_tc_scratch_layout(
+        m, k, inter, top_k, chunk_groups=chunk_groups, num_experts=num_experts
+    )[1]
 
 
 class Nvfp4DecodeRouteGroupAndZero:
-    """Parallel SMEM route grouper (<= 256 routed rows, <= 8 tokens per chunk) + BF16 output zero."""
+    """8-warp parallel SMEM histogram route grouper (<= 2560 routed rows, 8/16/32 tokens/chunk) + BF16 output zero."""
 
     def __init__(
         self,
@@ -646,15 +765,22 @@ class Nvfp4DecodeRouteGroupAndZero:
         top_k: int,
         num_experts: int,
         *,
+        chunk_groups: int = 1,
         use_slot_map: bool = False,
         use_pdl: bool = True,
     ):
+        cg = _validate_chunk_groups(chunk_groups)
         assert 0 < m * top_k <= NVFP4_DECODE_TC_MAX_ROUTED_ROWS
+        assert 0 < int(num_experts) <= NVFP4_DECODE_TC_MAX_EXPERTS
         self.m = int(m)
         self.k = int(k)
         self.top_k = int(top_k)
         self.r_max = self.m * self.top_k
         self.num_experts = int(num_experts)
+        self.e_pad = ((self.num_experts + 31) // 32) * 32
+        self.chunk_groups = cg
+        self.chunk_cap = 8 * cg
+        self.chunk_shift = 3 if cg == 1 else (4 if cg == 2 else 5)
         self.use_slot_map = bool(use_slot_map)
         self.use_pdl = bool(use_pdl)
         self.zero_ctas = max(1, (self.m * self.k // 2 + 255) // 256)
@@ -663,12 +789,15 @@ class Nvfp4DecodeRouteGroupAndZero:
         class S:
             pass
 
+        r_pad = ((self.r_max + 15) // 16) * 16
         S.__annotations__ = {
-            "eids": cute.struct.Align[cute.struct.MemRange[Int32, 256], 16],
-            "wts": cute.struct.Align[cute.struct.MemRange[Float32, 256], 16],
-            "leader": cute.struct.Align[cute.struct.MemRange[Int32, 256], 16],
-            "u_of_r": cute.struct.Align[cute.struct.MemRange[Int32, 256], 16],
-            "cnt_of_r": cute.struct.Align[cute.struct.MemRange[Int32, 256], 16],
+            "eids": cute.struct.Align[cute.struct.MemRange[Int32, r_pad], 16],
+            "pos": cute.struct.Align[cute.struct.MemRange[Int32, r_pad], 16],
+            "counts": cute.struct.Align[cute.struct.MemRange[Int32, self.e_pad], 16],
+            "chunk_base": cute.struct.Align[
+                cute.struct.MemRange[Int32, self.e_pad], 16
+            ],
+            "warp_totals": cute.struct.Align[cute.struct.MemRange[Int32, 32], 16],
         }
         return cute.struct(S)
 
@@ -735,8 +864,6 @@ class Nvfp4DecodeRouteGroupAndZero:
         tid_x, _, _ = cute.arch.thread_idx()
         cta = Int32(cta_x)
         tid = Int32(tid_x)
-        # Wait for the preceding router kernel before reading topk_ids/topk_weights
-        # or zeroing out_u32 (which may alias dead producer outputs under graph capture).
         if cutlass.const_expr(self.use_pdl):
             _pdl_wait()
         if cta > Int32(0):
@@ -756,110 +883,203 @@ class Nvfp4DecodeRouteGroupAndZero:
             uw_t = _flat(u_wt)
             un_t = _flat(u_num)
 
-            id_limit = (
+            raw_limit = (
                 Int32(ac_t[Int64(0)])
                 if cutlass.const_expr(self.use_slot_map)
                 else Int32(self.num_experts)
             )
+            id_limit = (
+                raw_limit
+                if raw_limit <= Int32(self.num_experts)
+                else Int32(self.num_experts)
+            )
 
-            if cutlass.const_expr(self.m == 1):
-                if tid < runtime_routed_rows:
-                    loc_or_eid = Int32(ids_t[Int64(tid)])
-                    wt = Float32(wts_t[Int64(tid)])
+            if cutlass.const_expr(self.m == 1 and self.chunk_groups == 1):
+                r = tid
+                while r < runtime_routed_rows:
+                    raw_eid = Int64(ids_t[Int64(r)])
+                    wt = Float32(wts_t[Int64(r)])
                     valid = (
-                        loc_or_eid >= Int32(0)
-                        and loc_or_eid < id_limit
+                        raw_eid >= Int64(0)
+                        and raw_eid < Int64(id_limit)
                         and wt != Float32(0.0)
                     )
+                    loc_or_eid = Int32(raw_eid)
                     if valid:
                         if cutlass.const_expr(self.use_slot_map):
-                            ue_t[Int64(tid)] = Int32(ae_t[Int64(loc_or_eid)])
-                            us_t[Int64(tid)] = Int32(smap_t[Int64(loc_or_eid)])
+                            ue_t[Int64(r)] = Int32(ae_t[Int64(loc_or_eid)])
+                            us_t[Int64(r)] = Int32(smap_t[Int64(loc_or_eid)])
                         else:
-                            ue_t[Int64(tid)] = loc_or_eid
-                            us_t[Int64(tid)] = loc_or_eid
-                        uc_t[Int64(tid)] = Int32(1)
-                        ut_t[Int64(tid * Int32(8))] = Int32(0)
-                        uw_t[Int64(tid * Int32(8))] = wt
+                            ue_t[Int64(r)] = loc_or_eid
+                            us_t[Int64(r)] = loc_or_eid
+                        uc_t[Int64(r)] = Int32(1)
+                        ut_t[Int64(r * Int32(8))] = Int32(0)
+                        uw_t[Int64(r * Int32(8))] = wt
                     else:
-                        ue_t[Int64(tid)] = Int32(0)
-                        us_t[Int64(tid)] = Int32(0)
-                        uc_t[Int64(tid)] = Int32(0)
-                        ut_t[Int64(tid * Int32(8))] = Int32(0)
-                        uw_t[Int64(tid * Int32(8))] = Float32(0.0)
+                        ue_t[Int64(r)] = Int32(0)
+                        us_t[Int64(r)] = Int32(0)
+                        uc_t[Int64(r)] = Int32(0)
+                        ut_t[Int64(r * Int32(8))] = Int32(0)
+                        uw_t[Int64(r * Int32(8))] = Float32(0.0)
+                    r += Int32(256)
                 if tid == Int32(0):
                     un_t[Int64(0)] = runtime_routed_rows
             else:
+                r_pad = ((self.r_max + 15) // 16) * 16
                 storage = cutlass.memory.SmemAllocator().allocate(self._smem_cls())
-                s_eids = storage.eids.get_tensor(cute.make_layout((256,)))
-                s_wts = storage.wts.get_tensor(cute.make_layout((256,)))
-                s_leader = storage.leader.get_tensor(cute.make_layout((256,)))
-                s_u = storage.u_of_r.get_tensor(cute.make_layout((256,)))
-                s_cnt = storage.cnt_of_r.get_tensor(cute.make_layout((256,)))
+                s_eids = storage.eids.get_tensor(cute.make_layout((r_pad,)))
+                s_pos = storage.pos.get_tensor(cute.make_layout((r_pad,)))
+                s_counts = storage.counts.get_tensor(cute.make_layout((self.e_pad,)))
+                s_chunk_base = storage.chunk_base.get_tensor(
+                    cute.make_layout((self.e_pad,))
+                )
+                s_warp_totals = storage.warp_totals.get_tensor(cute.make_layout((32,)))
+                e_init = tid
+                while e_init < Int32(self.e_pad):
+                    s_counts[e_init] = Int32(0)
+                    e_init += Int32(256)
 
-                if tid < runtime_routed_rows:
-                    eid = Int32(ids_t[Int64(tid)])
-                    wt = Float32(wts_t[Int64(tid)])
-                    valid = eid >= Int32(0) and eid < id_limit and wt != Float32(0.0)
-                    s_eids[tid] = eid if valid else Int32(-1)
-                    s_wts[tid] = wt if valid else Float32(0.0)
+                r = tid
+                while r < runtime_routed_rows:
+                    raw_eid = Int64(ids_t[Int64(r)])
+                    wt = Float32(wts_t[Int64(r)])
+                    valid = (
+                        raw_eid >= Int64(0)
+                        and raw_eid < Int64(id_limit)
+                        and wt != Float32(0.0)
+                    )
+                    s_eids[r] = Int32(raw_eid) if valid else Int32(-1)
+                    r += Int32(256)
                 cute.arch.sync_threads()
 
-                my_leader = Int32(-1)
-                my_pos_in_chunk = Int32(0)
-                my_chunk_cnt = Int32(0)
-                if tid < runtime_routed_rows:
-                    my_e = s_eids[tid]
-                    if my_e >= Int32(0):
-                        seen_before = Int32(0)
-                        my_tot = Int32(0)
-                        j = Int32(0)
-                        while j < runtime_routed_rows:
-                            if s_eids[j] == my_e:
-                                if j < tid:
-                                    if (seen_before & Int32(7)) == Int32(0):
-                                        my_leader = j
-                                    seen_before += Int32(1)
-                                my_tot += Int32(1)
-                            j += Int32(1)
-                        my_pos_in_chunk = seen_before & Int32(7)
-                        if my_pos_in_chunk == Int32(0):
-                            my_leader = tid
-                            rem = my_tot - seen_before
-                            my_chunk_cnt = rem if rem < Int32(8) else Int32(8)
-                    s_leader[tid] = my_leader
-                    s_cnt[tid] = my_chunk_cnt
+                warp = tid >> Int32(5)
+                lane = tid & Int32(31)
+                if warp == Int32(0):
+                    r_base = Int32(0)
+                    lane_lt_mask = (Uint32(1) << Uint32(lane)) - Uint32(1)
+                    while r_base < runtime_routed_rows:
+                        r_cur = r_base + lane
+                        eid = (
+                            s_eids[r_cur] if r_cur < runtime_routed_rows else Int32(-1)
+                        )
+                        same_mask = _match_any_sync_i32(eid)
+                        rank = _popc_u32(same_mask & lane_lt_mask)
+                        cnt = _popc_u32(same_mask)
+                        base_c = Int32(0)
+                        if eid >= Int32(0):
+                            base_c = s_counts[eid]
+                            s_pos[r_cur] = base_c + rank
+                        _sync_warp()
+                        if eid >= Int32(0) and rank == Int32(0):
+                            s_counts[eid] = base_c + cnt
+                        _sync_warp()
+                        r_base += Int32(32)
                 cute.arch.sync_threads()
+
+                running_base = Int32(0)
+                tile_base = Int32(0)
+                while tile_base < Int32(self.num_experts):
+                    e = tile_base + tid
+                    n_chunks = Int32(0)
+                    if e < Int32(self.num_experts):
+                        c_e = s_counts[e]
+                        if c_e > Int32(0):
+                            n_chunks = (c_e + Int32(self.chunk_cap - 1)) >> Int32(
+                                self.chunk_shift
+                            )
+                    x = n_chunks
+                    up1 = _shfl_up_i32(x, 1)
+                    if lane >= Int32(1):
+                        x = x + up1
+                    up2 = _shfl_up_i32(x, 2)
+                    if lane >= Int32(2):
+                        x = x + up2
+                    up4 = _shfl_up_i32(x, 4)
+                    if lane >= Int32(4):
+                        x = x + up4
+                    up8 = _shfl_up_i32(x, 8)
+                    if lane >= Int32(8):
+                        x = x + up8
+                    up16 = _shfl_up_i32(x, 16)
+                    if lane >= Int32(16):
+                        x = x + up16
+                    excl_in_warp = x - n_chunks
+                    if lane == Int32(31):
+                        s_warp_totals[warp] = x
+                    cute.arch.sync_threads()
+
+                    if warp == Int32(0):
+                        w_val = s_warp_totals[lane] if lane < Int32(8) else Int32(0)
+                        w_sum = w_val
+                        w_u1 = _shfl_up_i32(w_sum, 1)
+                        if lane >= Int32(1):
+                            w_sum = w_sum + w_u1
+                        w_u2 = _shfl_up_i32(w_sum, 2)
+                        if lane >= Int32(2):
+                            w_sum = w_sum + w_u2
+                        w_u4 = _shfl_up_i32(w_sum, 4)
+                        if lane >= Int32(4):
+                            w_sum = w_sum + w_u4
+                        if lane < Int32(8):
+                            s_warp_totals[lane] = w_sum - w_val
+                        if lane == Int32(7):
+                            s_warp_totals[Int32(8)] = w_sum
+                    cute.arch.sync_threads()
+
+                    if e < Int32(self.num_experts):
+                        s_chunk_base[e] = (
+                            running_base + s_warp_totals[warp] + excl_in_warp
+                        )
+                    running_base = running_base + s_warp_totals[Int32(8)]
+                    cute.arch.sync_threads()
+                    tile_base += Int32(256)
 
                 if tid == Int32(0):
-                    num_u = Int32(0)
-                    r = Int32(0)
-                    while r < runtime_routed_rows:
-                        if s_leader[r] == r:
-                            s_u[r] = num_u
-                            num_u += Int32(1)
-                        else:
-                            s_u[r] = Int32(-1)
-                        r += Int32(1)
-                    un_t[Int64(0)] = num_u
-                cute.arch.sync_threads()
+                    un_t[Int64(0)] = running_base
 
-                if tid < runtime_routed_rows:
-                    if my_leader >= Int32(0):
-                        u = s_u[my_leader]
-                        if my_leader == tid:
-                            loc_or_eid = s_eids[tid]
-                            if cutlass.const_expr(self.use_slot_map):
-                                ue_t[Int64(u)] = Int32(ae_t[Int64(loc_or_eid)])
-                                us_t[Int64(u)] = Int32(smap_t[Int64(loc_or_eid)])
-                            else:
-                                ue_t[Int64(u)] = loc_or_eid
-                                us_t[Int64(u)] = loc_or_eid
-                            uc_t[Int64(u)] = s_cnt[tid]
-                        ut_t[Int64(u * Int32(8) + my_pos_in_chunk)] = tid // Int32(
-                            self.top_k
+                e_hdr = tid
+                while e_hdr < Int32(self.num_experts):
+                    cnt_e = s_counts[e_hdr]
+                    if cnt_e > Int32(0):
+                        base_u = s_chunk_base[e_hdr]
+                        n_chunks = (cnt_e + Int32(self.chunk_cap - 1)) >> Int32(
+                            self.chunk_shift
                         )
-                        uw_t[Int64(u * Int32(8) + my_pos_in_chunk)] = s_wts[tid]
+                        phys_e = (
+                            Int32(ae_t[Int64(e_hdr)])
+                            if cutlass.const_expr(self.use_slot_map)
+                            else e_hdr
+                        )
+                        phys_s = (
+                            Int32(smap_t[Int64(e_hdr)])
+                            if cutlass.const_expr(self.use_slot_map)
+                            else e_hdr
+                        )
+                        ci = Int32(0)
+                        while ci < n_chunks:
+                            u = base_u + ci
+                            rem = cnt_e - (ci << Int32(self.chunk_shift))
+                            ue_t[Int64(u)] = phys_e
+                            us_t[Int64(u)] = phys_s
+                            uc_t[Int64(u)] = (
+                                rem
+                                if rem < Int32(self.chunk_cap)
+                                else Int32(self.chunk_cap)
+                            )
+                            ci += Int32(1)
+                    e_hdr += Int32(256)
+
+                r_out = tid
+                while r_out < runtime_routed_rows:
+                    eid = s_eids[r_out]
+                    if eid >= Int32(0):
+                        pos_in_e = s_pos[r_out]
+                        u = s_chunk_base[eid] + (pos_in_e >> Int32(self.chunk_shift))
+                        slot_in_chunk = pos_in_e & Int32(self.chunk_cap - 1)
+                        out_slot = Int64((u << Int32(self.chunk_shift)) + slot_in_chunk)
+                        ut_t[out_slot] = r_out // Int32(self.top_k)
+                        uw_t[out_slot] = Float32(wts_t[Int64(r_out)])
+                    r_out += Int32(256)
         if cutlass.const_expr(self.use_pdl):
             _pdl_launch()
 
@@ -872,13 +1092,17 @@ class Nvfp4DecodeQuantA:
         k: int,
         r_max: int,
         *,
+        chunk_groups: int = 1,
         per_expert_a1: bool = True,
         fast_math: bool = False,
         use_pdl: bool = True,
     ):
+        cg = _validate_chunk_groups(chunk_groups)
         self.k = int(k)
         self.k_blocks = self.k // 16
         self.r_max = int(r_max)
+        self.chunk_groups = cg
+        self.chunk_cap = 8 * cg
         self.per_expert_a1 = bool(per_expert_a1)
         self.fast_math = bool(fast_math)
         self.use_pdl = bool(use_pdl)
@@ -943,7 +1167,7 @@ class Nvfp4DecodeQuantA:
                 ut_t = _flat(u_tok)
                 j = Int32(0)
                 while j < cnt:
-                    tok = Int32(ut_t[Int64(u * Int32(8) + j)])
+                    tok = Int32(ut_t[Int64(u * Int32(self.chunk_cap) + j)])
                     px = x_base + (
                         Int64(tok) * Int64(self.k) + Int64(tid * Int32(16))
                     ) * Int64(2)
@@ -966,9 +1190,9 @@ class Nvfp4DecodeQuantA:
                         packed64, scale_b = quantize_block_fp4_fast(vals, amax, gs)
                     else:
                         packed64, scale_b = quantize_block_fp4(vals, amax, gs)
-                    dst_idx = Int64(u * Int32(8) + j) * Int64(self.k_blocks) + Int64(
-                        tid
-                    )
+                    dst_idx = Int64(u * Int32(self.chunk_cap) + j) * Int64(
+                        self.k_blocks
+                    ) + Int64(tid)
                     st_global_u64(a_base + dst_idx * Int64(8), packed64)
                     _st_global_u8(sf_base + dst_idx, scale_b)
                     j += Int32(1)
@@ -994,6 +1218,7 @@ class Nvfp4DecodeTcFc1:
         fast_math: bool = False,
         use_pdl: bool = True,
         csf_inline_scales: bool = False,
+        chunk_groups: int = 1,
     ):
         norm_act, norm_limit, norm_alpha, norm_beta = (
             _normalize_nvfp4_decode_tc_activation_params(
@@ -1014,6 +1239,8 @@ class Nvfp4DecodeTcFc1:
         self.k64 = self.k // 64
         self.k_steps_per_warp = (self.k // 256) // self.warps
         self.n_tiles = self.inter // 16
+        self.chunk_groups = _validate_chunk_groups(chunk_groups)
+        self.chunk_cap = 8 * self.chunk_groups
         self.r_max = int(r_max)
         self.threads = self.warps * _LANES
         self.w13_layout = str(w13_layout)
@@ -1192,12 +1419,12 @@ class Nvfp4DecodeTcFc1:
                     Int64(w13.toint()) + w13_base_off + Int64(slot) * w13_expert_stride
                 )
                 sfb_base = Int64(sfb13.toint()) + sfb13_base_off
-                a_base = Int64(a_fp4_u32.toint()) + Int64(u * Int32(8)) * Int64(
-                    self.k // 2
-                )
-                asf_base = Int64(a_sf_u32.toint()) + Int64(u * Int32(8)) * Int64(
-                    self.k64 * 4
-                )
+                a_base = Int64(a_fp4_u32.toint()) + Int64(
+                    u * Int32(self.chunk_cap)
+                ) * Int64(self.k // 2)
+                asf_base = Int64(a_sf_u32.toint()) + Int64(
+                    u * Int32(self.chunk_cap)
+                ) * Int64(self.k64 * 4)
                 sfb_atom = Int64(self.sfb13_atom_bytes)
                 tok_valid = q < cnt
                 a_row_addr = a_base + Int64(q) * Int64(self.k // 2)
@@ -1300,15 +1527,15 @@ class Nvfp4DecodeTcFc1:
                 if cutlass.const_expr(self.use_pdl):
                     _pdl_wait()
 
-                u0 = Float32(0.0)
-                u1 = Float32(0.0)
-                u2 = Float32(0.0)
-                u3 = Float32(0.0)
+                u0s = [Float32(0.0) for _ in range(self.chunk_groups)]
+                u1s = [Float32(0.0) for _ in range(self.chunk_groups)]
+                u2s = [Float32(0.0) for _ in range(self.chunk_groups)]
+                u3s = [Float32(0.0) for _ in range(self.chunk_groups)]
                 if cutlass.const_expr(self.is_gated):
-                    g0 = Float32(0.0)
-                    g1 = Float32(0.0)
-                    g2 = Float32(0.0)
-                    g3 = Float32(0.0)
+                    g0s = [Float32(0.0) for _ in range(self.chunk_groups)]
+                    g1s = [Float32(0.0) for _ in range(self.chunk_groups)]
+                    g2s = [Float32(0.0) for _ in range(self.chunk_groups)]
+                    g3s = [Float32(0.0) for _ in range(self.chunk_groups)]
 
                 for step in cutlass.range_constexpr(self.k_steps_per_warp):
                     k64_base = (
@@ -1388,14 +1615,6 @@ class Nvfp4DecodeTcFc1:
                         ga3 = _transpose4x4_quad(wg1[4], wg1[5], wg1[6], wg1[7], c)
                     for s in cutlass.range_constexpr(4):
                         ks = k64_base + Int32(s)
-                        b0 = Uint32(0)
-                        b1 = Uint32(0)
-                        sfb = Uint32(0)
-                        if tok_valid:
-                            b_off = Int64(ks * Int32(32) + c * Int32(4))
-                            b0 = ld_global_u32(a_row_addr + b_off)
-                            b1 = ld_global_u32(a_row_addr + b_off + Int64(16))
-                            sfb = ld_global_u32(asf_row_addr + Int64(ks * Int32(4)))
                         if cutlass.const_expr(self.csf_inline_scales):
                             sfa_up = _decode_csf_inline_sfa_bounded(
                                 sfb_base,
@@ -1444,35 +1663,56 @@ class Nvfp4DecodeTcFc1:
                                         ks,
                                     )
                                 )
-                        u0, u1, u2, u3 = nvfp4_mma_m16n8k64_f32_e2m1(
-                            u0,
-                            u1,
-                            u2,
-                            u3,
-                            ua0[s],
-                            ua1[s],
-                            ua2[s],
-                            ua3[s],
-                            b0,
-                            b1,
-                            sfa_up,
-                            sfb,
-                        )
-                        if cutlass.const_expr(self.is_gated):
-                            g0, g1, g2, g3 = nvfp4_mma_m16n8k64_f32_e2m1(
-                                g0,
-                                g1,
-                                g2,
-                                g3,
-                                ga0[s],
-                                ga1[s],
-                                ga2[s],
-                                ga3[s],
-                                b0,
-                                b1,
-                                sfa_gt,
-                                sfb,
-                            )
+                        b_off = Int64(ks * Int32(32) + c * Int32(4))
+                        sf_off = Int64(ks * Int32(4))
+                        for g in cutlass.range_constexpr(self.chunk_groups):
+                            if cutlass.const_expr(g == 0) or Int32(g * 8) < cnt:
+                                b0 = Uint32(0)
+                                b1 = Uint32(0)
+                                sfb = Uint32(0)
+                                if (Int32(g * 8) + q) < cnt:
+                                    g_a_addr = a_row_addr + Int64(g * 8) * Int64(
+                                        self.k // 2
+                                    )
+                                    g_asf_addr = asf_row_addr + Int64(g * 8) * Int64(
+                                        self.k64 * 4
+                                    )
+                                    b0 = ld_global_u32(g_a_addr + b_off)
+                                    b1 = ld_global_u32(g_a_addr + b_off + Int64(16))
+                                    sfb = ld_global_u32(g_asf_addr + sf_off)
+                                u0s[g], u1s[g], u2s[g], u3s[g] = (
+                                    nvfp4_mma_m16n8k64_f32_e2m1(
+                                        u0s[g],
+                                        u1s[g],
+                                        u2s[g],
+                                        u3s[g],
+                                        ua0[s],
+                                        ua1[s],
+                                        ua2[s],
+                                        ua3[s],
+                                        b0,
+                                        b1,
+                                        sfa_up,
+                                        sfb,
+                                    )
+                                )
+                                if cutlass.const_expr(self.is_gated):
+                                    g0s[g], g1s[g], g2s[g], g3s[g] = (
+                                        nvfp4_mma_m16n8k64_f32_e2m1(
+                                            g0s[g],
+                                            g1s[g],
+                                            g2s[g],
+                                            g3s[g],
+                                            ga0[s],
+                                            ga1[s],
+                                            ga2[s],
+                                            ga3[s],
+                                            b0,
+                                            b1,
+                                            sfa_gt,
+                                            sfb,
+                                        )
+                                    )
 
                 storage = cutlass.memory.SmemAllocator().allocate(self._smem_cls())
                 smem_red = storage.red.get_tensor(
@@ -1481,110 +1721,129 @@ class Nvfp4DecodeTcFc1:
                 m0 = c * Int32(2)
                 m1 = m0 + Int32(1)
                 wb = warp * Int32(self.red_stride)
-                smem_red[wb + m0 * Int32(16) + q] = u0
-                smem_red[wb + m1 * Int32(16) + q] = u1
-                smem_red[wb + m0 * Int32(16) + q + Int32(8)] = u2
-                smem_red[wb + m1 * Int32(16) + q + Int32(8)] = u3
-                if cutlass.const_expr(self.is_gated):
-                    smem_red[wb + Int32(128) + m0 * Int32(16) + q] = g0
-                    smem_red[wb + Int32(128) + m1 * Int32(16) + q] = g1
-                    smem_red[wb + Int32(128) + m0 * Int32(16) + q + Int32(8)] = g2
-                    smem_red[wb + Int32(128) + m1 * Int32(16) + q + Int32(8)] = g3
                 if cutlass.const_expr(self.use_pdl):
-                    # Release Fc2 before the activation+FP4 epilogue so Fc2 cold W2
-                    # prefetch overlaps epilogue reduction and quantization.
                     _pdl_launch()
-                cute.arch.sync_threads()
+                for g in cutlass.range_constexpr(self.chunk_groups):
+                    g_base = Int32(g * 8)
+                    if cutlass.const_expr(g == 0) or g_base < cnt:
+                        if cutlass.const_expr(g > 0):
+                            cute.arch.sync_threads()
+                        smem_red[wb + m0 * Int32(16) + q] = u0s[g]
+                        smem_red[wb + m1 * Int32(16) + q] = u1s[g]
+                        smem_red[wb + m0 * Int32(16) + q + Int32(8)] = u2s[g]
+                        smem_red[wb + m1 * Int32(16) + q + Int32(8)] = u3s[g]
+                        if cutlass.const_expr(self.is_gated):
+                            smem_red[wb + Int32(128) + m0 * Int32(16) + q] = g0s[g]
+                            smem_red[wb + Int32(128) + m1 * Int32(16) + q] = g1s[g]
+                            smem_red[
+                                wb + Int32(128) + m0 * Int32(16) + q + Int32(8)
+                            ] = g2s[g]
+                            smem_red[
+                                wb + Int32(128) + m1 * Int32(16) + q + Int32(8)
+                            ] = g3s[g]
+                        cute.arch.sync_threads()
 
-                if cutlass.const_expr(self.threads >= 128):
-                    # Parallel 16-thread-per-token (half-warp) epilogue: 1 thread per
-                    # output channel reduces across warps, computes activation in parallel,
-                    # finds half-warp amax via masked shfl_xor, and packs 16 FP4 nibbles.
-                    tok_idx = tid >> Int32(4)
-                    ch_idx = tid & Int32(15)
-                    half_mask = Uint32(0x0000FFFF) << Uint32(lane & Int32(16))
-                    if tok_idx < cnt:
-                        alpha = Float32(_flat(g1_alphas)[Int64(eid)])
-                        a2_idx = (
-                            eid if cutlass.const_expr(self.per_expert_a2) else Int32(0)
-                        )
-                        a2_gs = Float32(_flat(a2_gscale)[Int64(a2_idx)])
-                        up_v = Float32(0.0)
-                        gt_v = Float32(0.0)
-                        for ww in cutlass.range_constexpr(self.warps):
-                            off = (
-                                Int32(ww * self.red_stride)
-                                + tok_idx * Int32(16)
-                                + ch_idx
-                            )
-                            up_v += smem_red[off]
-                            if cutlass.const_expr(self.is_gated):
-                                gt_v += smem_red[off + Int32(128)]
-                        act = self._apply_activation(alpha, up_v, gt_v)
-                        amax = fabs_f32(act)
-                        for shift in cutlass.range_constexpr(4):
-                            other = _shfl_xor_f32_masked(amax, 8 >> shift, half_mask)
-                            if other > amax:
-                                amax = other
-
-                        if cutlass.const_expr(self.fast_math):
-                            nib, scale_b = quantize_lane_fp4_fast(act, amax, a2_gs)
-                        else:
-                            nib, scale_b = quantize_lane_fp4(act, amax, a2_gs)
-
-                        word = nib << Uint32((ch_idx & Int32(7)) * Int32(4))
-                        word = word | _shfl_xor_u32_masked(word, 1, half_mask)
-                        word = word | _shfl_xor_u32_masked(word, 2, half_mask)
-                        word = word | _shfl_xor_u32_masked(word, 4, half_mask)
-                        word_hi = _shfl_xor_u32_masked(word, 8, half_mask)
-                        if ch_idx == Int32(0):
-                            packed64 = (Uint64(word_hi) << Uint64(32)) | Uint64(word)
-                            dst = Int64(u * Int32(8) + tok_idx) * Int64(
-                                self.inter // 16
-                            ) + Int64(n_tile)
-                            st_global_u64(
-                                Int64(inter_fp4.toint()) + dst * Int64(8), packed64
-                            )
-                            _st_global_u8(Int64(inter_sf_u8.toint()) + dst, scale_b)
-                else:
-                    if tid < cnt:
-                        alpha = Float32(_flat(g1_alphas)[Int64(eid)])
-                        a2_idx = (
-                            eid if cutlass.const_expr(self.per_expert_a2) else Int32(0)
-                        )
-                        a2_gs = Float32(_flat(a2_gscale)[Int64(a2_idx)])
-                        vals = cute.make_rmem_tensor((16,), Float32)
-                        amax = Float32(0.0)
-                        for ch in cutlass.range_constexpr(16):
-                            up_v = Float32(0.0)
-                            gt_v = Float32(0.0)
-                            for ww in cutlass.range_constexpr(self.warps):
-                                off = (
-                                    Int32(ww * self.red_stride)
-                                    + tid * Int32(16)
-                                    + Int32(ch)
+                        if cutlass.const_expr(self.threads >= 128):
+                            tok_in_g = tid >> Int32(4)
+                            ch_idx = tid & Int32(15)
+                            half_mask = Uint32(0x0000FFFF) << Uint32(lane & Int32(16))
+                            if tok_in_g < Int32(8) and (g_base + tok_in_g) < cnt:
+                                alpha = Float32(_flat(g1_alphas)[Int64(eid)])
+                                a2_idx = (
+                                    eid
+                                    if cutlass.const_expr(self.per_expert_a2)
+                                    else Int32(0)
                                 )
-                                up_v += smem_red[off]
-                                if cutlass.const_expr(self.is_gated):
-                                    gt_v += smem_red[off + Int32(128)]
-                            act = self._apply_activation(alpha, up_v, gt_v)
-                            vals[ch] = act
-                            av = fabs_f32(act)
-                            if av > amax:
-                                amax = av
-                        if cutlass.const_expr(self.fast_math):
-                            packed64, scale_b = quantize_block_fp4_fast(
-                                vals, amax, a2_gs
-                            )
+                                a2_gs = Float32(_flat(a2_gscale)[Int64(a2_idx)])
+                                up_v = Float32(0.0)
+                                gt_v = Float32(0.0)
+                                for ww in cutlass.range_constexpr(self.warps):
+                                    off = (
+                                        Int32(ww * self.red_stride)
+                                        + tok_in_g * Int32(16)
+                                        + ch_idx
+                                    )
+                                    up_v += smem_red[off]
+                                    if cutlass.const_expr(self.is_gated):
+                                        gt_v += smem_red[off + Int32(128)]
+                                act = self._apply_activation(alpha, up_v, gt_v)
+                                amax = fabs_f32(act)
+                                for shift in cutlass.range_constexpr(4):
+                                    other = _shfl_xor_f32_masked(
+                                        amax, 8 >> shift, half_mask
+                                    )
+                                    if other > amax:
+                                        amax = other
+
+                                if cutlass.const_expr(self.fast_math):
+                                    nib, scale_b = quantize_lane_fp4_fast(
+                                        act, amax, a2_gs
+                                    )
+                                else:
+                                    nib, scale_b = quantize_lane_fp4(act, amax, a2_gs)
+
+                                word = nib << Uint32((ch_idx & Int32(7)) * Int32(4))
+                                word = word | _shfl_xor_u32_masked(word, 1, half_mask)
+                                word = word | _shfl_xor_u32_masked(word, 2, half_mask)
+                                word = word | _shfl_xor_u32_masked(word, 4, half_mask)
+                                word_hi = _shfl_xor_u32_masked(word, 8, half_mask)
+                                if ch_idx == Int32(0):
+                                    packed64 = (Uint64(word_hi) << Uint64(32)) | Uint64(
+                                        word
+                                    )
+                                    dst = Int64(
+                                        u * Int32(self.chunk_cap) + g_base + tok_in_g
+                                    ) * Int64(self.inter // 16) + Int64(n_tile)
+                                    st_global_u64(
+                                        Int64(inter_fp4.toint()) + dst * Int64(8),
+                                        packed64,
+                                    )
+                                    _st_global_u8(
+                                        Int64(inter_sf_u8.toint()) + dst, scale_b
+                                    )
                         else:
-                            packed64, scale_b = quantize_block_fp4(vals, amax, a2_gs)
-                        dst = Int64(u * Int32(8) + tid) * Int64(
-                            self.inter // 16
-                        ) + Int64(n_tile)
-                        st_global_u64(
-                            Int64(inter_fp4.toint()) + dst * Int64(8), packed64
-                        )
-                        _st_global_u8(Int64(inter_sf_u8.toint()) + dst, scale_b)
+                            if tid < Int32(8) and (g_base + tid) < cnt:
+                                alpha = Float32(_flat(g1_alphas)[Int64(eid)])
+                                a2_idx = (
+                                    eid
+                                    if cutlass.const_expr(self.per_expert_a2)
+                                    else Int32(0)
+                                )
+                                a2_gs = Float32(_flat(a2_gscale)[Int64(a2_idx)])
+                                vals = cute.make_rmem_tensor((16,), Float32)
+                                amax = Float32(0.0)
+                                for ch in cutlass.range_constexpr(16):
+                                    up_v = Float32(0.0)
+                                    gt_v = Float32(0.0)
+                                    for ww in cutlass.range_constexpr(self.warps):
+                                        off = (
+                                            Int32(ww * self.red_stride)
+                                            + tid * Int32(16)
+                                            + Int32(ch)
+                                        )
+                                        up_v += smem_red[off]
+                                        if cutlass.const_expr(self.is_gated):
+                                            gt_v += smem_red[off + Int32(128)]
+                                    act = self._apply_activation(alpha, up_v, gt_v)
+                                    vals[ch] = act
+                                    av = fabs_f32(act)
+                                    if av > amax:
+                                        amax = av
+                                if cutlass.const_expr(self.fast_math):
+                                    packed64, scale_b = quantize_block_fp4_fast(
+                                        vals, amax, a2_gs
+                                    )
+                                else:
+                                    packed64, scale_b = quantize_block_fp4(
+                                        vals, amax, a2_gs
+                                    )
+                                dst = Int64(
+                                    u * Int32(self.chunk_cap) + g_base + tid
+                                ) * Int64(self.inter // 16) + Int64(n_tile)
+                                st_global_u64(
+                                    Int64(inter_fp4.toint()) + dst * Int64(8), packed64
+                                )
+                                _st_global_u8(Int64(inter_sf_u8.toint()) + dst, scale_b)
             elif cutlass.const_expr(self.use_pdl):
                 _pdl_launch()
         elif cutlass.const_expr(self.use_pdl):
@@ -1604,6 +1863,7 @@ class Nvfp4DecodeTcFc2:
         warps: int = 4,
         use_pdl: bool = True,
         csf_inline_scales: bool = False,
+        chunk_groups: int = 1,
     ):
         self.k = int(k)
         self.inter = int(inter)
@@ -1613,6 +1873,8 @@ class Nvfp4DecodeTcFc2:
         self.warps = int(warps)
         self.n_per_cta = self.warps * 16
         self.n_tiles = self.k // self.n_per_cta
+        self.chunk_groups = _validate_chunk_groups(chunk_groups)
+        self.chunk_cap = 8 * self.chunk_groups
         self.r_max = int(r_max)
         self.threads = self.warps * _LANES
         self.use_pdl = bool(use_pdl)
@@ -1734,12 +1996,12 @@ class Nvfp4DecodeTcFc2:
                     Int64(w2.toint()) + w2_base_off + Int64(slot) * w2_expert_stride
                 )
                 sfb_base = Int64(sfb2.toint()) + sfb2_base_off
-                a_base = Int64(inter_fp4_u32.toint()) + Int64(u * Int32(8)) * Int64(
-                    self.inter // 2
-                )
-                asf_base = Int64(inter_sf_u32.toint()) + Int64(u * Int32(8)) * Int64(
-                    self.i64 * 4
-                )
+                a_base = Int64(inter_fp4_u32.toint()) + Int64(
+                    u * Int32(self.chunk_cap)
+                ) * Int64(self.inter // 2)
+                asf_base = Int64(inter_sf_u32.toint()) + Int64(
+                    u * Int32(self.chunk_cap)
+                ) * Int64(self.i64 * 4)
                 row_base = n_tile * Int32(self.n_per_cta) + warp * Int32(16)
                 r0 = row_base + q
                 r1 = r0 + Int32(8)
@@ -1784,10 +2046,10 @@ class Nvfp4DecodeTcFc2:
                 if cutlass.const_expr(self.use_pdl):
                     _pdl_wait()
 
-                d0 = Float32(0.0)
-                d1 = Float32(0.0)
-                d2 = Float32(0.0)
-                d3 = Float32(0.0)
+                d0s = [Float32(0.0) for _ in range(self.chunk_groups)]
+                d1s = [Float32(0.0) for _ in range(self.chunk_groups)]
+                d2s = [Float32(0.0) for _ in range(self.chunk_groups)]
+                d3s = [Float32(0.0) for _ in range(self.chunk_groups)]
                 for step in cutlass.range_constexpr(self.full_v8_steps):
                     k64_base = Int32(step * 4)
                     k_byte = Int64(k64_base * Int32(32) + c * Int32(32))
@@ -1820,14 +2082,6 @@ class Nvfp4DecodeTcFc2:
                     a3 = _transpose4x4_quad(w1[4], w1[5], w1[6], w1[7], c)
                     for s in cutlass.range_constexpr(4):
                         ks = k64_base + Int32(s)
-                        b0 = Uint32(0)
-                        b1 = Uint32(0)
-                        sfb = Uint32(0)
-                        if tok_valid:
-                            b_off = Int64(ks * Int32(32) + c * Int32(4))
-                            b0 = ld_global_u32(a_row_addr + b_off)
-                            b1 = ld_global_u32(a_row_addr + b_off + Int64(16))
-                            sfb = ld_global_u32(asf_row_addr + Int64(ks * Int32(4)))
                         if cutlass.const_expr(self.csf_inline_scales):
                             if cutlass.const_expr(self.csf2_col_groups % 4 == 0):
                                 sfa = _decode_csf_inline_sfa_bounded(
@@ -1876,9 +2130,39 @@ class Nvfp4DecodeTcFc2:
                                     ks,
                                 )
                             )
-                        d0, d1, d2, d3 = nvfp4_mma_m16n8k64_f32_e2m1(
-                            d0, d1, d2, d3, a0[s], a1[s], a2[s], a3[s], b0, b1, sfa, sfb
-                        )
+                        b_off = Int64(ks * Int32(32) + c * Int32(4))
+                        sf_off = Int64(ks * Int32(4))
+                        for g in cutlass.range_constexpr(self.chunk_groups):
+                            if cutlass.const_expr(g == 0) or Int32(g * 8) < cnt:
+                                b0 = Uint32(0)
+                                b1 = Uint32(0)
+                                sfb = Uint32(0)
+                                if (Int32(g * 8) + q) < cnt:
+                                    g_a_addr = a_row_addr + Int64(g * 8) * Int64(
+                                        self.inter // 2
+                                    )
+                                    g_asf_addr = asf_row_addr + Int64(g * 8) * Int64(
+                                        self.i64 * 4
+                                    )
+                                    b0 = ld_global_u32(g_a_addr + b_off)
+                                    b1 = ld_global_u32(g_a_addr + b_off + Int64(16))
+                                    sfb = ld_global_u32(g_asf_addr + sf_off)
+                                d0s[g], d1s[g], d2s[g], d3s[g] = (
+                                    nvfp4_mma_m16n8k64_f32_e2m1(
+                                        d0s[g],
+                                        d1s[g],
+                                        d2s[g],
+                                        d3s[g],
+                                        a0[s],
+                                        a1[s],
+                                        a2[s],
+                                        a3[s],
+                                        b0,
+                                        b1,
+                                        sfa,
+                                        sfb,
+                                    )
+                                )
 
                 if cutlass.const_expr(self.tail_k64 == 2):
                     k64_base = Int32(self.full_v8_steps * 4)
@@ -1941,14 +2225,6 @@ class Nvfp4DecodeTcFc2:
                                 else (p3_2 if c == Int32(2) else p3_3)
                             )
                         )
-                        b0 = Uint32(0)
-                        b1 = Uint32(0)
-                        sfb = Uint32(0)
-                        if tok_valid:
-                            b_off = Int64(ks * Int32(32) + c * Int32(4))
-                            b0 = ld_global_u32(a_row_addr + b_off)
-                            b1 = ld_global_u32(a_row_addr + b_off + Int64(16))
-                            sfb = ld_global_u32(asf_row_addr + Int64(ks * Int32(4)))
                         if cutlass.const_expr(self.csf_inline_scales):
                             sfa = _load_csf_inline_sfa(
                                 sfb_base,
@@ -1979,63 +2255,100 @@ class Nvfp4DecodeTcFc2:
                                     ks,
                                 )
                             )
-                        d0, d1, d2, d3 = nvfp4_mma_m16n8k64_f32_e2m1(
-                            d0, d1, d2, d3, ta0, ta1, ta2, ta3, b0, b1, sfa, sfb
-                        )
+                        b_off = Int64(ks * Int32(32) + c * Int32(4))
+                        sf_off = Int64(ks * Int32(4))
+                        for g in cutlass.range_constexpr(self.chunk_groups):
+                            if cutlass.const_expr(g == 0) or Int32(g * 8) < cnt:
+                                b0 = Uint32(0)
+                                b1 = Uint32(0)
+                                sfb = Uint32(0)
+                                if (Int32(g * 8) + q) < cnt:
+                                    g_a_addr = a_row_addr + Int64(g * 8) * Int64(
+                                        self.inter // 2
+                                    )
+                                    g_asf_addr = asf_row_addr + Int64(g * 8) * Int64(
+                                        self.i64 * 4
+                                    )
+                                    b0 = ld_global_u32(g_a_addr + b_off)
+                                    b1 = ld_global_u32(g_a_addr + b_off + Int64(16))
+                                    sfb = ld_global_u32(g_asf_addr + sf_off)
+                                d0s[g], d1s[g], d2s[g], d3s[g] = (
+                                    nvfp4_mma_m16n8k64_f32_e2m1(
+                                        d0s[g],
+                                        d1s[g],
+                                        d2s[g],
+                                        d3s[g],
+                                        ta0,
+                                        ta1,
+                                        ta2,
+                                        ta3,
+                                        b0,
+                                        b1,
+                                        sfa,
+                                        sfb,
+                                    )
+                                )
 
                 alpha2 = Float32(_flat(g2_alphas)[Int64(eid)])
                 ut_t = _flat(u_tok)
                 uw_t = _flat(u_wt)
-                m0 = c * Int32(2)
-                m1 = m0 + Int32(1)
-                w_m0 = alpha2 * (
-                    Float32(uw_t[Int64(u * Int32(8) + m0)])
-                    if m0 < cnt
-                    else Float32(0.0)
-                )
-                w_m1 = alpha2 * (
-                    Float32(uw_t[Int64(u * Int32(8) + m1)])
-                    if m1 < cnt
-                    else Float32(0.0)
-                )
-                d0 = d0 * w_m0
-                d1 = d1 * w_m1
-                d2 = d2 * w_m0
-                d3 = d3 * w_m1
-                d0_p = _shfl_xor_f32(d0, 4)
-                d1_p = _shfl_xor_f32(d1, 4)
-                d2_p = _shfl_xor_f32(d2, 4)
-                d3_p = _shfl_xor_f32(d3, 4)
-                if (q & Int32(1)) == Int32(0):
-                    out_base = Int64(out_bf16.toint())
-                    if m0 < cnt:
-                        t0 = Int32(ut_t[Int64(u * Int32(8) + m0)])
-                        scatter_add_bf16x2(
-                            out_base
-                            + (Int64(t0) * Int64(self.k) + Int64(r0)) * Int64(2),
-                            d0,
-                            d0_p,
+                out_base = Int64(out_bf16.toint())
+                for g in cutlass.range_constexpr(self.chunk_groups):
+                    g_base = Int32(g * 8)
+                    if cutlass.const_expr(g == 0) or g_base < cnt:
+                        m0 = g_base + c * Int32(2)
+                        m1 = m0 + Int32(1)
+                        w_m0 = alpha2 * (
+                            Float32(uw_t[Int64(u * Int32(self.chunk_cap) + m0)])
+                            if m0 < cnt
+                            else Float32(0.0)
                         )
-                        scatter_add_bf16x2(
-                            out_base
-                            + (Int64(t0) * Int64(self.k) + Int64(r1)) * Int64(2),
-                            d2,
-                            d2_p,
+                        w_m1 = alpha2 * (
+                            Float32(uw_t[Int64(u * Int32(self.chunk_cap) + m1)])
+                            if m1 < cnt
+                            else Float32(0.0)
                         )
-                    if m1 < cnt:
-                        t1 = Int32(ut_t[Int64(u * Int32(8) + m1)])
-                        scatter_add_bf16x2(
-                            out_base
-                            + (Int64(t1) * Int64(self.k) + Int64(r0)) * Int64(2),
-                            d1,
-                            d1_p,
-                        )
-                        scatter_add_bf16x2(
-                            out_base
-                            + (Int64(t1) * Int64(self.k) + Int64(r1)) * Int64(2),
-                            d3,
-                            d3_p,
-                        )
+                        v0 = d0s[g] * w_m0
+                        v1 = d1s[g] * w_m1
+                        v2 = d2s[g] * w_m0
+                        v3 = d3s[g] * w_m1
+                        v0_p = _shfl_xor_f32(v0, 4)
+                        v1_p = _shfl_xor_f32(v1, 4)
+                        v2_p = _shfl_xor_f32(v2, 4)
+                        v3_p = _shfl_xor_f32(v3, 4)
+                        if (q & Int32(1)) == Int32(0):
+                            if m0 < cnt:
+                                t0 = Int32(ut_t[Int64(u * Int32(self.chunk_cap) + m0)])
+                                scatter_add_bf16x2(
+                                    out_base
+                                    + (Int64(t0) * Int64(self.k) + Int64(r0))
+                                    * Int64(2),
+                                    v0,
+                                    v0_p,
+                                )
+                                scatter_add_bf16x2(
+                                    out_base
+                                    + (Int64(t0) * Int64(self.k) + Int64(r1))
+                                    * Int64(2),
+                                    v2,
+                                    v2_p,
+                                )
+                            if m1 < cnt:
+                                t1 = Int32(ut_t[Int64(u * Int32(self.chunk_cap) + m1)])
+                                scatter_add_bf16x2(
+                                    out_base
+                                    + (Int64(t1) * Int64(self.k) + Int64(r0))
+                                    * Int64(2),
+                                    v1,
+                                    v1_p,
+                                )
+                                scatter_add_bf16x2(
+                                    out_base
+                                    + (Int64(t1) * Int64(self.k) + Int64(r1))
+                                    * Int64(2),
+                                    v3,
+                                    v3_p,
+                                )
 
 
 def _is_cuda_stream_capturing(device: torch.device) -> bool:
@@ -2116,15 +2429,13 @@ def _validate_nvfp4_decode_tc_geometry(
             f"NVFP4 decode TC requires w13_layout in {valid_layouts!r} for "
             f"activation={act!r}, got {w13_layout!r}"
         )
-    if (
-        not _nvfp4_decode_tc_geometry_supported(
-            k=k, inter=inter, w13_layout=w13_layout, activation=act
-        )
-        or int(num_experts) <= 0
-    ):
+    if not _nvfp4_decode_tc_geometry_supported(
+        k=k, inter=inter, w13_layout=w13_layout, activation=act
+    ) or not (0 < int(num_experts) <= NVFP4_DECODE_TC_MAX_EXPERTS):
         raise ValueError(
             f"NVFP4 decode TC requires 256 <= k <= {NVFP4_DECODE_TC_MAX_K} "
-            "(k % 256 == 0), inter >= 128 (inter % 128 == 0), and num_experts > 0, "
+            f"(k % 256 == 0), inter >= 128 (inter % 128 == 0), and "
+            f"0 < num_experts <= {NVFP4_DECODE_TC_MAX_EXPERTS}, "
             f"got k={k}, inter={inter}, num_experts={num_experts}"
         )
 
@@ -2392,6 +2703,7 @@ def _restore_nvfp4_decode_tc_bundle(
     activation: str = "silu",
     swiglu_alpha: float | None = None,
     swiglu_beta: float | None = None,
+    chunk_groups: int = 1,
 ) -> "_Nvfp4DecodeTcBundle":
     return _Nvfp4DecodeTcBundle(
         kernels,
@@ -2414,6 +2726,7 @@ def _restore_nvfp4_decode_tc_bundle(
         use_slot_map=use_slot_map,
         csf_inline_scales=csf_inline_scales,
         device_ordinal=device_ordinal,
+        chunk_groups=chunk_groups,
     )
 
 
@@ -2443,6 +2756,7 @@ class _Nvfp4DecodeTcBundle(tuple):
         use_slot_map: bool = False,
         csf_inline_scales: bool = False,
         device_ordinal: int | None = None,
+        chunk_groups: int = 1,
     ):
         norm_act, norm_limit, norm_alpha, norm_beta = (
             _normalize_nvfp4_decode_tc_activation_params(
@@ -2473,6 +2787,7 @@ class _Nvfp4DecodeTcBundle(tuple):
         obj.use_slot_map = bool(use_slot_map)
         obj.csf_inline_scales = bool(csf_inline_scales)
         obj.device_ordinal = None if device_ordinal is None else int(device_ordinal)
+        obj.chunk_groups = _validate_chunk_groups(chunk_groups)
         return obj
 
     def __reduce__(self):
@@ -2497,6 +2812,7 @@ class _Nvfp4DecodeTcBundle(tuple):
             self.activation,
             self.swiglu_alpha,
             self.swiglu_beta,
+            self.chunk_groups,
         )
 
 
@@ -2550,7 +2866,9 @@ def compile_nvfp4_decode_tc(
     use_slot_map: bool = False,
     csf_inline_scales: bool = False,
     device_ordinal: int | None = None,
+    chunk_groups: int = 1,
 ) -> _Nvfp4DecodeTcBundle:
+    cg = _validate_chunk_groups(chunk_groups)
     norm_act, lim_key, norm_alpha, norm_beta = (
         _normalize_nvfp4_decode_tc_activation_params(
             activation=activation,
@@ -2600,10 +2918,11 @@ def compile_nvfp4_decode_tc(
         bool(use_slot_map),
         bool(use_pdl),
         *(("csf_inline_scales",) if csf_inline_scales else ()),
+        *(("chunk_groups", cg) if cg != 1 else ()),
         *act_spec_tail,
     )
     key = (dev_idx, *spec_key)
-    cached = _COMPILED_CACHE.get(key)
+    cached = None if planning() else _COMPILED_CACHE.get(key)
     if cached is not None:
         return cached
     gmem = cute.AddressSpace.gmem
@@ -2619,11 +2938,20 @@ def compile_nvfp4_decode_tc(
     p_u8 = make_ptr(Uint8, 16, gmem, assumed_align=16)
     p_bf = make_ptr(BFloat16, 16, gmem, assumed_align=16)
     r_max = int(m) * int(top_k)
+    u_max = nvfp4_decode_tc_max_chunks(
+        m, top_k, num_experts=num_experts, chunk_groups=cg
+    )
     with torch.cuda.device(dev_idx):
         st = current_cuda_stream()
         k_grp = b12x_compile(
             Nvfp4DecodeRouteGroupAndZero(
-                m, k, top_k, num_experts, use_slot_map=use_slot_map, use_pdl=use_pdl
+                m,
+                k,
+                top_k,
+                num_experts,
+                chunk_groups=cg,
+                use_slot_map=use_slot_map,
+                use_pdl=use_pdl,
             ),
             p_id,
             p_wt,
@@ -2641,13 +2969,14 @@ def compile_nvfp4_decode_tc(
             Int32(r_max),
             st,
             compile_spec=KernelCompileSpec.from_key(
-                "moe.nvfp4_decode_tc.group", 3, spec_key
+                "moe.nvfp4_decode_tc.group", 5, spec_key
             ),
         )
         k_qa = b12x_compile(
             Nvfp4DecodeQuantA(
                 k,
-                r_max,
+                u_max,
+                chunk_groups=cg,
                 per_expert_a1=per_expert_a1,
                 fast_math=fast_math,
                 use_pdl=use_pdl,
@@ -2663,13 +2992,14 @@ def compile_nvfp4_decode_tc(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_decode_tc.quanta",
-                2,
+                3,
                 (
                     int(k),
-                    r_max,
+                    u_max,
                     bool(per_expert_a1),
                     bool(fast_math),
                     bool(use_pdl),
+                    *(("chunk_groups", cg) if cg != 1 else ()),
                 ),
             ),
         )
@@ -2677,7 +3007,7 @@ def compile_nvfp4_decode_tc(
             Nvfp4DecodeTcFc1(
                 k,
                 inter,
-                r_max,
+                u_max,
                 num_experts=num_experts,
                 activation=norm_act,
                 w13_layout=w13_layout,
@@ -2689,6 +3019,7 @@ def compile_nvfp4_decode_tc(
                 fast_math=fast_math,
                 use_pdl=use_pdl,
                 csf_inline_scales=csf_inline_scales,
+                chunk_groups=cg,
             ),
             p_u32,
             p_u32,
@@ -2709,11 +3040,11 @@ def compile_nvfp4_decode_tc(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_decode_tc.fc1",
-                3,
+                4,
                 (
                     int(k),
                     int(inter),
-                    r_max,
+                    u_max,
                     norm_act,
                     str(w13_layout),
                     bool(per_expert_a2),
@@ -2728,6 +3059,7 @@ def compile_nvfp4_decode_tc(
                         if csf_inline_scales
                         else ()
                     ),
+                    *(("chunk_groups", cg) if cg != 1 else ()),
                 ),
             ),
         )
@@ -2735,11 +3067,12 @@ def compile_nvfp4_decode_tc(
             Nvfp4DecodeTcFc2(
                 k,
                 inter,
-                r_max,
+                u_max,
                 num_experts=num_experts,
                 warps=4,
                 use_pdl=use_pdl,
                 csf_inline_scales=csf_inline_scales,
+                chunk_groups=cg,
             ),
             p_u32,
             p_u32,
@@ -2760,17 +3093,18 @@ def compile_nvfp4_decode_tc(
             st,
             compile_spec=KernelCompileSpec.from_key(
                 "moe.nvfp4_decode_tc.fc2",
-                1,
+                2,
                 (
                     int(k),
                     int(inter),
-                    r_max,
+                    u_max,
                     bool(use_pdl),
                     *(
                         ("csf_inline_scales", int(num_experts))
                         if csf_inline_scales
                         else ()
                     ),
+                    *(("chunk_groups", cg) if cg != 1 else ()),
                 ),
             ),
         )
@@ -2795,8 +3129,12 @@ def compile_nvfp4_decode_tc(
         use_slot_map=bool(use_slot_map),
         csf_inline_scales=bool(csf_inline_scales),
         device_ordinal=dev_idx,
+        chunk_groups=cg,
     )
-    _COMPILED_CACHE[key] = bundle
+    if not planning() and not any(
+        isinstance(kernel_fn, DeferredCuTeKernel) for kernel_fn in bundle
+    ):
+        _COMPILED_CACHE[key] = bundle
     return bundle
 
 
@@ -2839,6 +3177,7 @@ def launch_nvfp4_decode_tc(
     csf_scales_validated: bool = False,
     compiled: tuple[object, object, object, object] | None = None,
     max_tokens: int | None = None,
+    chunk_groups: int = 1,
 ) -> torch.Tensor:
     if a.ndim != 2 or topk_ids.ndim != 2 or topk_weights.ndim != 2 or output.ndim != 2:
         raise ValueError(
@@ -2952,6 +3291,13 @@ def launch_nvfp4_decode_tc(
                 f"NVFP4 decode TC compiled bundle num_experts={compiled.num_experts} "
                 f"does not match invocation num_experts={int(num_experts)}"
             )
+        cg = _validate_chunk_groups(chunk_groups)
+        compiled_cg = int(getattr(compiled, "chunk_groups", 1))
+        if compiled_cg != cg:
+            raise ValueError(
+                f"NVFP4 decode TC compiled bundle chunk_groups={compiled_cg} "
+                f"does not match invocation chunk_groups={cg}"
+            )
         compiled_csf = bool(getattr(compiled, "csf_inline_scales", False))
         if compiled_csf != bool(csf_inline_scales):
             raise ValueError(
@@ -3046,9 +3392,12 @@ def launch_nvfp4_decode_tc(
         plan_m = int(max_tokens)
     else:
         plan_m = m
+    cg = _validate_chunk_groups(chunk_groups)
     if m == 0:
         if plan_m > 0:
-            _, req_bytes = nvfp4_decode_tc_scratch_layout(plan_m, k, inter, top_k)
+            _, req_bytes = nvfp4_decode_tc_scratch_layout(
+                plan_m, k, inter, top_k, chunk_groups=cg, num_experts=num_experts
+            )
             if not scratch.is_contiguous() or int(scratch.data_ptr()) % 16 != 0:
                 raise ValueError(
                     "NVFP4 decode TC scratch must be 16-byte aligned and contiguous"
@@ -3230,9 +3579,12 @@ def launch_nvfp4_decode_tc(
                 use_slot_map=use_slot_map,
                 csf_inline_scales=csf_inline_scales,
                 device_ordinal=a.device.index,
+                chunk_groups=cg,
             )
         k_grp, k_qa, k_fc1, k_fc2 = compiled
-        layout, req_bytes = nvfp4_decode_tc_scratch_layout(plan_m, k, inter, top_k)
+        layout, req_bytes = nvfp4_decode_tc_scratch_layout(
+            plan_m, k, inter, top_k, chunk_groups=cg, num_experts=num_experts
+        )
         if scratch.nbytes < req_bytes:
             raise ValueError(
                 f"NVFP4 decode TC scratch requires {req_bytes} bytes, got {scratch.nbytes}"
