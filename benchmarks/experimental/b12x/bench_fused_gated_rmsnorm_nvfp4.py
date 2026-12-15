@@ -1,9 +1,10 @@
 """Cold-L2 SM120 CUDA-Graph A/B benchmark for FusedGatedRmsNormNvfp4Kernel.
 
-Compares single-launch FusedGatedRmsNormNvfp4Kernel (FP64 per-head/per-group
-RMSNorm + SiLU/Sigmoid gate + inline block-16 NVFP4 E2M1/UE4M3 128x4 swizzled
-quantization + SM120 PDL, defaulting to fast_math=False to match library
-default) against a realistic 2-kernel unfused baseline:
+The fused kernel uses FP32 per-head RMSNorm with overflow/underflow rescaling
+by default (fp64_norm=False). Pass --fp64-norm to opt into FP64 normalization.
+It combines RMSNorm, SiLU/Sigmoid gating and block-16 NVFP4 E2M1/UE4M3 128x4
+swizzled quantization with SM120 PDL (fast_math=False by default).
+The unfused baseline uses two kernels:
   1. Fused gated-RMSNorm kernel producing BF16 into ``out_pad[:m]``:
      - For D=128 ``norm_before_gate=True`` (GDN/KDA shapes): b12x's in-repo
        ``b12x.sequence.gdn_decode._kernels._gated_rmsnorm_kernel`` (1 launch).
@@ -255,9 +256,10 @@ def run_benchmark(
     fast_math: bool,
     use_pdl: bool,
     dry_run: bool,
+    fp64_norm: bool = False,
 ) -> None:
     if dry_run:
-        print("DRY-RUN contract check (CPU):")
+        print(f"DRY-RUN contract check (CPU): fp64_norm={fp64_norm}")
         for shape in shapes:
             nh, hd = shape.num_heads, shape.head_dim
             k = nh * hd
@@ -303,7 +305,7 @@ def run_benchmark(
     print(
         f"Device: {props.name} (sm_{major}{minor}, L2={l2_mib} MiB) | "
         f"L2 flush: {eff_flush_mib} MiB | warmup={warmup}, iters={iters}, "
-        f"fast_math={fast_math}, use_pdl={use_pdl}"
+        f"fp64_norm={fp64_norm}, fast_math={fast_math}, use_pdl={use_pdl}"
     )
     print(
         f"{'shape':24s} {'M':>4s} {'tma_M':>5s} {'norm_base':>15s} "
@@ -324,6 +326,7 @@ def run_benchmark(
             head_dim=hd,
             gate_activation=shape.gate_activation,
             norm_before_gate=shape.norm_before_gate,
+            fp64_norm=fp64_norm,
             fast_math=fast_math,
             use_pdl=use_pdl,
             device_ordinal=device.index,
@@ -413,6 +416,7 @@ def run_benchmark(
                     eps=eps,
                     gate_activation=shape.gate_activation,
                     norm_before_gate=shape.norm_before_gate,
+                    fp64_norm=fp64_norm,
                     fast_math=fast_math,
                     use_pdl=use_pdl,
                     compiled=bundle,
@@ -428,6 +432,7 @@ def run_benchmark(
                         eps=eps,
                         gate_activation=shape.gate_activation,
                         norm_before_gate=shape.norm_before_gate,
+                        fp64_norm=fp64_norm,
                         fast_math=fast_math,
                         use_pdl=use_pdl,
                         compiled=bundle,
@@ -451,6 +456,7 @@ def run_benchmark(
                     eps=eps,
                     gate_activation=shape.gate_activation,
                     norm_before_gate=shape.norm_before_gate,
+                    fp64_norm=fp64_norm,
                     fast_math=fast_math,
                     use_pdl=use_pdl,
                     compiled=bundle,
@@ -470,6 +476,7 @@ def run_benchmark(
                         eps=eps,
                         gate_activation=shape.gate_activation,
                         norm_before_gate=shape.norm_before_gate,
+                        fp64_norm=fp64_norm,
                         fast_math=fast_math,
                         use_pdl=use_pdl,
                         compiled=bundle,
@@ -579,6 +586,11 @@ def main() -> None:
         action="store_true",
         help="Opt into fast_math NVFP4 quantization (default False matches library default)",
     )
+    parser.add_argument(
+        "--fp64-norm",
+        action="store_true",
+        help="Use FP64 RMSNorm instead of adaptive FP32 in the fused kernel",
+    )
     parser.add_argument("--no-pdl", action="store_true")
     args = parser.parse_args()
     ms = tuple(int(x.strip()) for x in args.ms.split(",") if x.strip())
@@ -588,6 +600,7 @@ def main() -> None:
         warmup=args.warmup,
         iters=args.iters,
         l2_flush_mib=args.l2_flush_mib,
+        fp64_norm=args.fp64_norm,
         fast_math=args.fast_math,
         use_pdl=not args.no_pdl,
         dry_run=args.dry_run,

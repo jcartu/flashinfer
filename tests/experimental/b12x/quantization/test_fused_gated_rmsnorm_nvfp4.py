@@ -354,6 +354,8 @@ def test_smem_and_kernel_geometry_contracts():
     assert k_static.threads_per_head == 8
     assert k_static.heads_per_pass == 32
     assert k_static.num_passes == 2
+    assert k_static.split_k_grid
+    assert k_static.grid_y == k_static.num_passes
     assert k_static.grid_ctas == 128
 
     k_dyn_reg = FusedGatedRmsNormNvfp4Kernel(
@@ -366,9 +368,17 @@ def test_smem_and_kernel_geometry_contracts():
         max_m=5000, num_heads=64, head_dim=128, dynamic_global_scale=True
     )
     assert k_dyn_smem.use_smem_row
+    assert k_dyn_smem.num_passes == 2
+    assert not k_dyn_smem.split_k_grid
+    assert k_dyn_smem.grid_y == 1
     assert k_dyn_smem.smem_bytes() == 80 + (8192 // 2) * 4
     assert k_dyn_smem.smem_bytes() <= 48 * 1024
     assert k_dyn_smem.grid_ctas == 4096
+
+    for nh, passes in ((32, 1), (33, 2), (129, 5), (256, 8)):
+        kernel = FusedGatedRmsNormNvfp4Kernel(max_m=1, num_heads=nh, head_dim=128)
+        assert kernel.split_k_grid == (passes > 1)
+        assert kernel.grid_y == passes
 
 
 def test_launch_validation_aliasing_and_view_bits_cpu():
@@ -596,6 +606,7 @@ def test_offline_sm120_cute_compile_variants():
             has_live_rows=True,
             use_pdl=True,
         ),
+        dict(max_m=128, num_heads=33, head_dim=128, fp64_norm=True),
         dict(
             max_m=128,
             num_heads=64,
@@ -630,6 +641,7 @@ def test_offline_sm120_cute_compile_variants():
             Int32(k.grid_ctas),
             cuda.CUstream(0),
             options="--gpu-arch=sm_120a",
+            no_jit_engine=True,
         )
         assert compiled is not None
 
@@ -1157,8 +1169,9 @@ def test_gpu_grid_stride_smem_reuse_m4105():
 
 
 @pytest.mark.skipif(not _has_sm120(), reason="Requires Blackwell SM120 GPU")
-def test_gpu_nonfinite_extreme_fp64_and_zero_rows():
-    """Tests FP64 square-overflow immunity (2^100, 2^-100), zero/mixed-zero heads (eps=0), NaN/Inf, and bad static GS."""
+@pytest.mark.parametrize("fp64_norm", [False, True])
+def test_gpu_nonfinite_extreme_and_zero_rows(fp64_norm: bool):
+    """Check extreme, zero and nonfinite heads in both normalization modes."""
     device = _current_cuda_device()
     m, nh, hd = 7, 4, 128
     k = nh * hd
@@ -1167,9 +1180,10 @@ def test_gpu_nonfinite_extreme_fp64_and_zero_rows():
     weight = torch.ones((hd,), dtype=torch.bfloat16, device=device)
 
     # Row 0: all zeros (with eps=0 -> inv_rms=0 -> deterministic zeros)
-    # Row 1: extreme large 2^100 (safe in FP64)
+    # Mix overflow, underflow and ordinary heads within one warp.
     hidden[1].fill_(2.0**100)
-    # Row 2: extreme tiny 2^-100 (safe in FP64)
+    hidden[1, 1].fill_(2.0**-100)
+    hidden[1, 2].fill_(1.0)
     hidden[2].fill_(2.0**-100)
     # Row 3: NaN in head 0, finite in heads 1..3
     hidden[3].fill_(1.0)
@@ -1197,7 +1211,7 @@ def test_gpu_nonfinite_extreme_fp64_and_zero_rows():
         global_scale_out=gs_out,
         normed_out=normed_out,
         eps=0.0,
-        fp64_norm=True,
+        fp64_norm=fp64_norm,
     )
     torch.cuda.synchronize()
 
@@ -1225,10 +1239,11 @@ def test_gpu_nonfinite_extreme_fp64_and_zero_rows():
     # Row 3 (NaN) & Row 4 (+Inf): gs_out == 1.0, non-finite blocks zeroed, normed_out preserves NaN/+Inf
     assert float(gs_out[3].item()) == 1.0
     assert torch.isnan(normed_out[3, :hd]).all()
+    assert (normed_out[3, hd:] == expected_silu1).all()
     assert int(fp4_out[3, : hd // 2].sum().item()) == 0
 
     assert float(gs_out[4].item()) == 1.0
-    assert torch.isinf(normed_out[4, 3])
+    assert torch.isposinf(normed_out[4, 3])
     assert int(fp4_out[4, :8].sum().item()) == 0
 
     # Row 6 (mixed zero head 0 + finite heads 1..3, eps=0): head 0 exact zero, heads 1..3 valid, GS finite & != 1.0
@@ -1245,6 +1260,26 @@ def test_gpu_nonfinite_extreme_fp64_and_zero_rows():
         and abs(float(gs_out[6].item()) - 1.0) > 100.0
     )
 
+    # Large epsilon must contribute even when the unscaled sum overflows.
+    hidden[1].fill_(2.0**61)
+    launch_fused_gated_rmsnorm_nvfp4(
+        hidden,
+        gate,
+        weight,
+        fp4_out,
+        scale_out,
+        global_scale_out=gs_out,
+        normed_out=normed_out,
+        eps=2.0**122,
+        fp64_norm=fp64_norm,
+    )
+    torch.testing.assert_close(
+        normed_out[1].float(),
+        torch.full((k,), expected_silu1 / math.sqrt(2.0), device=device),
+        rtol=0.01,
+        atol=0.0,
+    )
+
     # Static zero / negative / NaN global_scale emits deterministic zeros.
     for bad_gs_val in (0.0, -3.0, float("nan")):
         bad_gs = torch.tensor([bad_gs_val], dtype=torch.float32, device=device)
@@ -1257,6 +1292,7 @@ def test_gpu_nonfinite_extreme_fp64_and_zero_rows():
             fp4_bad,
             sf_bad,
             global_scale=bad_gs,
+            fp64_norm=fp64_norm,
         )
         torch.cuda.synchronize()
         assert int(fp4_bad.sum().item()) == 0
@@ -1707,8 +1743,35 @@ def test_cpu_dynamic_grid_exec_cache_and_is_supported():
         mod.clear_fused_gated_rmsnorm_nvfp4_cache()
 
 
-def _captured_graph_kernel_grid_dims_x(graph: torch.cuda.CUDAGraph) -> list[int]:
-    """Inspect CUDA graph kernel node gridDim.x values via cuda.bindings.driver."""
+def test_cpu_cold_planning_keeps_deferred_kernels_out_of_caches(monkeypatch):
+    from b12x._lib import compiler
+    from b12x._lib.compile_plan import DeferredCuTeKernel, plan_compilations
+    from b12x.quantization.nvfp4 import _fused_gated_rmsnorm_nvfp4 as mod
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setenv("B12X_COMPILE_DISK_CACHE", "1")
+    monkeypatch.setattr(
+        compiler, "_device_arch_key", lambda ordinal=None: ("cuda", (12, 0), 128)
+    )
+    monkeypatch.setattr(mod, "_EXEC_CACHE", {})
+    monkeypatch.setattr(mod, "_KERNEL_CACHE", {})
+    with plan_compilations() as planned:
+        bundle = compile_fused_gated_rmsnorm_nvfp4(
+            max_m=16, num_heads=32, head_dim=128, device_ordinal=0
+        )
+    (kernel,) = bundle.programs
+    assert isinstance(kernel, DeferredCuTeKernel)
+    assert mod._is_unresolved_deferred_kernel(kernel)
+    assert planned
+    assert planned == set(program_keys(bundle))
+    assert not mod._EXEC_CACHE
+    assert not mod._KERNEL_CACHE
+
+
+def _captured_graph_kernel_grid_dims(
+    graph: torch.cuda.CUDAGraph,
+) -> list[tuple[int, int]]:
+    """Inspect CUDA graph kernel node grid dimensions via cuda.bindings.driver."""
     import cuda.bindings.driver as cuda
 
     raw_graph = graph.raw_cuda_graph()
@@ -1719,33 +1782,34 @@ def _captured_graph_kernel_grid_dims_x(graph: torch.cuda.CUDAGraph) -> list[int]
         return []
     err, nodes, _ = cuda.cuGraphGetNodes(cu_graph, num_nodes)
     assert err == cuda.CUresult.CUDA_SUCCESS
-    grids_x: list[int] = []
+    grids: list[tuple[int, int]] = []
     for node in nodes:
         err, node_type = cuda.cuGraphNodeGetType(node)
         assert err == cuda.CUresult.CUDA_SUCCESS
         if node_type == cuda.CUgraphNodeType.CU_GRAPH_NODE_TYPE_KERNEL:
             err, params = cuda.cuGraphKernelNodeGetParams(node)
             assert err == cuda.CUresult.CUDA_SUCCESS
-            grids_x.append(int(params.gridDimX))
-    return grids_x
+            grids.append((int(params.gridDimX), int(params.gridDimY)))
+    return grids
 
 
 @pytest.mark.skipif(not _has_sm120(), reason="Requires Blackwell SM120 GPU")
 @pytest.mark.parametrize(
-    "scale_layout,expected_grid_x",
+    "scale_layout,nh,expected_grid",
     [
-        ("swizzled_128x4", 128),
-        ("linear", 1),
+        ("swizzled_128x4", 32, (128, 1)),
+        ("linear", 32, (1, 1)),
+        ("swizzled_128x4", 129, (128, 5)),
     ],
 )
 def test_gpu_capacity_bundle_max_m_4096_m1_dynamic_grid(
-    scale_layout: str, expected_grid_x: int
+    scale_layout: str, nh: int, expected_grid: tuple[int, int]
 ):
-    """Launching m=1 against a max_m=4096 bundle must dispatch dynamic grid_x, not 4096."""
+    """Check runtime row count and split K passes on a capacity bundle."""
     device = _current_cuda_device()
-    m, nh, hd = 1, 32, 128
+    m, hd = 1, 128
     k = nh * hd
-    gen = _make_cuda_gen(device, 9100 + expected_grid_x)
+    gen = _make_cuda_gen(device, 9100 + expected_grid[0])
 
     hidden = torch.randn(
         (m, nh, hd), dtype=torch.bfloat16, device=device, generator=gen
@@ -1797,11 +1861,7 @@ def test_gpu_capacity_bundle_max_m_4096_m1_dynamic_grid(
             compiled=bundle,
         )
 
-    grids_x = _captured_graph_kernel_grid_dims_x(graph)
-    assert grids_x == [expected_grid_x], (
-        f"Expected dynamic gridDimX==[{expected_grid_x}] for m=1 on max_m=4096 "
-        f"({scale_layout}), got {grids_x}"
-    )
+    assert _captured_graph_kernel_grid_dims(graph) == [expected_grid]
 
     with torch.cuda.stream(stream):
         fp4_out.zero_()
