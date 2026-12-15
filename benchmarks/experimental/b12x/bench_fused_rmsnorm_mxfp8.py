@@ -19,16 +19,6 @@ import math
 
 import torch
 
-from b12x.norm import torch_rmsnorm
-from b12x.preparation import PreparationSession, PreparedCall
-from b12x.quantization.mxfp8._fused_rmsnorm_mxfp8 import (
-    FUSED_RMSNORM_MXFP8_MAX_K,
-    FUSED_RMSNORM_MXFP8_MIN_K,
-    allocate_fused_rmsnorm_mxfp8_outputs,
-    compile_fused_rmsnorm_mxfp8,
-    is_supported,
-)
-
 DEFAULT_MODELS = (
     ("qwen4-h2048", 2048),
     ("minimax-m3-h3072", 3072),
@@ -83,28 +73,6 @@ def _dequantize_mxfp8_swizzled_cpu(
     return (q_cpu.view(m, groups_k, 32) * scales.unsqueeze(-1)).reshape(m, k)
 
 
-def _time_cold_l2_graph(
-    graph: torch.cuda.CUDAGraph,
-    *,
-    l2_flush: torch.Tensor,
-    iters: int,
-    stream: torch.cuda.Stream,
-) -> float:
-    start = torch.cuda.Event(enable_timing=True)
-    end = torch.cuda.Event(enable_timing=True)
-    times_ms: list[float] = []
-    with torch.cuda.stream(stream):
-        for _ in range(iters):
-            l2_flush.zero_()
-            start.record(stream)
-            graph.replay()
-            end.record(stream)
-            stream.synchronize()
-            times_ms.append(start.elapsed_time(end))
-    times_ms.sort()
-    return times_ms[len(times_ms) // 2] * 1000.0
-
-
 def _parse_int_list(raw: str, name: str) -> list[int]:
     vals = [int(tok.strip()) for tok in raw.split(",") if tok.strip()]
     if not vals:
@@ -131,6 +99,11 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=60)
     parser.add_argument(
+        "--fp64-norm",
+        action="store_true",
+        help="Use FP64 RMSNorm for all rows in the fused kernel.",
+    )
+    parser.add_argument(
         "--use-pdl",
         action="store_true",
         default=False,
@@ -143,6 +116,7 @@ def main() -> None:
         help="Validate benchmark matrix and contracts on CPU without CUDA.",
     )
     args = parser.parse_args()
+    norm = "fp64" if args.fp64_norm else "fp32"
 
     ms = _parse_int_list(args.ms, "ms")
     if args.ks:
@@ -151,17 +125,15 @@ def main() -> None:
         models = list(DEFAULT_MODELS)
 
     for label, k in models:
-        if not (
-            FUSED_RMSNORM_MXFP8_MIN_K <= k <= FUSED_RMSNORM_MXFP8_MAX_K and k % 64 == 0
-        ):
+        if not (64 <= k <= 8192 and k % 64 == 0):
             raise ValueError(
-                f"Invalid K={k} for {label}: must be in [{FUSED_RMSNORM_MXFP8_MIN_K}, "
-                f"{FUSED_RMSNORM_MXFP8_MAX_K}] and divisible by 64"
+                f"Invalid K={k} for {label}: must be in [64, 8192] and divisible by 64"
             )
 
     if args.dry_run:
         print(
             f"FusedRmsNormMxfp8 Benchmark Dry-Run ({len(models) * len(ms)} cases, "
+            f"fused_norm={norm}, "
             f"baseline=torch.add+b12x.norm.torch_rmsnorm+quantize_mxfp8_rows_cute):"
         )
         for label, k in models:
@@ -175,6 +147,16 @@ def main() -> None:
                 )
         return
 
+    from b12x.norm import torch_rmsnorm
+    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.quantization.mxfp8._fused_rmsnorm_mxfp8 import (
+        allocate_fused_rmsnorm_mxfp8_outputs,
+        compile_fused_rmsnorm_mxfp8,
+        is_supported,
+    )
+    from b12x.testing.benchmark import measure_calls
+    from benchmarks.experimental.b12x.common import make_l2_flush_fn
+
     if not torch.cuda.is_available() or not is_supported():
         raise RuntimeError(
             "SM120/SM121 CUDA device required (use --dry-run on CPU hosts)"
@@ -187,7 +169,7 @@ def main() -> None:
         device.index if device.index is not None else torch.cuda.current_device()
     )
     stream = torch.cuda.Stream(device=device)
-    l2_flush = torch.empty((64 * 1024 * 1024,), dtype=torch.int32, device=device)
+    l2_flush = make_l2_flush_fn(True)
     eps = 1e-6
 
     rows: list[BenchRow] = []
@@ -199,6 +181,7 @@ def main() -> None:
             weight_dtype="bfloat16",
             scale_layout="swizzled_128x4",
             fuse_residual=True,
+            fp64_norm=args.fp64_norm,
             use_pdl=args.use_pdl,
         )
         for m in ms:
@@ -254,6 +237,7 @@ def main() -> None:
                     x, weight, residual=residual, eps=eps, outputs=outs_fused
                 )
 
+            stream.wait_stream(torch.cuda.current_stream(device))
             with PreparationSession(device=device, autotune=False) as norm_session:
                 with torch.cuda.stream(stream):
                     norm_session.prepare(
@@ -271,9 +255,8 @@ def main() -> None:
                     )
                     outs_fused.scale_out.fill_(0xFF)
                     outs_base.scale_out.fill_(0xFF)
-                    for _ in range(args.warmup):
-                        _run_unfused()
-                        _run_fused()
+                    _run_unfused()
+                    _run_fused()
                 stream.synchronize()
 
                 assert torch.equal(outs_fused.residual_out, res_base), (
@@ -320,14 +303,24 @@ def main() -> None:
                         norm_session.freeze()
                         with torch.cuda.graph(g_fused, stream=stream):
                             _run_fused()
-                    stream.synchronize()
-
-                    unfused_us = _time_cold_l2_graph(
-                        g_base, l2_flush=l2_flush, iters=args.iters, stream=stream
-                    )
-                    fused_us = _time_cold_l2_graph(
-                        g_fused, l2_flush=l2_flush, iters=args.iters, stream=stream
-                    )
+                        # Both graphs read fixed inputs. Evict before each timed
+                        # replay and compare round means, not individual ticks.
+                        measured = measure_calls(
+                            {
+                                "unfused": PreparedCall(
+                                    run=g_base.replay, produce=lambda: None
+                                ),
+                                "fused": PreparedCall(
+                                    run=g_fused.replay, produce=lambda: None
+                                ),
+                            },
+                            device=device,
+                            warmup=args.warmup,
+                            samples=args.iters,
+                            eviction=l2_flush,
+                        )
+                    unfused_us = measured.latencies_us["unfused"]
+                    fused_us = measured.latencies_us["fused"]
                 finally:
                     g_base.reset()
                     g_fused.reset()
@@ -354,7 +347,8 @@ def main() -> None:
 
     print(
         f"FusedRmsNormMxfp8 Cold-L2 SM120 CUDA-Graph Benchmark "
-        f"(baseline=torch.add+b12x.norm.torch_rmsnorm+quantize_mxfp8_rows_cute, use_pdl={args.use_pdl}):"
+        f"(fused_norm={norm}, baseline=torch.add+b12x.norm.torch_rmsnorm+quantize_mxfp8_rows_cute, "
+        f"use_pdl={args.use_pdl}):"
     )
     print(
         f"{'Model':18s} {'M':>4s} {'K':>5s} | {'Unfused (us)':>12s} | "

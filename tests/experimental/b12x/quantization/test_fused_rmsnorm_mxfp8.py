@@ -119,8 +119,8 @@ def fused_rmsnorm_mxfp8_reference(
     m, k = (int(s) for s in x.shape)
     groups_k = k // FUSED_RMSNORM_MXFP8_BLOCK_SIZE
     eps_f32 = _narrow_f32(eps, "eps")
-    if eps_f32 <= 0.0:
-        raise ValueError(f"eps must be strictly positive in float32, got {eps}")
+    if eps_f32 < 0.0:
+        raise ValueError(f"eps must be nonnegative in float32, got {eps}")
     woff_f32 = _narrow_f32(weight_offset, "weight_offset")
     min_amax_f32 = _narrow_f32(min_amax, "min_amax")
     if min_amax_f32 < 0.0:
@@ -143,16 +143,10 @@ def fused_rmsnorm_mxfp8_reference(
         elif bool(torch.isinf(hr).any().item()):
             y_f32[r] = hr * 0.0 * w_f32
         else:
-            amax = float(hr.abs().max().item())
-            if amax == 0.0:
-                y_f32[r] = hr * (1.0 / math.sqrt(eps_f32)) * w_f32
-            else:
-                # Overflow/underflow-safe FP64 RMSNorm reference matching two-regime kernel.
-                h64 = hr.double()
-                inv_rms = 1.0 / math.sqrt(
-                    float((h64 * h64).mean().item()) + float(eps_f32)
-                )
-                y_f32[r] = (h64 * inv_rms).float() * w_f32
+            h64 = hr.double()
+            rms = math.sqrt((h64 * h64).mean().item() + eps_f32)
+            inv_rms = 1.0 / rms if rms else 0.0
+            y_f32[r] = (h64 * inv_rms).float() * w_f32
 
     normed_out = y_f32.to(x_cpu.dtype) if emit_normed else None
     q_out = torch.empty((m, k), dtype=torch.float8_e4m3fn)
@@ -305,7 +299,7 @@ def test_ue8m0_exact_subnormal_and_swizzle_contracts_cpu() -> None:
 
 
 def test_ast_pdl_smem_bounds_and_aliasing_cpu() -> None:
-    """Verify PDL AST ordering, 128B static SMEM, constructor bounds, and aliasing rules."""
+    """Verify PDL AST ordering, constructor bounds, and aliasing rules."""
     mod_path = Path(inspect.getfile(FusedRmsNormMxfp8Kernel))
     tree = ast.parse(mod_path.read_text(), filename=str(mod_path))
     waits: list[int] = []
@@ -463,6 +457,7 @@ def test_reference_oracle_and_compile_guards_cpu(
     p0 = compile_fused_rmsnorm_mxfp8(
         0, 2048, scale_layout="swizzled_128x4", use_pdl=False
     )
+    assert not p0.fp64_norm
     compile_fused_rmsnorm_mxfp8(0, 2048, scale_layout="swizzled_128x4", use_pdl=True)
     compile_fused_rmsnorm_mxfp8(0, 2048, scale_layout="linear", use_pdl=True)
     assert len(seen_specs) == 3
@@ -650,6 +645,64 @@ def test_gpu_residual_gemma_fp16_fp32w_e8m0_cross_product(
         ref.q_out, ref.scale_out, scale_layout="swizzled_128x4"
     )
     assert _cosine_sim(deq_got, deq_ref) >= 0.9999
+
+
+def _range_inputs(k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    # Include overflow of just the sum, overflow of individual squares, and
+    # a BF16 subnormal whose inverse RMS cannot be represented in FP32.
+    values = [1.0, 2.04e17, 2.0**60, 1e20, 1e30, 2.0**-70, 2.0**-130, 0.0, 1.0, 1.0]
+    x = torch.tensor(values, dtype=torch.bfloat16)[:, None].expand(-1, k).clone()
+    x[-2, -1] = float("nan")
+    x[-1, 33] = float("inf")
+    return x, torch.ones(k, dtype=torch.bfloat16)
+
+
+@pytest.mark.parametrize("k", [3072, 5120, 7168])
+@pytest.mark.parametrize("eps", [0.0, 2.0**-149, 1e-6, torch.finfo(torch.float32).max])
+def test_cpu_default_norm_range_contract(k: int, eps: float) -> None:
+    x, w = _range_inputs(k)
+    with pytest.raises(ValueError, match="requires CUDA tensors"):
+        fused_rmsnorm_mxfp8(x, w, eps=eps)
+    ref = fused_rmsnorm_mxfp8_reference(x, w, eps=eps, emit_normed=True)
+    y = ref.normed_out
+    assert y is not None
+    for row, h in enumerate(x[:-3, 0].tolist()):
+        expected = h / math.hypot(h, math.sqrt(eps))
+        assert torch.equal(y[row], torch.full_like(y[row], expected))
+    assert (y[3:5] > 0.97).all()
+    assert (y[-3] == 0).all()
+    assert y[-2].isnan().all()
+    assert y[-1, 33].isnan() and (y[-1] == 0).sum() == k - 1
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("k", [3072, 5120, 7168])
+@pytest.mark.parametrize("eps", [0.0, 2.0**-149, 1e-6, torch.finfo(torch.float32).max])
+def test_gpu_default_norm_range_parity(k: int, eps: float) -> None:
+    device = _require_sm120()
+    x, w = _range_inputs(k)
+    ref = fused_rmsnorm_mxfp8_reference(x, w, eps=eps, emit_normed=True)
+    got = fused_rmsnorm_mxfp8(x.to(device), w.to(device), eps=eps, emit_normed=True)
+    assert got.normed_out is not None and ref.normed_out is not None
+    torch.testing.assert_close(
+        got.normed_out.cpu(), ref.normed_out, rtol=0, atol=0, equal_nan=True
+    )
+    torch.testing.assert_close(
+        got.q_out.cpu().float(), ref.q_out.float(), rtol=0, atol=0, equal_nan=True
+    )
+    assert torch.equal(got.scale_out.cpu(), ref.scale_out)
+
+
+@torch.inference_mode()
+def test_gpu_fp64_zero_row_without_eps() -> None:
+    device = _require_sm120()
+    x = torch.zeros((1, 64), dtype=torch.bfloat16, device=device)
+    got = fused_rmsnorm_mxfp8(
+        x, torch.ones_like(x[0]), eps=0, emit_normed=True, fp64_norm=True
+    )
+    assert got.normed_out is not None and (got.normed_out == 0).all()
+    assert (got.q_out.float() == 0).all()
+    assert (got.scale_out == _UE8M0_ONE).all()
 
 
 @torch.inference_mode()
@@ -1062,36 +1115,30 @@ def test_gpu_prepared_run_direct_dispatch_and_frozen_cache(
     assert _cosine_sim(deq_got, deq_ref) >= 0.9999
 
 
-def test_cpu_rejects_unaligned_bf16_weight_view(monkeypatch) -> None:
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("offset", [1, 2])
+def test_cpu_rejects_unaligned_weight_view(dtype: torch.dtype, offset: int) -> None:
     import b12x.quantization.mxfp8._fused_rmsnorm_mxfp8 as mod
 
-    dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
-    x = torch.zeros((2, 64), dtype=torch.bfloat16, device=dev)
-    w_base = torch.ones((68,), dtype=torch.bfloat16, device=dev)
-    # 2-byte offset (1 bf16 element) violates 8-byte ld.global.nc.v2.u32 alignment.
-    w_misaligned = w_base[1:65]
-    if dev.type == "cpu":
-        orig_require = mod._require_tensor
-        monkeypatch.setattr(
-            mod,
-            "_require_tensor",
-            lambda t, name, dtypes, _d, min_align=1: (
-                orig_require(t, name, dtypes, dev, min_align=min_align)
-                if t.is_cuda
-                else (
-                    (_ for _ in ()).throw(
-                        ValueError(f"{name} data_ptr must be {min_align}-byte aligned")
-                    )
-                    if (t.data_ptr() % min_align) != 0
-                    else None
-                )
-            ),
-        )
-        # Direct call to _require_tensor on misaligned CPU view verifies 8-byte rule.
-        with pytest.raises(ValueError, match="weight.*align"):
-            mod._require_tensor(
-                w_misaligned, "weight", (torch.bfloat16,), dev, min_align=8
-            )
-    else:
-        with pytest.raises(ValueError, match="weight.*align"):
-            fused_rmsnorm_mxfp8(x, w_misaligned, scale_layout="linear")
+    w = torch.ones(64 + offset, dtype=dtype, device="cpu")[offset:]
+    assert w.data_ptr() % 8 == 2 * offset
+    with pytest.raises(ValueError, match="weight must be 8-byte aligned"):
+        mod._require_tensor(w, "weight", (dtype,), w.device, min_align=8)
+    with pytest.raises(ValueError, match="not 8-byte aligned"):
+        mod._pointer(w, align=8)
+    with pytest.raises(ValueError, match="weight must be 8-byte aligned"):
+        fused_rmsnorm_mxfp8(torch.zeros((2, 64), dtype=dtype, device="cpu"), w)
+
+
+def test_cpu_accepts_four_byte_aligned_fp32_weight_view() -> None:
+    import b12x.quantization.mxfp8._fused_rmsnorm_mxfp8 as mod
+
+    x = torch.zeros((2, 64), dtype=torch.bfloat16, device="cpu")
+    w = torch.ones(65, dtype=torch.float32, device="cpu")[1:]
+    assert w.data_ptr() % 8 == 4
+    mod._require_tensor(w, "weight", (torch.float32,), w.device, min_align=4)
+    mod._pointer(w, align=4)
+    with pytest.raises(ValueError, match="requires CUDA tensors"):
+        fused_rmsnorm_mxfp8(x, w)
+    with pytest.raises(ValueError, match="eps must be nonnegative"):
+        fused_rmsnorm_mxfp8(x, w, eps=-1.0)
