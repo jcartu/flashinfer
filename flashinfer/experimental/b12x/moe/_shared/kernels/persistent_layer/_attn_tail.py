@@ -122,7 +122,9 @@ from ._layout import (
 from ._push_v2 import (
     PUSH_V2_CHUNK_COLS,
     PUSH_V2_CHUNK_VECS,
+    PUSH_V2_CHUNKS,
     PUSH_V2_TWO_SHOT_W0_MIN_M,
+    finalize_steer_coeffs,
     load_peer_bases,
     pub_chunk_byte_off,
     push_v2_poll_and_reduce_v4,
@@ -1369,6 +1371,17 @@ def run_xa_chunk(
     ws_off_y_wob_local: cutlass.Constexpr,
     ws_off_y_attn: cutlass.Constexpr,
     ws_off_xa_chunk_done: cutlass.Constexpr,
+    steer_enabled: cutlass.Constexpr = False,
+    smem_flag: Int32 = Int32(0),
+    smem_any_steered: Int32 = Int32(0),
+    smem_steer_alpha: Int32 = Int32(0),
+    smem_tok_steered: Int32 = Int32(0),
+    steer_scale_base: Int64 = Int64(0),
+    steer_dir_base: Int64 = Int64(0),
+    ws_off_steer_dot_chunks: cutlass.Constexpr = 0,
+    ws_off_steer_coeff: cutlass.Constexpr = 0,
+    ws_off_attn_steer_done: cutlass.Constexpr = 0,
+    ws_off_attn_steer_ready: cutlass.Constexpr = 0,
 ) -> None:
     """Execute J_XA(chunk_k): Push-v2 Attention AllReduce receive/reduce (Stage-0 already pushed in finish_wob!)."""
     nv_live = m_live * Int32(PUSH_V2_CHUNK_VECS)
@@ -1482,12 +1495,123 @@ def run_xa_chunk(
         )
         i = i + Int32(LAYER_THREADS)
 
+    # Optional inline Point-1 attention steering: deterministic 40x128 chunk dot
+    # reduction over y_attn (warp-convergent CTA-uniform loop).
+    # RAW invariant (world_size > 1): the y_attn write loops above and this
+    # steering loop map each tid to the exact same (tok, vec) = (idx >> 4, tid & 15)
+    # via 128-bit .cg ops (and the tail-zero loop covers only disjoint tok >= m_live),
+    # so every thread reads only the y_attn elements it wrote itself without an
+    # intervening sync_threads(). Keep the trailing sync_threads() below intact to
+    # order steer_dot_chunks stores before attn_steer_done.
+    if cutlass.const_expr(steer_enabled):
+        if ld_shared_i32(smem_any_steered) != Int32(0):
+            d_ptr = steer_dir_base + (col0.to(Int64) << Int64(2))
+            d0, d1, d2, d3 = ld_global_nc_v4_f32(d_ptr)
+            d4, d5, d6, d7 = ld_global_nc_v4_f32(d_ptr + Int64(16))
+            steer_dot_chunks_base = ws_base + Int64(ws_off_steer_dot_chunks)
+            base = Int32(0)
+            while base < nv_live:
+                idx = base + tid
+                active = Int32(1) if idx < nv_live else Int32(0)
+                tok = idx >> Int32(4)
+                steered = Int32(0)
+                dot_v = Float32(0.0)
+                if active != Int32(0):
+                    steered = _is_tok_valid_mask(smem_tok_steered, tok)
+                    if steered != Int32(0):
+                        out_off = (
+                            tok.to(Int64) * Int64(LAYER_HIDDEN) + col0.to(Int64)
+                        ) << Int64(1)
+                        u0, u1, u2, u3 = ld_global_cg_v4_u32(y_attn_base + out_off)
+                        x0, x1 = unpack_bf16x2_fast(u0)
+                        x2, x3 = unpack_bf16x2_fast(u1)
+                        x4, x5 = unpack_bf16x2_fast(u2)
+                        x6, x7 = unpack_bf16x2_fast(u3)
+                        dot_v = ((x0 * d0 + x1 * d1) + (x2 * d2 + x3 * d3)) + (
+                            (x4 * d4 + x5 * d5) + (x6 * d6 + x7 * d7)
+                        )
+                dot_v = dot_v + cute.arch.shuffle_sync_bfly(dot_v, offset=1)
+                dot_v = dot_v + cute.arch.shuffle_sync_bfly(dot_v, offset=2)
+                dot_v = dot_v + cute.arch.shuffle_sync_bfly(dot_v, offset=4)
+                dot_v = dot_v + cute.arch.shuffle_sync_bfly(dot_v, offset=8)
+                if active != Int32(0) and steered != Int32(0) and vec == Int32(0):
+                    st_global_cg_f32(
+                        steer_dot_chunks_base
+                        + (
+                            (tok * Int32(PUSH_V2_CHUNKS) + chunk_k).to(Int64)
+                            << Int64(2)
+                        ),
+                        dot_v,
+                    )
+                base = base + Int32(LAYER_THREADS)
+
     cute.arch.sync_threads()
     if tid == Int32(0):
         st_release_gpu_u32(
             ws_base + Int64(ws_off_xa_chunk_done) + Int64(chunk_k) * Int64(4),
             Uint32(1),
         )
+        if cutlass.const_expr(steer_enabled):
+            if ld_shared_i32(smem_any_steered) != Int32(0):
+                prev_st = atom_add_acq_rel_gpu_i32(
+                    ws_base + Int64(ws_off_attn_steer_done), Int32(1)
+                )
+                st_shared_i32(
+                    smem_flag,
+                    Int32(1) if prev_st == Int32(PUSH_V2_CHUNKS - 1) else Int32(0),
+                )
+    if cutlass.const_expr(steer_enabled):
+        if ld_shared_i32(smem_any_steered) != Int32(0):
+            cute.arch.sync_threads()
+            if ld_shared_i32(smem_flag) == Int32(1):
+                finalize_steer_coeffs(
+                    m_live,
+                    tid,
+                    LAYER_THREADS,
+                    smem_steer_alpha,
+                    smem_tok_steered,
+                    ws_base + Int64(ws_off_steer_dot_chunks),
+                    steer_scale_base,
+                    ws_base + Int64(ws_off_steer_coeff),
+                )
+                cute.arch.sync_threads()
+                if tid == Int32(0):
+                    st_release_gpu_u32(
+                        ws_base + Int64(ws_off_attn_steer_ready), Uint32(1)
+                    )
+
+
+@cute.jit
+def _apply_point1_steer(
+    ya: Float32,
+    tok: Int32,
+    col: Int32,
+    any_steered: Int32,
+    smem_tok_steered: Int32,
+    ws_base: Int64,
+    steer_scale_base: Int64,
+    steer_dir_base: Int64,
+    steer_gain_delta_base: Int64,
+    *,
+    ws_off_steer_coeff: cutlass.Constexpr,
+    steer_enabled: cutlass.Constexpr = False,
+) -> Float32:
+    """Apply optional inline Point-1 attention steering to one BF16->FP32 y_attn element."""
+    out = ya
+    if cutlass.const_expr(steer_enabled):
+        if any_steered != Int32(0) and _is_tok_valid_mask(
+            smem_tok_steered, tok
+        ) != Int32(0):
+            s_t = ld_global_cg_f32(steer_scale_base + (tok.to(Int64) << Int64(2)))
+            coeff_t = ld_global_cg_f32(
+                ws_base + Int64(ws_off_steer_coeff) + (tok.to(Int64) << Int64(2))
+            )
+            d_col = ld_global_nc_f32_ro(steer_dir_base + (col.to(Int64) << Int64(2)))
+            g_col = ld_global_nc_f32_ro(
+                steer_gain_delta_base + (col.to(Int64) << Int64(2))
+            )
+            out = bf_round_f32((ya - coeff_t * d_col) * (Float32(1.0) + s_t * g_col))
+    return out
 
 
 @cute.jit
@@ -1517,15 +1641,39 @@ def run_owna_slice(
     ws_off_xa_chunk_done: cutlass.Constexpr,
     ws_off_owna_done: cutlass.Constexpr,
     ws_off_owna_ready: cutlass.Constexpr,
+    steer_enabled: cutlass.Constexpr = False,
+    smem_any_steered: Int32 = Int32(0),
+    smem_tok_steered: Int32 = Int32(0),
+    steer_scale_base: Int64 = Int64(0),
+    steer_dir_base: Int64 = Int64(0),
+    steer_gain_delta_base: Int64 = Int64(0),
+    ws_off_steer_coeff: cutlass.Constexpr = 0,
+    ws_off_attn_steer_ready: cutlass.Constexpr = 0,
 ) -> None:
     """Execute J_OWNA(s in 0..159, span_idx): Post-Attn mHC + 8-way butterfly fn projection."""
-    # Wait only for this slice's 128-col Attention AllReduce chunk (s >> 2)!
-    if tid == Int32(0):
-        spin_wait_ge_u32(
-            ws_base + Int64(ws_off_xa_chunk_done) + Int64(s >> Int32(2)) * Int64(4),
-            Uint32(1),
-        )
-    cute.arch.sync_threads()
+    # When any active token is steered, wait for all 40 J_XA chunks + steer_coeff;
+    # otherwise keep per-chunk pipelining on xa_chunk_done[s >> 2].
+    any_steered = Int32(0)
+    if cutlass.const_expr(steer_enabled):
+        any_steered = ld_shared_i32(smem_any_steered)
+        if tid == Int32(0):
+            if any_steered != Int32(0):
+                spin_wait_ge_u32(ws_base + Int64(ws_off_attn_steer_ready), Uint32(1))
+            else:
+                spin_wait_ge_u32(
+                    ws_base
+                    + Int64(ws_off_xa_chunk_done)
+                    + Int64(s >> Int32(2)) * Int64(4),
+                    Uint32(1),
+                )
+        cute.arch.sync_threads()
+    else:
+        if tid == Int32(0):
+            spin_wait_ge_u32(
+                ws_base + Int64(ws_off_xa_chunk_done) + Int64(s >> Int32(2)) * Int64(4),
+                Uint32(1),
+            )
+        cute.arch.sync_threads()
 
     # Cooperatively stage fn[0..23, 0..3, s*32..s*32+31] (12,288 B = 768 float4s) into SMEM!
     col_s0 = s << Int32(5)
@@ -1578,6 +1726,19 @@ def run_owna_slice(
                 if tok < m_live and _is_tok_valid_mask(smem_tok_valid, tok) != Int32(0):
                     ya = ld_global_cg_bf16_to_f32(
                         ws_base + Int64(ws_off_y_attn) + tok_off
+                    )
+                    ya = _apply_point1_steer(
+                        ya,
+                        tok,
+                        col,
+                        any_steered,
+                        smem_tok_steered,
+                        ws_base,
+                        steer_scale_base,
+                        steer_dir_base,
+                        steer_gain_delta_base,
+                        ws_off_steer_coeff=ws_off_steer_coeff,
+                        steer_enabled=steer_enabled,
                     )
                     r0_0 = ld_global_cg_bf16_to_f32(resid0_base + res_off)
                     r0_1 = ld_global_cg_bf16_to_f32(resid0_base + res_off + h_bytes)
@@ -1817,6 +1978,19 @@ def run_owna_slice(
                 if tok < m_live and _is_tok_valid_mask(smem_tok_valid, tok) != Int32(0):
                     ya = ld_global_cg_bf16_to_f32(
                         ws_base + Int64(ws_off_y_attn) + tok_off
+                    )
+                    ya = _apply_point1_steer(
+                        ya,
+                        tok,
+                        col,
+                        any_steered,
+                        smem_tok_steered,
+                        ws_base,
+                        steer_scale_base,
+                        steer_dir_base,
+                        steer_gain_delta_base,
+                        ws_off_steer_coeff=ws_off_steer_coeff,
+                        steer_enabled=steer_enabled,
                     )
                     r0_0 = ld_global_cg_bf16_to_f32(resid0_base + res_off)
                     r0_1 = ld_global_cg_bf16_to_f32(resid0_base + res_off + h_bytes)

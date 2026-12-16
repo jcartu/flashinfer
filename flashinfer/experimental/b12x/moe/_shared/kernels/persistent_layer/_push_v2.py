@@ -39,6 +39,10 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64, Uint8, Uint32
 
+from b12x._lib.intrinsics.atomics import (
+    ld_shared_f32,
+    ld_shared_i32,
+)
 from b12x._lib.intrinsics.math import align_up, fabs_f32, fmax_f32
 from b12x._lib.intrinsics.memory import (
     ld_global_nc_u64,
@@ -888,6 +892,63 @@ def reduce_and_store_chunk_ysq(
     if active != Int32(0) and vec == Int32(0):
         off = (tok * Int32(PUSH_V2_CHUNKS) + chunk_k).to(Int64) << Int64(2)
         st_global_cg_f32(ysq_base + off, s)
+
+
+@cute.jit
+def finalize_steer_coeffs(
+    m_live: Int32,
+    tid: Int32,
+    num_threads: cutlass.Constexpr,
+    smem_steer_alpha: Int32,
+    smem_tok_steered: Int32,
+    steer_dot_chunks_base: Int64,
+    steer_scale_base: Int64,
+    steer_coeff_base: Int64,
+) -> None:
+    """Deterministic 40-chunk FP32 reduction -> steer_coeff[tok] = (s_t * alpha) * c_t.
+
+    Uses 16-lane subwarp butterfly reduction inside a CTA-uniform loop so all 32
+    lanes of every warp stay strictly convergent for shuffle_sync_bfly(0xFFFFFFFF).
+    """
+    sub = tid >> Int32(4)
+    vec = tid & Int32(15)
+    sub_stride = num_threads >> 4
+    alpha = ld_shared_f32(smem_steer_alpha)
+
+    tok0 = Int32(0)
+    while tok0 < m_live:
+        tok = tok0 + sub
+        active = Int32(1) if tok < m_live else Int32(0)
+        steered = Int32(0)
+        if active != Int32(0):
+            word = ld_shared_i32(smem_tok_steered + ((tok >> Int32(5)) << Int32(2))).to(
+                Uint32
+            )
+            if ((word >> (tok & Int32(31)).to(Uint32)) & Uint32(1)) != Uint32(0):
+                steered = Int32(1)
+        tot = Float32(0.0)
+        if steered != Int32(0):
+            row_ptr = steer_dot_chunks_base + (
+                (tok * Int32(PUSH_V2_CHUNKS)).to(Int64) << Int64(2)
+            )
+            tot = ld_global_cg_f32(
+                row_ptr + (vec.to(Int64) << Int64(2))
+            ) + ld_global_cg_f32(row_ptr + ((vec + Int32(16)).to(Int64) << Int64(2)))
+            if vec < Int32(8):
+                tot = tot + ld_global_cg_f32(
+                    row_ptr + ((vec + Int32(32)).to(Int64) << Int64(2))
+                )
+        tot = tot + cute.arch.shuffle_sync_bfly(tot, offset=1)
+        tot = tot + cute.arch.shuffle_sync_bfly(tot, offset=2)
+        tot = tot + cute.arch.shuffle_sync_bfly(tot, offset=4)
+        tot = tot + cute.arch.shuffle_sync_bfly(tot, offset=8)
+        if steered != Int32(0) and vec == Int32(0):
+            s_t = ld_global_cg_f32(steer_scale_base + (tok.to(Int64) << Int64(2)))
+            st_global_cg_f32(
+                steer_coeff_base + (tok.to(Int64) << Int64(2)),
+                (s_t * alpha) * tot,
+            )
+        tok0 = tok0 + Int32(sub_stride)
 
 
 @cute.jit

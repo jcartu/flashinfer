@@ -215,6 +215,140 @@ def validate_sh_dn_k_stride(
     return resolved_stride
 
 
+def validate_steering_inputs(
+    *,
+    steer_enabled: bool | None,
+    steer_scale: torch.Tensor | None,
+    steer_alpha: torch.Tensor | None,
+    steer_dir: torch.Tensor | None,
+    steer_gain_delta: torch.Tensor | None = None,
+    require_gain_delta: bool = False,
+    require_cuda: bool = False,
+    m_tokens: int,
+    dummy: torch.Tensor,
+) -> Tuple[bool, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Validate optional inline per-token rank-1 steering tensors.
+
+    Returns ``(resolved_steer_enabled, steer_scale_t, steer_alpha_t, steer_dir_t, steer_gain_delta_t)``.
+    When steering is disabled, returns ``dummy`` for all four pointer slots.
+    """
+    any_provided = any(
+        t is not None for t in (steer_scale, steer_alpha, steer_dir, steer_gain_delta)
+    )
+    if steer_enabled is None:
+        resolved = any_provided
+    else:
+        if not isinstance(steer_enabled, bool):
+            raise ValueError(
+                f"steer_enabled must be a bool or None, got {type(steer_enabled).__name__}"
+            )
+        resolved = steer_enabled
+        if not resolved and any_provided:
+            raise ValueError(
+                "steering tensors cannot be provided when steer_enabled=False"
+            )
+
+    if not resolved:
+        return False, dummy, dummy, dummy, dummy
+
+    if not require_gain_delta and steer_gain_delta is not None:
+        raise ValueError(
+            "steer_gain_delta is only supported when require_gain_delta=True (mode='full_tail')"
+        )
+
+    required: Dict[str, torch.Tensor | None] = {
+        "steer_scale": steer_scale,
+        "steer_alpha": steer_alpha,
+        "steer_dir": steer_dir,
+    }
+    if require_gain_delta:
+        required["steer_gain_delta"] = steer_gain_delta
+    missing = [k for k, v in required.items() if v is None]
+    if missing:
+        raise ValueError(f"inline steering requires tensors: {missing}")
+
+    assert steer_scale is not None and steer_alpha is not None and steer_dir is not None
+
+    for name, tensor in (
+        ("steer_scale", steer_scale),
+        ("steer_alpha", steer_alpha),
+        ("steer_dir", steer_dir),
+        ("steer_gain_delta", steer_gain_delta),
+    ):
+        if tensor is None:
+            continue
+        if require_cuda and not tensor.is_cuda:
+            raise ValueError(f"{name} must be a CUDA tensor, got {tensor.device}")
+        if tensor.device != dummy.device:
+            raise ValueError(
+                f"{name} must be on device {dummy.device}, got {tensor.device}"
+            )
+
+    scale_shape_ok = (steer_scale.ndim == 1 and steer_scale.shape[0] >= m_tokens) or (
+        steer_scale.ndim == 2
+        and steer_scale.shape[0] >= m_tokens
+        and steer_scale.shape[1] == 1
+    )
+    if (
+        steer_scale.dtype != torch.float32
+        or not scale_shape_ok
+        or not steer_scale.is_contiguous()
+    ):
+        raise ValueError(
+            f"steer_scale must be contiguous float32 ({m_tokens},) or ({m_tokens}, 1) "
+            f"(with rows >= {m_tokens}), got shape={tuple(steer_scale.shape)} "
+            f"dtype={steer_scale.dtype} contiguous={steer_scale.is_contiguous()}"
+        )
+    if steer_scale.data_ptr() % 4 != 0:
+        raise ValueError("steer_scale data pointer must be 4-byte aligned")
+
+    if (
+        steer_alpha.dtype != torch.float32
+        or steer_alpha.ndim > 1
+        or steer_alpha.numel() != 1
+        or not steer_alpha.is_contiguous()
+    ):
+        raise ValueError(
+            f"steer_alpha must be contiguous float32 of shape (1,) or (), "
+            f"got shape={tuple(steer_alpha.shape)} dtype={steer_alpha.dtype} "
+            f"contiguous={steer_alpha.is_contiguous()}"
+        )
+    if steer_alpha.data_ptr() % 4 != 0:
+        raise ValueError("steer_alpha data pointer must be 4-byte aligned")
+
+    if (
+        steer_dir.dtype != torch.float32
+        or tuple(steer_dir.shape) != (LAYER_HIDDEN,)
+        or not steer_dir.is_contiguous()
+    ):
+        raise ValueError(
+            f"steer_dir must be contiguous float32 ({LAYER_HIDDEN},), "
+            f"got shape={tuple(steer_dir.shape)} dtype={steer_dir.dtype} "
+            f"contiguous={steer_dir.is_contiguous()}"
+        )
+    if steer_dir.data_ptr() % 16 != 0:
+        raise ValueError("steer_dir data pointer must be 16-byte aligned")
+
+    if steer_gain_delta is not None:
+        if (
+            steer_gain_delta.dtype != torch.float32
+            or tuple(steer_gain_delta.shape) != (LAYER_HIDDEN,)
+            or not steer_gain_delta.is_contiguous()
+        ):
+            raise ValueError(
+                f"steer_gain_delta must be contiguous float32 ({LAYER_HIDDEN},), "
+                f"got shape={tuple(steer_gain_delta.shape)} dtype={steer_gain_delta.dtype} "
+                f"contiguous={steer_gain_delta.is_contiguous()}"
+            )
+        if steer_gain_delta.data_ptr() % 4 != 0:
+            raise ValueError("steer_gain_delta data pointer must be 4-byte aligned")
+        gain_delta_t = steer_gain_delta
+    else:
+        gain_delta_t = dummy
+
+    return True, steer_scale, steer_alpha, steer_dir, gain_delta_t
+
+
 # Architectural dimensions (DeepSeek 4.1 / DSpark)
 LAYER_HIDDEN = 5120
 LAYER_HIDDEN_K128 = LAYER_HIDDEN // 128  # 40
@@ -249,16 +383,16 @@ LAYER_WOA_UNEVEN_PARTS = 7  # (5, 5, 5, 5, 4, 4, 4) K128 stages = 32 stages
 LAYER_WOA_EVEN_PARTS = 8  # 8 * 4 K128 stages = 32 stages
 LAYER_MAX_WOB_KPARTS = 6
 
-# Control word indices inside the 32-word (128 B) control block.
-# Words 0..30 are cleared by the final CTA on kernel exit; word 31 (`epoch`) increments by +1.
+# Control word indices inside the 36-word control block.
+# Words 0..34 are cleared by the final CTA on kernel exit; word 35 (`epoch`) increments by +1.
 CTRL_WOA_CURSOR = 0
 CTRL_WOB_CURSOR = 1
 CTRL_OWNA_CURSOR = 2
 CTRL_OWNA_DONE = 3
 CTRL_OWNA_READY = 4
 CTRL_MIX_CURSOR = 5
-CTRL_RS_DONE = 6
-CTRL_RS_READY = 7
+CTRL_ATTN_STEER_DONE = 6
+CTRL_ATTN_STEER_READY = 7
 CTRL_MIX_DONE = 8
 CTRL_MIX_READY = 9
 CTRL_FC1_ALL_DONE = 10
@@ -282,8 +416,9 @@ CTRL_FC2_CURSOR = 27
 CTRL_XF_ALL_DONE = 28
 CTRL_PN_CURSOR = 29
 CTRL_CTA_DONE_COUNT = 30
-CTRL_EPOCH = 31
-CTRL_WORDS = 32
+CTRL_SH_STEER_READY = 31
+CTRL_EPOCH = 35
+CTRL_WORDS = 36
 
 
 def resolve_layer_max_rows(m_tokens: int) -> int:
@@ -443,6 +578,8 @@ def _persistent_layer_workspace_layout_cached(
     alloc("r2_chunk_done", PUSH_V2_CHUNKS * 4)
     alloc("sh2_chunk_done", PUSH_V2_CHUNKS * 4)
     alloc("ysq", mr * PUSH_V2_CHUNKS * 4)
+    alloc("steer_dot_chunks", mr * PUSH_V2_CHUNKS * 4)
+    alloc("steer_coeff", mr * 4)
     alloc("ctrl", CTRL_WORDS * 4)
 
     layout["total"] = (0, align_up(off, 128))

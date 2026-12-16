@@ -49,6 +49,7 @@ from ._layout import (
     validate_positions_tensor,
     validate_rank_and_world_size,
     validate_sh_dn_k_stride,
+    validate_steering_inputs,
 )
 from ._push_v2 import (
     PUSH_V2_CHUNK_COLS,
@@ -63,6 +64,7 @@ from ._push_v2 import (
     PUSH_V2_TWO_SHOT_W0_MIN_M,
     PUSH_V2_TWO_SHOT_W1_MIN_M,
     allocate_push_v2_inbox,
+    finalize_steer_coeffs,
     pack_peer_ptrs_tensor,
     push_v2_inbox_ctrl_offset,
     push_v2_inbox_nbytes,
@@ -98,6 +100,7 @@ __all__ = [
     "allocate_push_v2_inbox",
     "attach_compiled_meta",
     "default_oa_for_intermediate",
+    "finalize_steer_coeffs",
     "make_csf_readers",
     "materialize_default_executor",
     "pack_peer_ptrs_tensor",
@@ -119,4 +122,5 @@ __all__ = [
     "validate_positions_tensor",
     "validate_rank_and_world_size",
     "validate_sh_dn_k_stride",
+    "validate_steering_inputs",
 ]

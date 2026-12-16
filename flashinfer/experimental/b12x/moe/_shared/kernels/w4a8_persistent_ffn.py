@@ -101,9 +101,11 @@ from .persistent_layer._layout import (
     validate_positions_tensor,
     validate_rank_and_world_size,
     validate_sh_dn_k_stride,
+    validate_steering_inputs,
 )
 from .persistent_layer._intrinsics import (
     atom_add_acq_rel_gpu_i32,
+    bf_round_f32,
     fast_rcp_f32,
     ld_acquire_gpu_u32,
     ld_global_ca_v4_u32,
@@ -146,6 +148,7 @@ from .persistent_layer._push_v2 import (
     PUSH_V2_TWO_SHOT_MIN_M,
     PUSH_V2_TWO_SHOT_W1_MIN_M,
     apply_post_mhc_v4,
+    finalize_steer_coeffs,
     load_peer_bases,
     pack_peer_ptrs_tensor,
     pub_chunk_byte_off,
@@ -273,6 +276,8 @@ def _build_workspace_layout(
     alloc("r2_chunk_done", PERSISTENT_FFN_FC2_OUT_TILES * 4, align=128)
     alloc("sh2_chunk_done", PERSISTENT_FFN_FC2_OUT_TILES * 4, align=128)
     alloc("ysq", max_rows * PERSISTENT_FFN_FC2_OUT_TILES * 4, align=128)
+    alloc("steer_dot_chunks", max_rows * PERSISTENT_FFN_FC2_OUT_TILES * 4, align=128)
+    alloc("steer_coeff", max_rows * 4, align=128)
 
     # Lock-free atomic control counters + persistent epoch word
     alloc("ctrl", _CTRL_WORDS * 4, align=128)
@@ -658,6 +663,7 @@ class W4A8PersistentFFNMegakernel:
         two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
         inbox_max_rows: int | None = None,
         weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+        steer_enabled: bool = False,
     ):
         num_experts = int(num_experts)
         top_k = int(top_k)
@@ -716,6 +722,7 @@ class W4A8PersistentFFNMegakernel:
 
         self.world_size = world_size
         self.fuse_post_mhc = bool(fuse_post_mhc)
+        self.steer_enabled = bool(steer_enabled)
         self.two_shot_w1_min = int(two_shot_w1_min)
         self.inbox_max_rows = int(
             max_rows if inbox_max_rows is None else inbox_max_rows
@@ -770,6 +777,8 @@ class W4A8PersistentFFNMegakernel:
         self._ws_off_r2_chunk_done = ws_layout["r2_chunk_done"][0]
         self._ws_off_sh2_chunk_done = ws_layout["sh2_chunk_done"][0]
         self._ws_off_ysq = ws_layout["ysq"][0]
+        self._ws_off_steer_dot_chunks = ws_layout["steer_dot_chunks"][0]
+        self._ws_off_steer_coeff = ws_layout["steer_coeff"][0]
         self._ws_off_ctrl = ws_layout["ctrl"][0]
 
         # Control counter offsets (0..22 reset on final CTA; 23 is persistent epoch)
@@ -792,6 +801,7 @@ class W4A8PersistentFFNMegakernel:
         self._ws_off_xf_all_done = self._ws_off_ctrl + 16 * 4
         self._ws_off_pn_cursor = self._ws_off_ctrl + 17 * 4
         self._ws_off_cta_done_count = self._ws_off_ctrl + 18 * 4
+        self._ws_off_sh_steer_ready = self._ws_off_ctrl + 19 * 4
         self._ws_off_epoch = self._ws_off_ctrl + 23 * 4
 
         self.ctas_per_sm = ctas_per_sm
@@ -884,6 +894,9 @@ class W4A8PersistentFFNMegakernel:
         self._smem_task_fc1_off = meta_off + 60
         self._smem_task_sh2_off = meta_off + 64
         self._smem_task_fc2_off = meta_off + 68
+        self._smem_any_steered_off = meta_off + 72
+        self._smem_steer_alpha_off = meta_off + 76
+        self._smem_tok_steered_off = meta_off + 80
         self._smem_meta_end = meta_off + 128
 
     def _init_ffn_only_smem_layout(self) -> None:
@@ -955,6 +968,9 @@ class W4A8PersistentFFNMegakernel:
         pm_next_norm_out: cute.Pointer,
         pm_next_a_vals: cute.Pointer,
         pm_next_a_smma: cute.Pointer,
+        steer_scale: cute.Pointer,
+        steer_alpha: cute.Pointer,
+        steer_dir: cute.Pointer,
         m_tokens: Int32,
         has_vision_bias: Int32,
         has_valid_tokens: Int32,
@@ -999,6 +1015,9 @@ class W4A8PersistentFFNMegakernel:
             cute.make_tensor(pm_next_norm_out, flat),
             cute.make_tensor(pm_next_a_vals, flat),
             cute.make_tensor(pm_next_a_smma, flat),
+            cute.make_tensor(steer_scale, flat),
+            cute.make_tensor(steer_alpha, flat),
+            cute.make_tensor(steer_dir, flat),
             m_tokens,
             has_vision_bias,
             has_valid_tokens,
@@ -1045,6 +1064,8 @@ class W4A8PersistentFFNMegakernel:
         ot: Int32,
         m_live: Int32,
         num_tgs: Int32,
+        steer_scale: cute.Tensor,
+        steer_dir: cute.Tensor,
     ):
         if cutlass.const_expr(self.full_tail):
             tid_sd = read_tid_x_barrier()
@@ -1516,20 +1537,105 @@ class W4A8PersistentFFNMegakernel:
                 )
             cute.arch.sync_threads()
 
+        # Optional inline Point-2 shared-expert steering: 1-pass 16-subwarp
+        # deterministic chunk dot reduction over shared_out[tg_first..tg_first+tg_cnt, ot].
+        if cutlass.const_expr(self.steer_enabled):
+            smem_any_steered_sd = smem_base + Int32(self._smem_any_steered_off)
+            if ld_shared_i32(smem_any_steered_sd) != Int32(0):
+                smem_tok_steered_sd = smem_base + Int32(self._smem_tok_steered_off)
+                steer_dir_base_sd = get_ptr_as_int64(steer_dir, Int64(0))
+                sub_st = tid >> Int32(4)
+                vec_st = tid & Int32(15)
+                col0_st = ot * Int32(PUSH_V2_CHUNK_COLS) + (vec_st << Int32(3))
+                active_st = Int32(1) if sub_st < tg_cnt else Int32(0)
+                tok_st = tg_first + sub_st
+                steered_st = Int32(0)
+                dot_st = Float32(0.0)
+                if active_st != Int32(0):
+                    steered_st = self._is_tok_valid(smem_tok_steered_sd, tok_st)
+                    if steered_st != Int32(0):
+                        d_ptr = steer_dir_base_sd + (col0_st.to(Int64) << Int64(2))
+                        d0, d1, d2, d3 = ld_global_nc_v4_f32(d_ptr)
+                        d4, d5, d6, d7 = ld_global_nc_v4_f32(d_ptr + Int64(16))
+                        sh_off = (
+                            tok_st.to(Int64) * Int64(PERSISTENT_FFN_HIDDEN)
+                            + col0_st.to(Int64)
+                        ) << Int64(1)
+                        u0, u1, u2, u3 = ld_global_ca_v4_u32(
+                            ws_base + Int64(self._ws_off_shared_out) + sh_off
+                        )
+                        x0, x1 = unpack_bf16x2_fast(u0)
+                        x2, x3 = unpack_bf16x2_fast(u1)
+                        x4, x5 = unpack_bf16x2_fast(u2)
+                        x6, x7 = unpack_bf16x2_fast(u3)
+                        dot_st = ((x0 * d0 + x1 * d1) + (x2 * d2 + x3 * d3)) + (
+                            (x4 * d4 + x5 * d5) + (x6 * d6 + x7 * d7)
+                        )
+                dot_st = dot_st + cute.arch.shuffle_sync_bfly(dot_st, offset=1)
+                dot_st = dot_st + cute.arch.shuffle_sync_bfly(dot_st, offset=2)
+                dot_st = dot_st + cute.arch.shuffle_sync_bfly(dot_st, offset=4)
+                dot_st = dot_st + cute.arch.shuffle_sync_bfly(dot_st, offset=8)
+                if (
+                    active_st != Int32(0)
+                    and steered_st != Int32(0)
+                    and vec_st == Int32(0)
+                ):
+                    st_global_cg_f32(
+                        ws_base
+                        + Int64(self._ws_off_steer_dot_chunks)
+                        + ((tok_st * Int32(PUSH_V2_CHUNKS) + ot).to(Int64) << Int64(2)),
+                        dot_st,
+                    )
+                cute.arch.sync_threads()
+
         if tid == Int32(0):
             atom_add_acq_rel_gpu_i32(
                 ws_base + Int64(self._ws_off_sh2_chunk_done) + Int64(ot) * Int64(4),
                 Int32(1),
             )
-            atom_add_acq_rel_gpu_i32(
+            prev_sh2 = atom_add_acq_rel_gpu_i32(
                 ws_base + Int64(self._ws_off_sh2_all_done), Int32(1)
             )
+            if cutlass.const_expr(self.steer_enabled):
+                if ld_shared_i32(
+                    smem_base + Int32(self._smem_any_steered_off)
+                ) != Int32(0):
+                    st_shared_i32(
+                        smem_base + Int32(self._smem_flag_off),
+                        Int32(1)
+                        if prev_sh2
+                        == num_tgs * Int32(PERSISTENT_FFN_FC2_OUT_TILES) - Int32(1)
+                        else Int32(0),
+                    )
+        if cutlass.const_expr(self.steer_enabled):
+            if ld_shared_i32(smem_base + Int32(self._smem_any_steered_off)) != Int32(0):
+                cute.arch.sync_threads()
+                if ld_shared_i32(smem_base + Int32(self._smem_flag_off)) == Int32(1):
+                    steer_scale_base_sd = get_ptr_as_int64(steer_scale, Int64(0))
+                    finalize_steer_coeffs(
+                        m_live,
+                        tid,
+                        PERSISTENT_FFN_THREADS,
+                        smem_base + Int32(self._smem_steer_alpha_off),
+                        smem_base + Int32(self._smem_tok_steered_off),
+                        ws_base + Int64(self._ws_off_steer_dot_chunks),
+                        steer_scale_base_sd,
+                        ws_base + Int64(self._ws_off_steer_coeff),
+                    )
+                    cute.arch.sync_threads()
+                    if tid == Int32(0):
+                        st_release_gpu_u32(
+                            ws_base + Int64(self._ws_off_sh_steer_ready), Uint32(1)
+                        )
 
     @cute.jit
     def _sum_local_chunk_vec(
         self,
         ws_base: Int64,
         smem_tok_valid: Int32,
+        any_steered: Int32,
+        smem_tok_steered: Int32,
+        steer_dir_base: Int64,
         tok: Int32,
         col0: Int32,
     ) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
@@ -1549,6 +1655,27 @@ class W4A8PersistentFFNMegakernel:
             s2, s3 = unpack_bf16x2_fast(su1)
             s4, s5 = unpack_bf16x2_fast(su2)
             s6, s7 = unpack_bf16x2_fast(su3)
+
+            if cutlass.const_expr(self.steer_enabled):
+                if any_steered != Int32(0) and self._is_tok_valid(
+                    smem_tok_steered, tok
+                ) != Int32(0):
+                    coeff_t = ld_global_cg_f32(
+                        ws_base
+                        + Int64(self._ws_off_steer_coeff)
+                        + (tok.to(Int64) << Int64(2))
+                    )
+                    d_ptr = steer_dir_base + (col0.to(Int64) << Int64(2))
+                    d0, d1, d2, d3 = ld_global_nc_v4_f32(d_ptr)
+                    d4, d5, d6, d7 = ld_global_nc_v4_f32(d_ptr + Int64(16))
+                    s0 = bf_round_f32(s0 - coeff_t * d0)
+                    s1 = bf_round_f32(s1 - coeff_t * d1)
+                    s2 = bf_round_f32(s2 - coeff_t * d2)
+                    s3 = bf_round_f32(s3 - coeff_t * d3)
+                    s4 = bf_round_f32(s4 - coeff_t * d4)
+                    s5 = bf_round_f32(s5 - coeff_t * d5)
+                    s6 = bf_round_f32(s6 - coeff_t * d6)
+                    s7 = bf_round_f32(s7 - coeff_t * d7)
 
             if cutlass.const_expr(self.full_tail):
                 # FP32 yracc[tok, col0..col0+7] accumulated by coalesced 128-bit red4 in FC2;
@@ -1628,9 +1755,23 @@ class W4A8PersistentFFNMegakernel:
         pm_ffn_pre: cute.Tensor,
         pm_next_resid: cute.Tensor,
         pm_next_norm_out: cute.Tensor,
+        steer_dir: cute.Tensor,
     ):
         """Execute chunk k (128 cols): local FFN sum + optional Push-v2 AllReduce + optional Post-mHC."""
         out_base = get_ptr_as_int64(combined_out, Int64(0))
+        any_steered = Int32(0)
+        smem_tok_steered = Int32(0)
+        steer_dir_base = Int64(0)
+        if cutlass.const_expr(self.steer_enabled):
+            any_steered = ld_shared_i32(smem_base + Int32(self._smem_any_steered_off))
+            smem_tok_steered = smem_base + Int32(self._smem_tok_steered_off)
+            if any_steered != Int32(0):
+                if tid == Int32(0):
+                    spin_wait_ge_u32(
+                        ws_base + Int64(self._ws_off_sh_steer_ready), Uint32(1)
+                    )
+                cute.arch.sync_threads()
+                steer_dir_base = get_ptr_as_int64(steer_dir, Int64(0))
         pm_resid1_base = Int64(0)
         pm_ffn_post_base = Int64(0)
         pm_ffn_comb_base = Int64(0)
@@ -1669,7 +1810,13 @@ class W4A8PersistentFFNMegakernel:
                     o3 = Uint32(0)
                     if i < nv_live:
                         o0, o1, o2, o3 = self._sum_local_chunk_vec(
-                            ws_base, smem_tok_valid, tok, col0
+                            ws_base,
+                            smem_tok_valid,
+                            any_steered,
+                            smem_tok_steered,
+                            steer_dir_base,
+                            tok,
+                            col0,
                         )
                     out_off = (
                         tok.to(Int64) * Int64(PERSISTENT_FFN_HIDDEN) + col0.to(Int64)
@@ -1746,7 +1893,13 @@ class W4A8PersistentFFNMegakernel:
                     if i < nv_live:
                         tok = i >> Int32(4)
                         vs0, vs1, vs2, vs3 = self._sum_local_chunk_vec(
-                            ws_base, smem_tok_valid, tok, col0
+                            ws_base,
+                            smem_tok_valid,
+                            any_steered,
+                            smem_tok_steered,
+                            steer_dir_base,
+                            tok,
+                            col0,
                         )
                         nz0, nz1, nz2, nz3 = pack8_nonzero(vs0, vs1, vs2, vs3)
                         poff = pub_chunk_byte_off(
@@ -1805,7 +1958,13 @@ class W4A8PersistentFFNMegakernel:
                     sq_y = Float32(0.0)
                     if active != Int32(0):
                         vs0, vs1, vs2, vs3 = self._sum_local_chunk_vec(
-                            ws_base, smem_tok_valid, tok, col0
+                            ws_base,
+                            smem_tok_valid,
+                            any_steered,
+                            smem_tok_steered,
+                            steer_dir_base,
+                            tok,
+                            col0,
                         )
                         poff = pub_chunk_byte_off(
                             tok, vec, chunk_k, self.inbox_max_rows
@@ -1871,7 +2030,13 @@ class W4A8PersistentFFNMegakernel:
                     sq_y = Float32(0.0)
                     if active != Int32(0):
                         vs0, vs1, vs2, vs3 = self._sum_local_chunk_vec(
-                            ws_base, smem_tok_valid, tok, col0
+                            ws_base,
+                            smem_tok_valid,
+                            any_steered,
+                            smem_tok_steered,
+                            steer_dir_base,
+                            tok,
+                            col0,
                         )
                         nz0, nz1, nz2, nz3 = pack8_nonzero(vs0, vs1, vs2, vs3)
                         poff = pub_chunk_byte_off(
@@ -1938,7 +2103,13 @@ class W4A8PersistentFFNMegakernel:
                             if i < chunk_end:
                                 tok = i >> Int32(4)
                                 vs0, vs1, vs2, vs3 = self._sum_local_chunk_vec(
-                                    ws_base, smem_tok_valid, tok, col0
+                                    ws_base,
+                                    smem_tok_valid,
+                                    any_steered,
+                                    smem_tok_steered,
+                                    steer_dir_base,
+                                    tok,
+                                    col0,
                                 )
                                 st_shared_v4_u32(
                                     smem_base + ((i - chunk0) << Int32(4)),
@@ -2093,6 +2264,9 @@ class W4A8PersistentFFNMegakernel:
         pm_next_norm_out: cute.Tensor,
         pm_next_a_vals: cute.Tensor,
         pm_next_a_smma: cute.Tensor,
+        steer_scale: cute.Tensor,
+        steer_alpha: cute.Tensor,
+        steer_dir: cute.Tensor,
         m_tokens: Int32,
         has_vision_bias: Int32,
         has_valid_tokens: Int32,
@@ -2240,9 +2414,19 @@ class W4A8PersistentFFNMegakernel:
                     v_tok = m_tokens
                 live_m = v_tok
             pos_base = get_ptr_as_int64(positions, Int64(0))
+            steer_scale_base = Int64(0)
+            s_alpha = Float32(0.0)
+            if cutlass.const_expr(self.steer_enabled):
+                steer_scale_base = get_ptr_as_int64(steer_scale, Int64(0))
+                steer_alpha_base = get_ptr_as_int64(steer_alpha, Int64(0))
+                s_alpha = ld_global_cg_f32(steer_alpha_base)
             m0 = Uint32(0)
             m1 = Uint32(0)
             m2 = Uint32(0)
+            st0 = Uint32(0)
+            st1 = Uint32(0)
+            st2 = Uint32(0)
+            any_st = Int32(0)
             tight_live = Int32(0)
             t_i = Int32(0)
             while t_i < live_m:
@@ -2267,11 +2451,32 @@ class W4A8PersistentFFNMegakernel:
                         m1 = m1 | bit_v
                     else:
                         m2 = m2 | bit_v
+                    if cutlass.const_expr(self.steer_enabled):
+                        s_t = ld_global_cg_f32(
+                            steer_scale_base + (t_i.to(Int64) << Int64(2))
+                        )
+                        if s_t != Float32(0.0):
+                            any_st = Int32(1)
+                            if w_idx == Int32(0):
+                                st0 = st0 | bit_v
+                            elif w_idx == Int32(1):
+                                st1 = st1 | bit_v
+                            else:
+                                st2 = st2 | bit_v
                 t_i = t_i + Int32(1)
             st_shared_i32(smem_tok_valid + Int32(0), m0.to(Int32))
             st_shared_i32(smem_tok_valid + Int32(4), m1.to(Int32))
             st_shared_i32(smem_tok_valid + Int32(8), m2.to(Int32))
             st_shared_i32(smem_mlive, tight_live)
+            if cutlass.const_expr(self.steer_enabled):
+                smem_any_steered = smem_base + Int32(self._smem_any_steered_off)
+                smem_steer_alpha = smem_base + Int32(self._smem_steer_alpha_off)
+                smem_tok_steered = smem_base + Int32(self._smem_tok_steered_off)
+                st_shared_i32(smem_any_steered, any_st)
+                st_shared_f32(smem_steer_alpha, s_alpha)
+                st_shared_i32(smem_tok_steered + Int32(0), st0.to(Int32))
+                st_shared_i32(smem_tok_steered + Int32(4), st1.to(Int32))
+                st_shared_i32(smem_tok_steered + Int32(8), st2.to(Int32))
         cute.arch.sync_threads()
 
         self._run_ffn_body(
@@ -2331,6 +2536,8 @@ class W4A8PersistentFFNMegakernel:
             pm_next_norm_out,
             pm_next_a_vals,
             pm_next_a_smma,
+            steer_scale,
+            steer_dir,
             m_tokens,
             has_vision_bias,
             sh_dn_k_stride,
@@ -2413,6 +2620,8 @@ class W4A8PersistentFFNMegakernel:
         pm_next_norm_out: cute.Tensor,
         pm_next_a_vals: cute.Tensor,
         pm_next_a_smma: cute.Tensor,
+        steer_scale: cute.Tensor,
+        steer_dir: cute.Tensor,
         m_tokens: Int32,
         has_vision_bias: Int32,
         sh_dn_k_stride: Int32,
@@ -5499,6 +5708,8 @@ class W4A8PersistentFFNMegakernel:
                         bid,
                         m_live_fc2,
                         live_tgs_fc2,
+                        steer_scale,
+                        steer_dir,
                     )
             else:
                 smem_task_sh2 = smem_base + Int32(self._smem_task_sh2_off)
@@ -5549,6 +5760,8 @@ class W4A8PersistentFFNMegakernel:
                             sd_ot,
                             m_live_fc2,
                             live_tgs_fc2,
+                            steer_scale,
+                            steer_dir,
                         )
 
         # Chunk-major FC2 overlaps J_XF Push-v2 AllReduce for completed chunks with FC2!
@@ -7022,6 +7235,7 @@ class W4A8PersistentFFNMegakernel:
                         pm_ffn_pre,
                         pm_next_resid,
                         pm_next_norm_out,
+                        steer_dir,
                     )
                 t_c2 = t_c2 + Int32(1)
 
@@ -7256,6 +7470,7 @@ def _compile_w4a8_persistent_ffn_cached(
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+    steer_enabled: bool = False,
 ):
     resolved_inbox_rows = max_rows if inbox_max_rows is None else int(inbox_max_rows)
     resolved_pack = normalize_w4a8_weight_pack(weight_pack)
@@ -7275,6 +7490,7 @@ def _compile_w4a8_persistent_ffn_cached(
         two_shot_w1_min=two_shot_w1_min,
         inbox_max_rows=resolved_inbox_rows,
         weight_pack=resolved_pack,
+        steer_enabled=steer_enabled,
     )
     key = (
         int(num_experts),
@@ -7293,6 +7509,7 @@ def _compile_w4a8_persistent_ffn_cached(
         int(two_shot_w1_min),
         int(resolved_inbox_rows),
         str(resolved_pack),
+        bool(steer_enabled),
     )
 
     def dummy(align: int = 16):
@@ -7331,6 +7548,9 @@ def _compile_w4a8_persistent_ffn_cached(
             dummy(16),  # pm_next_norm_out
             dummy(16),  # pm_next_a_vals
             dummy(16),  # pm_next_a_smma
+            dummy(4),  # steer_scale
+            dummy(4),  # steer_alpha
+            dummy(16),  # steer_dir
             Int32(1),  # m_tokens
             Int32(0),  # has_vision_bias
             Int32(0),  # has_valid_tokens
@@ -7345,7 +7565,7 @@ def _compile_w4a8_persistent_ffn_cached(
             Float32(1e-6),  # pm_norm_eps
             Float32(0.0),  # pm_min_amax
             current_cuda_stream(),
-            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 42, key),
+            compile_spec=KernelCompileSpec.from_key("moe.w4a8.persistent_ffn", 43, key),
         )
         # Eagerly materialize device CUDA module on this rank's context so concurrent
         # multi-GPU Push-v2 launches never trigger lazy cuModuleLoadData context syncs.
@@ -7371,6 +7591,7 @@ def _compile_w4a8_persistent_ffn_cached(
             "two_shot_w1_min": int(two_shot_w1_min),
             "inbox_max_rows": int(resolved_inbox_rows),
             "weight_pack": str(resolved_pack),
+            "steer_enabled": bool(steer_enabled),
         },
     )
 
@@ -7393,6 +7614,7 @@ def compile_w4a8_persistent_ffn(
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+    steer_enabled: bool = False,
 ):
     """Compile (or fetch cached) native CuTe DSL persistent FFN megakernel."""
     device_index = resolve_cuda_device_index(device)
@@ -7420,6 +7642,7 @@ def compile_w4a8_persistent_ffn(
         int(two_shot_w1_min),
         resolved_inbox_rows,
         resolved_pack,
+        bool(steer_enabled),
     )
 
 
@@ -7460,6 +7683,10 @@ def launch_w4a8_persistent_ffn(
     two_shot_w1_min: int = PUSH_V2_TWO_SHOT_W1_MIN_M,
     inbox_max_rows: int | None = None,
     weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
+    steer_scale: torch.Tensor | None = None,
+    steer_alpha: torch.Tensor | None = None,
+    steer_dir: torch.Tensor | None = None,
+    steer_enabled: bool | None = None,
     compiled: Any | None = None,
 ) -> torch.Tensor:
     """Launch the native CuTe DSL persistent FFN megakernel (M = 1..96)."""
@@ -7529,6 +7756,22 @@ def launch_w4a8_persistent_ffn(
 
     positions_mode, pos_tensor = validate_positions_tensor(
         positions, m_tokens, workspace
+    )
+    (
+        resolved_steer_enabled,
+        steer_scale_t,
+        steer_alpha_t,
+        steer_dir_t,
+        _steer_gain_delta_unused,
+    ) = validate_steering_inputs(
+        steer_enabled=steer_enabled,
+        steer_scale=steer_scale,
+        steer_alpha=steer_alpha,
+        steer_dir=steer_dir,
+        require_gain_delta=False,
+        require_cuda=True,
+        m_tokens=m_tokens,
+        dummy=workspace,
     )
 
     fuse_post = post_mhc is not None
@@ -7631,6 +7874,7 @@ def launch_w4a8_persistent_ffn(
             two_shot_w1_min=two_shot_w1_min,
             inbox_max_rows=inbox_max_rows,
             weight_pack=resolved_pack,
+            steer_enabled=resolved_steer_enabled,
         )
     else:
         expected_meta = {
@@ -7648,6 +7892,7 @@ def launch_w4a8_persistent_ffn(
             "fuse_post_mhc": bool(fuse_post),
             "two_shot_w1_min": int(two_shot_w1_min),
             "weight_pack": str(resolved_pack),
+            "steer_enabled": bool(resolved_steer_enabled),
         }
         if sm_count is not None:
             expected_meta["sm_count"] = resolved_sms
@@ -7700,6 +7945,9 @@ def launch_w4a8_persistent_ffn(
                 ptr(pm_next_norm_out, 16),
                 ptr(pm_next_a_vals, 16),
                 ptr(pm_next_a_smma, 16),
+                ptr(steer_scale_t, 4),
+                ptr(steer_alpha_t, 4),
+                ptr(steer_dir_t, 16),
                 Int32(m_tokens),
                 Int32(1 if has_vcb else 0),
                 Int32(1 if has_valid else 0),

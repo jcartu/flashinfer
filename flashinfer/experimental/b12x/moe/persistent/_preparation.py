@@ -201,6 +201,28 @@ def compile_persistent(
     return {"kernel": compiled}
 
 
+_UNSUPPORTED_STEER_KWARGS: frozenset[str] = frozenset(
+    {
+        "steer_enabled",
+        "steer_scale",
+        "steer_alpha",
+        "steer_dir",
+        "steer_gain_delta",
+    }
+)
+
+
+def _reject_steering_kwargs(kwargs: dict[str, Any]) -> None:
+    bad = sorted(k for k in kwargs if k in _UNSUPPORTED_STEER_KWARGS)
+    if bad:
+        raise ValueError(
+            "b12x.moe.persistent plan()/bind()/run() does not yet support inline "
+            f"steering kwargs ({', '.join(bad)}); use compile_w4a8_persistent_layer / "
+            "launch_w4a8_persistent_layer or compile_w4a8_persistent_ffn / "
+            "launch_w4a8_persistent_ffn directly"
+        )
+
+
 @dataclass(frozen=True)
 class Binding:
     """Bound tensors and scratch workspace for one prepared persistent megakernel."""
@@ -258,6 +280,7 @@ class _PersistentState:
         return scratch_tensor(workspace, self.scratch_specs(), owner="moe.persistent")
 
     def bind(self, *, plan: Plan, scratch=(), workspace=None, **kwargs) -> Binding:
+        _reject_steering_kwargs(kwargs)
         ws_source = scratch if workspace is None else workspace
         ws = self._resolve_workspace(ws_source)
         return Binding(
@@ -268,6 +291,7 @@ class _PersistentState:
         )
 
     def run_direct(self, *, workspace: torch.Tensor, **kwargs):
+        _reject_steering_kwargs(kwargs)
         ws = self._resolve_workspace(workspace)
         q = self.query
         cfg = self.config
