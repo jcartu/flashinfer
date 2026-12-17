@@ -2897,3 +2897,36 @@ def test_mla_preparation_pdl_keys_invalidate_for_h24_decode_global_toggle_cpu(
 
     assert k_cs_unset != k_cs_on
     assert k_sp_unset != k_sp_on
+
+
+def test_compressed_sparse_mla_pdl_key_tracks_single_pass_decode_prefill_control_cpu(
+    monkeypatch,
+):
+    import b12x._lib.utils.pdl as pdl_utils
+    from b12x.attention.compressed_sparse_mla._preparation import (
+        _compressed_sparse_mla_pdl_key,
+    )
+
+    monkeypatch.setattr(pdl_utils, "get_sm_version", lambda _dev=None: 120)
+    for name in (
+        "B12X_MLA_DECODE_PDL",
+        "B12X_MLA_MERGE_PDL",
+        "B12X_MLA_PREFILL_PDL",
+        "B12X_SM120_CONSUMER_PDL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    decode_query = {"mode": "decode"}
+    split_key = _compressed_sparse_mla_pdl_key(decode_query, {"single_pass": False}, 0)
+    single_pass_key = _compressed_sparse_mla_pdl_key(decode_query, {"single_pass": True}, 0)
+    # Split decode never keys on the prefill control; single-pass decode lowers to
+    # the MG prefill launchers and therefore does.
+    assert split_key[-1] is False
+    assert single_pass_key[-1] is True
+    assert single_pass_key == _compressed_sparse_mla_pdl_key(
+        {"mode": "extend"}, {"single_pass": True}, 0
+    )
+
+    monkeypatch.setenv("B12X_MLA_PREFILL_PDL", "0")
+    assert _compressed_sparse_mla_pdl_key(decode_query, {"single_pass": True}, 0) != single_pass_key
+    assert _compressed_sparse_mla_pdl_key(decode_query, {"single_pass": False}, 0) == split_key

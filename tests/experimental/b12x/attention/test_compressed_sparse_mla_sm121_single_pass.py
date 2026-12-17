@@ -165,8 +165,10 @@ def test_sm121_autotuner_races_both_single_pass_and_split_decode(
         indexed_width=512,
         cache_format=cache_format,
     )
+    # SM120 reaches single-pass decode only for DeepSeek-V4.1 at 64+ rows.
+    sm120_reached = cache_format == "deepseek_v41" and rows >= 64
     assert _sm121_decode_single_pass_supported(query, SM121) is True
-    assert _sm121_decode_single_pass_supported(query, SM120) is False
+    assert _sm121_decode_single_pass_supported(query, SM120) is sm120_reached
 
     contract = contract_for_query(query)
     previous = set()
@@ -184,9 +186,12 @@ def test_sm121_autotuner_races_both_single_pass_and_split_decode(
             assert {cfg.single_pass for cfg in configs} == {False, True}
         previous = configs
 
-    # Non-SM121 remains strictly split-only on decode and rejects single_pass=True.
+    # SM120 decode defaults to split-K; only a reached shape admits single_pass=True.
+    assert _single_pass(query, SM120) is False
     sm120_configs = {cfg for _, cfg in contract.choices(query, SM120)}
-    assert {cfg.single_pass for cfg in sm120_configs} == {False}
+    assert {cfg.single_pass for cfg in sm120_configs} == (
+        {False, True} if sm120_reached else {False}
+    )
     sp_cfg = SparseMlaConfig(
         max_chunks_per_row=1,
         split_chunk_size=1,
@@ -195,8 +200,13 @@ def test_sm121_autotuner_races_both_single_pass_and_split_decode(
         v41_heads_per_block=16,
     )
     assert contract.configure(query, device=SM121, override=sp_cfg).pinned == sp_cfg
-    with pytest.raises(ValueError, match="does not match the declared query"):
-        contract.validate_config(query, sp_cfg, SM120)
+    if sm120_reached:
+        assert (
+            contract.configure(query, device=SM120, override=sp_cfg).pinned == sp_cfg
+        )
+    else:
+        with pytest.raises(ValueError, match="does not match the declared query"):
+            contract.validate_config(query, sp_cfg, SM120)
     with pytest.raises(ValueError, match="does not match the declared query"):
         contract.validate_config(query, sp_cfg, None)
 
@@ -943,6 +953,169 @@ def _prefill_plan_cpu(
             q_angles_present=q_angles_present,
         )
     return mla.plan(caps, invocation=inv)
+
+
+@pytest.mark.parametrize(
+    ("cache_format", "rows", "reached"),
+    [
+        ("deepseek_v41", 63, False),
+        ("deepseek_v41", 64, True),
+        ("deepseek_v41", 128, True),
+        ("deepseek_v4", 64, False),
+        ("deepseek_v4", 128, False),
+    ],
+)
+def test_sm120_single_pass_decode_reaches_only_deepseek_v41_at_64_rows(
+    cache_format: str, rows: int, reached: bool
+) -> None:
+    query = _decode_query(heads=64, rows=rows, cache_format=cache_format)
+    assert _sm121_decode_single_pass_supported(query, SM120) is reached
+    # The 64-token page guard still gates SM120 single-pass decode.
+    assert _sm121_decode_single_pass_supported(replace(query, swa_page_size=128), SM120) is False
+    # SM120 decode defaults to split-K; only the autotuner reaches single-pass.
+    assert _single_pass(query, SM120) is False
+    contract = contract_for_query(query)
+    default = contract.default_config(query, SM120)
+    assert default.single_pass is False
+    contract.validate_config(query, default, SM120)
+    configs = {cfg for _, cfg in contract.choices(query, SM120)}
+    assert default in configs
+    assert {cfg.single_pass for cfg in configs} == ({False, True} if reached else {False})
+
+
+@pytest.mark.parametrize("rows", [1, 32, 63, 64, 128])
+@pytest.mark.parametrize("fused_wo", [True, False], ids=["wo", "inv_rope"])
+def test_sm120_fused_mxfp8_decode_row_floor_cpu(rows: int, fused_wo: bool) -> None:
+    # Start from prefill so even a sub-threshold query reaches the tuning contract.
+    prefill = _prefill_plan_cpu(
+        heads=64,
+        rows=rows,
+        swa_width=128,
+        indexed_width=2048,
+        cache_format="deepseek_v41",
+        fused_mxfp8_wo=fused_wo,
+    ).query
+    if not fused_wo:
+        prefill = replace(prefill, mxfp8_inv_rope_heads_per_group=8)
+    contract = contract_for_query(prefill)
+    contract.validate_query(prefill, None)
+    query = replace(prefill, mode="decode")
+    sm120_5090 = DeviceIdentity("nvidia", (12, 0), 170, "RTX 5090")
+    for device in (None, sm120_5090, SM120, SM121, SM103):
+        if rows < 64:
+            with pytest.raises(ValueError, match="rows >= 64"):
+                contract.validate_query(query, device)
+        else:
+            default = contract.configure(query, device=device).default
+            assert default.single_pass is True
+            assert default in {cfg for _, cfg in contract.choices(query, device)}
+
+
+def test_fused_mxfp8_wo_decode_plan_is_single_pass_cpu() -> None:
+    """Eligible DeepSeek-V4.1 decode plans always use single-pass for MXFP8 WO."""
+    query = _prefill_plan_cpu(
+        heads=64,
+        rows=64,
+        swa_width=128,
+        indexed_width=512,
+        cache_format="deepseek_v41",
+        mode="decode",
+        fused_mxfp8_wo=True,
+    ).query
+    assert query.mode == "decode"
+    contract = contract_for_query(query)
+    for device in (SM120, SM121):
+        contract.validate_query(query, device)
+        default = contract.default_config(query, device)
+        assert default.single_pass is True
+        assert default.v41_compute_mode == "bf16"
+        contract.validate_config(query, default, device)
+        for effort in AutotuneEffort:
+            q_eff = replace(query, autotune_effort=effort)
+            configs = {cfg for _, cfg in contract.choices(q_eff, device)}
+            assert default in configs
+            assert {cfg.single_pass for cfg in configs} == {True}
+    split_cfg = SparseMlaConfig(
+        max_chunks_per_row=4,
+        split_chunk_size=64,
+        single_pass=False,
+        v41_compute_mode="bf16",
+    )
+    with pytest.raises(ValueError, match="requires single-pass compressed MLA execution"):
+        contract.validate_config(query, split_cfg, SM120)
+
+    with pytest.raises(ValueError, match="rows >= 64"):
+        mla.Caps(
+            device="cpu",
+            num_q_heads=64,
+            max_q_rows=63,
+            max_width=128,
+            cache_format="deepseek_v41",
+            mode="decode",
+            fused_mxfp8_wo=True,
+        )
+
+    # DeepSeek-V4 decode still rejects the fused output.
+    with pytest.raises(ValueError, match="requires single-pass prefill mode"):
+        _prefill_plan_cpu(
+            heads=64,
+            rows=64,
+            swa_width=128,
+            indexed_width=512,
+            cache_format="deepseek_v4",
+            mode="decode",
+            fused_mxfp8_wo=True,
+        )
+
+    # The split-SWA H24 decode route cannot carry a fused MXFP8 output.
+    h24 = _prefill_plan_cpu(
+        heads=24,
+        rows=64,
+        swa_width=128,
+        indexed_width=0,
+        cache_format="deepseek_v41",
+        mode="decode",
+        fused_mxfp8_wo=True,
+    ).query
+    with pytest.raises(ValueError, match="mutually exclusive with fused MXFP8 output"):
+        contract_for_query(h24).validate_query(
+            replace(h24, swa_history_present=True), SM120
+        )
+
+
+def test_fused_mxfp8_inv_rope_decode_plan_is_single_pass_bf16_cpu() -> None:
+    """The MG inv-RoPE MXFP8 epilogue is BF16-only, so its plans never race FP8."""
+    query = replace(
+        _decode_query(heads=64, rows=64, cache_format="deepseek_v41"),
+        mxfp8_inv_rope_heads_per_group=8,
+    )
+    contract = contract_for_query(query)
+    for device in (SM120, SM121):
+        contract.validate_query(query, device)
+        default = contract.default_config(query, device)
+        assert default.single_pass is True
+        assert default.v41_compute_mode == "bf16"
+        contract.validate_config(query, default, device)
+        for effort in AutotuneEffort:
+            q_eff = replace(query, autotune_effort=effort)
+            configs = {cfg for _, cfg in contract.choices(q_eff, device)}
+            assert default in configs
+            assert {cfg.single_pass for cfg in configs} == {True}
+            assert {cfg.v41_compute_mode for cfg in configs} == {"bf16"}
+    with pytest.raises(ValueError, match="requires v41_compute_mode='bf16'"):
+        contract.validate_config(query, replace(default, v41_compute_mode="fp8"), SM120)
+    with pytest.raises(ValueError, match="positive swa_width"):
+        contract.validate_query(replace(query, swa_width=0), None)
+
+    # Prefill inv-RoPE plans are BF16-only on every device as well.
+    prefill = replace(
+        _decode_query(heads=64, rows=16, cache_format="deepseek_v41"),
+        mode="extend",
+        mxfp8_inv_rope_heads_per_group=8,
+    )
+    for device in (SM120, SM103):
+        prefill_configs = {cfg for _, cfg in contract.choices(prefill, device)}
+        assert {cfg.v41_compute_mode for cfg in prefill_configs} == {"bf16"}
 
 
 def test_dsv4_dual_cache_prefill_widened_swa_width_with_q_angles_cpu() -> None:

@@ -195,6 +195,8 @@ def _single_pass(query: SparseMlaQuery, device: DeviceIdentity | None) -> bool:
 
     if query.mode in ("extend", "verify", "draft_extend"):
         return True
+    if _fused_mxfp8_output(query):
+        return True
     if query.swa_history_present:
         return False
     return query.cache_format in (
@@ -241,6 +243,25 @@ def _fused_mxfp8_wo_q_angles_supported(query: SparseMlaQuery) -> bool:
     )
 
 
+def _fused_mxfp8_output(query: SparseMlaQuery) -> bool:
+    """Fused MXFP8 output only exists on the single-pass MG prefill kernels."""
+    return bool(query.fused_mxfp8_wo or query.mxfp8_inv_rope_heads_per_group > 0)
+
+
+def _validate_fused_mxfp8_mode(
+    *, mode: str, cache_format: str, swa_width: int, rows: int
+) -> None:
+    # Fusion forces single-pass MLA and prequantized WO. Apply the dense WO
+    # floor before device selection so small decode can keep split-K and BF16 WO.
+    if mode == "decode" and (
+        cache_format != "deepseek_v41" or swa_width <= 0 or rows < 64
+    ):
+        raise ValueError(
+            "fused MXFP8 output requires single-pass prefill mode or "
+            "deepseek_v41 decode with positive swa_width and rows >= 64"
+        )
+
+
 def _single_pass_q_angles_compatible(
     query: SparseMlaQuery,
     v41_compute_mode: str,
@@ -279,6 +300,7 @@ def _default_config(
                 query.cache_format == "deepseek_v41"
                 and (
                     is_sm12x
+                    or query.mxfp8_inv_rope_heads_per_group > 0
                     or (
                         single_pass
                         and query.q_angles_present
@@ -365,10 +387,6 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
 
         if query.output_mode != "mxfp8_wo":
             raise ValueError("fused_mxfp8_wo requires output_mode='mxfp8_wo'")
-        if query.mode not in ("extend", "verify", "draft_extend"):
-            raise ValueError(
-                "fused_mxfp8_wo requires single-pass prefill mode ('extend', 'verify', or 'draft_extend')"
-            )
         if (
             query.v_head_dim != COMPRESSED_SPARSE_MLA_HEAD_DIM
             or query.num_q_heads % 8 != 0
@@ -427,6 +445,10 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
             raise ValueError(
                 "swa_history_present requires contiguous Q head dim (q_stride[-1] == 1)"
             )
+        if _fused_mxfp8_output(query):
+            raise ValueError(
+                "swa_history_present is mutually exclusive with fused MXFP8 output"
+            )
     if type(query.kv_ready_before_pdl) is not bool:
         raise TypeError("kv_ready_before_pdl must be a boolean")
     if query.kv_ready_before_pdl:
@@ -450,10 +472,6 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
             raise ValueError(
                 "mxfp8_inv_rope_heads_per_group is mutually exclusive with fused_mxfp8_wo=True"
             )
-        if query.mode not in ("extend", "verify", "draft_extend"):
-            raise ValueError(
-                "mxfp8_inv_rope_heads_per_group requires prefill mode ('extend', 'verify', or 'draft_extend')"
-            )
         if query.cache_format != "deepseek_v41":
             raise ValueError(
                 "mxfp8_inv_rope_heads_per_group requires cache_format='deepseek_v41'"
@@ -462,6 +480,13 @@ def _validate_query(query: SparseMlaQuery, _device: DeviceIdentity | None) -> No
             raise ValueError(
                 "mxfp8_inv_rope_heads_per_group must evenly divide num_q_heads"
             )
+    if _fused_mxfp8_output(query):
+        _validate_fused_mxfp8_mode(
+            mode=query.mode,
+            cache_format=query.cache_format,
+            swa_width=query.swa_width,
+            rows=query.query_rows,
+        )
     if len(query.q_shape) not in (3, 4) or len(query.q_shape) != len(query.q_stride):
         raise ValueError("q metadata must retain its rank and strides")
     if query.q_alignment <= 0 or query.swa_cache_alignment <= 0:
@@ -518,7 +543,12 @@ def _validate_config(
         raise ValueError("compressed MLA split capacity exceeds the production limit")
     if config.split_chunk_size <= 0:
         raise ValueError("compressed MLA split chunk size must be positive")
-    if not _sm121_decode_single_pass_supported(
+    if _fused_mxfp8_output(query):
+        if not config.single_pass:
+            raise ValueError(
+                "fused MXFP8 output requires single-pass compressed MLA execution"
+            )
+    elif not _sm121_decode_single_pass_supported(
         query, device
     ) and config.single_pass != _single_pass(query, device):
         raise ValueError("compressed MLA config path does not match the declared query")
@@ -532,6 +562,10 @@ def _validate_config(
         config.single_pass or config.v41_compute_mode != "bf16"
     ):
         raise ValueError("swa_history_present requires multi-split BF16 H24 decode")
+    if query.mxfp8_inv_rope_heads_per_group > 0 and config.v41_compute_mode != "bf16":
+        raise ValueError(
+            "mxfp8_inv_rope_heads_per_group requires v41_compute_mode='bf16'"
+        )
     if config.v41_heads_per_block not in (8, 16):
         raise ValueError("v41_heads_per_block must be 8 or 16")
     fp8_decode = (
@@ -575,7 +609,9 @@ def _validate_config(
 def _parameters(query: SparseMlaQuery, device: DeviceIdentity | None) -> ParameterSpace:
     default = _default_config(query, device)
     single_pass_values = (
-        (False, True)
+        (True,)
+        if _fused_mxfp8_output(query)
+        else (False, True)
         if _sm121_decode_single_pass_supported(query, device)
         else (default.single_pass,)
     )
@@ -586,7 +622,7 @@ def _parameters(query: SparseMlaQuery, device: DeviceIdentity | None) -> Paramet
     else:
         modes = (
             ("bf16",)
-            if query.swa_history_present
+            if query.swa_history_present or query.mxfp8_inv_rope_heads_per_group > 0
             else ("fp8", "bf16")
             if query.compute_mode == "auto"
             else (query.compute_mode,)
@@ -689,7 +725,7 @@ TUNING = TuningContract(
         Knob(name="v41_heads_per_block", values=None, binding=ParameterBinding.COMPILE),
         Knob(name="swa32_pipe", values=None, binding=ParameterBinding.COMPILE),
     ),
-    candidate_contract_version=9,
+    candidate_contract_version=10,
     parameters=_parameters,
     materialize=_materialize,
     equivalence_key=lambda query, _device, config: (

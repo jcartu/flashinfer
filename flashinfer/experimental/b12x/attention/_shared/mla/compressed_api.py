@@ -46,13 +46,17 @@ def _supports_sm121_single_pass_decode(
     indexed_cache_present: bool | None = None,
     q_angles_present: bool = False,
 ) -> bool:
-    """Return whether an SM121 decode query can legally run single-pass MG prefill."""
+    """Return whether an SM12x decode query can legally run single-pass MG prefill.
+
+    For unfused output, SM121 admits every row count. SM120 admits only
+    DeepSeek-V4.1 at 64+ rows, so smaller batches stay on split-K decode.
+    """
 
     if compute_capability is None:
         if not torch.cuda.is_available():
             return False
         compute_capability = tuple(torch.cuda.get_device_capability())
-    if compute_capability != (12, 1):
+    if compute_capability not in ((12, 0), (12, 1)):
         return False
     rows_i = int(rows)
     heads_i = int(heads)
@@ -67,14 +71,18 @@ def _supports_sm121_single_pass_decode(
         return False
     if heads_i < 8 or heads_i % 8 != 0:
         return False
-    # DeepSeek-V4 single-pass MG prefill only dispatches exact DSV4 widths
-    # ({128, 512, 1024, 2048}) without runtime pad() widening; keep all other
-    # non-V4.1 SWA widths (including GLM-only 2051/2112) on split decode.
-    if cache_format != "deepseek_v41" and swa_w not in _DSV4_SINGLE_PASS_EXACT_TOPK:
+    if cache_format == "deepseek_v41":
+        return compute_capability == (12, 1) or rows_i >= 64
+    # DeepSeek-V4 single-pass MG prefill stays SM121-only and only dispatches
+    # exact DSV4 widths ({128, 512, 1024, 2048}) without runtime pad() widening;
+    # keep all other non-V4.1 SWA widths (including GLM-only 2051/2112) on split
+    # decode.
+    if compute_capability != (12, 1):
+        return False
+    if swa_w not in _DSV4_SINGLE_PASS_EXACT_TOPK:
         return False
     if (
         q_angles_present
-        and cache_format != "deepseek_v41"
         and not _dsv4_single_pass_q_angles_supported(
             swa_width=swa_w, has_indexed=has_indexed
         )
@@ -106,8 +114,16 @@ def _should_use_sm121_single_pass_decode(
     - DeepSeek-V4 (584 B/tok) and SWA-only plans (528 B/tok) cross over at
       ``rows * heads >= 1024`` across all widths, while preserving the existing
       ``heads == 32, rows >= 16, chunks <= 10`` regime.
+
+    On SM120, unfused decode defaults to split-K and lets the autotuner race
+    ``single_pass`` for ``rows >= 64``. Fused MXFP8 decode requires at least
+    64 rows on all devices and pins ``single_pass=True`` in the tuning contract.
     """
 
+    if compute_capability is None:
+        if not torch.cuda.is_available():
+            return False
+        compute_capability = tuple(torch.cuda.get_device_capability())
     if not _supports_sm121_single_pass_decode(
         rows=rows,
         heads=heads,
@@ -120,6 +136,8 @@ def _should_use_sm121_single_pass_decode(
         indexed_cache_present=indexed_cache_present,
         q_angles_present=q_angles_present,
     ):
+        return False
+    if compute_capability != (12, 1):
         return False
     rows_i = int(rows)
     heads_i = int(heads)

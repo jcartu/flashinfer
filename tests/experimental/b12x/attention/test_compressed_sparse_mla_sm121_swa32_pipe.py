@@ -211,7 +211,7 @@ def test_sm121_swa32_pipe_preserves_parameter_space_and_contract_versions() -> N
     # Default-only heuristic preserves schema and candidate contract versions.
     assert TUNING.query_schema_version == 29
     assert TUNING.config_schema_version == 24
-    assert TUNING.candidate_contract_version == 9
+    assert TUNING.candidate_contract_version == 10
 
     # Fast ParameterSpace.validate sweep over a broad matrix of geometries.
     for mode in ("decode", "extend", "verify", "draft_extend"):

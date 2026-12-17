@@ -35,6 +35,8 @@ from b12x._lib.scratch import (
     scratch_tensor,
 )
 
+from ._tuning import _validate_fused_mxfp8_mode
+
 
 @dataclass(frozen=True, kw_only=True)
 class B12XCompressedSparseMLAScratchCaps:
@@ -172,10 +174,12 @@ class B12XCompressedSparseMLAScratchCaps:
         object.__setattr__(self, "use_cuda_graph", bool(self.use_cuda_graph))
         object.__setattr__(self, "fused_mxfp8_wo", bool(self.fused_mxfp8_wo))
         if self.fused_mxfp8_wo:
-            if self.mode not in ("extend", "verify", "draft_extend"):
-                raise ValueError(
-                    "fused_mxfp8_wo requires single-pass prefill mode ('extend', 'verify', or 'draft_extend')"
-                )
+            _validate_fused_mxfp8_mode(
+                mode=self.mode,
+                cache_format=self.cache_format,
+                swa_width=self.swa_width,
+                rows=self.max_q_rows,
+            )
             if self.v_head_dim != COMPRESSED_SPARSE_MLA_HEAD_DIM:
                 raise ValueError(
                     f"fused_mxfp8_wo requires v_head_dim == {COMPRESSED_SPARSE_MLA_HEAD_DIM}, "
