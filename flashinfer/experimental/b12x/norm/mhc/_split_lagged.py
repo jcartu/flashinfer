@@ -30,6 +30,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
+from b12x._lib.intrinsics.arch import get_sm_version
 from b12x._lib.intrinsics.constants import FLOAT8_E4M3_MAX
 from b12x._lib.intrinsics.conversion import (
     cvt_f32x4_to_e4m3x4,
@@ -45,6 +46,7 @@ from b12x._lib.intrinsics.memory import (
     ld_global_cg_v4_u32,
     ld_global_v4_u32,
     shared_ptr_to_u32,
+    st_global_u32,
     st_global_v2_u32,
     st_global_v4_u32,
     u32_as_f32,
@@ -52,6 +54,7 @@ from b12x._lib.intrinsics.memory import (
 from b12x._lib.intrinsics.mma import tf32_mma_m16n8k8_f32
 from b12x._lib.intrinsics.packed import f32_to_raw_bits, f32_to_tf32_bits
 from b12x._lib.program_cache import program_cache
+from b12x._lib.quant.mxfp8_rows import _fill_scale_mma_mtail_127
 from b12x._lib.utils.device import (
     _active_green_ctx_sm_count,
     cuda_stream_from_int_or_current,
@@ -91,6 +94,7 @@ from ._kernels import (
 SPLIT_LAGGED_MAX_TOKENS = 4096
 SPLIT_LAGGED_FUSED_MAX_TOKENS = 8
 MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18 = True
+MHC_CLUSTER_AR_SUPPORTS_MXFP8_DENSE = True
 SPLIT_LAGGED_HIDDEN_SIZES = (4096, 5120, 7168)
 CLUSTER_AR_MHC_MAX_TOKENS = 4096
 _CLUSTER_AR_MHC_MAX_ROW_BLOCKS = 128
@@ -546,7 +550,166 @@ def _ld_dsm_f32(smem_u32: Uint32, cta_rank: Int32, *, loc=None, ip=None) -> Floa
     )
 
 
-class ClusterMhcPostYNorm:
+class _ClusterMxfp8:
+    """Shared epilogue for the local and Lamport post-update kernels."""
+
+    def _init_mxfp8(
+        self, emit_mxfp8, emit_mxfp8_dense, min_amax, emit_scale_rows, packed_stores
+    ):
+        self.emit_mxfp8_dense = bool(emit_mxfp8_dense)
+        self.emit_mxfp8 = bool(emit_mxfp8) or self.emit_mxfp8_dense
+        self.emit_scale_rows = (
+            not self.emit_mxfp8_dense
+            if emit_scale_rows is None
+            else bool(emit_scale_rows)
+        )
+        self.min_amax = float(min_amax)
+        self.groups_k = self.hidden // 32
+        self.k_tiles = (self.groups_k + 3) // 4
+        # Each half-warp must own four whole, word-aligned K32 groups.
+        self.pack_scales = (
+            packed_stores and self.packs_per_cta % 16 == 0 and self.groups_k % 4 == 0
+        )
+
+    @cute.jit
+    def _store_mxfp8(
+        self,
+        vals_f: cute.Tensor,
+        max_abs: Float32,
+        active,
+        lane: Int32,
+        row: Int32,
+        pack: Int32,
+        a_values_u32: cute.Tensor,
+        a_scales: cute.Tensor,
+        a_scales_mma: cute.Tensor | None,
+    ):
+        # Inactive lanes in a partial warp still participate in every shuffle.
+        max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=1))
+        max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2))
+        if const_expr(self.min_amax > 0.0):
+            max_abs = fmax_f32(max_abs, Float32(self.min_amax))
+        _, scale_byte = pow2_ceil_ue8m0(max_abs * Float32(1.0 / FLOAT8_E4M3_MAX))
+        if max_abs == Float32(0.0):
+            scale_byte = Uint32(127)
+        if active:
+            inv_sc = ue8m0_to_output_scale(scale_byte)
+            word_base = Int64(row) * Int64(self.hidden // 4) + Int64(pack * 2)
+            w_lo = cvt_f32x4_to_e4m3x4(
+                vals_f[0] * inv_sc,
+                vals_f[1] * inv_sc,
+                vals_f[2] * inv_sc,
+                vals_f[3] * inv_sc,
+            )
+            w_hi = cvt_f32x4_to_e4m3x4(
+                vals_f[4] * inv_sc,
+                vals_f[5] * inv_sc,
+                vals_f[6] * inv_sc,
+                vals_f[7] * inv_sc,
+            )
+            if const_expr(self.vector_values):
+                st_global_v2_u32(get_ptr_as_int64(a_values_u32, word_base), w_lo, w_hi)
+            else:
+                a_values_u32[word_base] = w_lo
+                a_values_u32[word_base + Int64(1)] = w_hi
+
+        if const_expr(self.emit_scale_rows or self.emit_mxfp8_dense):
+            if const_expr(self.pack_scales):
+                first = lane & Int32(16)
+                s1 = cute.arch.shuffle_sync(scale_byte, first + Int32(4))
+                s2 = cute.arch.shuffle_sync(scale_byte, first + Int32(8))
+                s3 = cute.arch.shuffle_sync(scale_byte, first + Int32(12))
+                scale = (
+                    scale_byte
+                    | (s1 << Uint32(8))
+                    | (s2 << Uint32(16))
+                    | (s3 << Uint32(24))
+                )
+                leader = (lane & Int32(15)) == Int32(0)
+            else:
+                scale = scale_byte
+                leader = (lane & Int32(3)) == Int32(0)
+            if active and leader:
+                group = pack >> Int32(2)
+                if const_expr(self.emit_scale_rows):
+                    offset = Int64(row) * Int64(self.groups_k) + Int64(group)
+                    if const_expr(self.pack_scales):
+                        st_global_u32(get_ptr_as_int64(a_scales, offset), scale)
+                    else:
+                        a_scales[offset] = scale.to(Uint8)
+                if const_expr(self.emit_mxfp8_dense):
+                    mma_offset = (
+                        (row // Int32(128)) * Int32(self.k_tiles * 512)
+                        + (group // Int32(4)) * Int32(512)
+                        + (row % Int32(32)) * Int32(16)
+                        + ((row // Int32(32)) % Int32(4)) * Int32(4)
+                    )
+                    if const_expr(self.pack_scales):
+                        st_global_u32(
+                            get_ptr_as_int64(a_scales_mma, Int64(mma_offset)), scale
+                        )
+                    else:
+                        a_scales_mma[Int64(mma_offset + group % Int32(4))] = scale.to(
+                            Uint8
+                        )
+
+
+def _check_mxfp8_outputs(
+    residual,
+    hidden,
+    a_values,
+    a_scales,
+    a_scales_mma,
+    emit_scale_rows,
+    emit_mxfp8_dense,
+):
+    if a_values is None:
+        raise ValueError("emit_mxfp8=True requires a_values to be allocated")
+    if emit_scale_rows and a_scales is None:
+        raise ValueError("emit_scale_rows=True requires a_scales to be allocated")
+    if emit_mxfp8_dense and a_scales_mma is None:
+        raise ValueError("emit_mxfp8_dense=True requires a_scales_mma to be allocated")
+    values_bytes = int(residual.shape[0]) * hidden
+    if (
+        a_values.device != residual.device
+        or not a_values.is_contiguous()
+        or a_values.nbytes < values_bytes
+    ):
+        raise ValueError(
+            f"a_values requires {values_bytes} contiguous bytes on {residual.device}"
+        )
+    if emit_scale_rows and (
+        a_scales.device != residual.device
+        or not a_scales.is_contiguous()
+        or a_scales.nbytes < values_bytes // 32
+    ):
+        raise ValueError(
+            f"a_scales requires {values_bytes // 32} contiguous bytes on {residual.device}"
+        )
+    if emit_mxfp8_dense:
+        # The tail fill writes the entire last 128-row tile, not only live rows.
+        m_tiles = (int(residual.shape[0]) + 127) // 128
+        k_tiles = (hidden + 127) // 128
+        required = m_tiles * k_tiles * 512
+        if (
+            a_scales_mma.device != residual.device
+            or a_scales_mma.nbytes < required
+            or a_scales_mma.data_ptr() % 16
+            or not (
+                a_scales_mma.is_contiguous()
+                or (
+                    a_scales_mma.shape == (32, 4, m_tiles, 4, k_tiles, 1)
+                    and a_scales_mma.stride()
+                    == (16, 4, k_tiles * 512, 1, 512, required)
+                )
+            )
+        ):
+            raise ValueError(
+                f"a_scales_mma requires at least {required} aligned bytes of dense MMA storage on {residual.device}"
+            )
+
+
+class ClusterMhcPostYNorm(_ClusterMxfp8):
     """SM120 cluster-parallel post-update + lagged contraction + RMSNorm [+ bit-exact MXFP8].
 
     Grid is ``(cluster_size, tokens, 1)`` with hardware cluster ``(cluster_size, 1, 1)``.
@@ -569,6 +732,8 @@ class ClusterMhcPostYNorm:
         emit_scale_rows: bool | None = None,
         use_pdl: bool = True,
         early_pdl: bool = True,
+        *,
+        packed_stores: bool = False,
     ):
         self.hidden = int(hidden)
         self.pre_only = bool(pre_only)
@@ -595,18 +760,12 @@ class ClusterMhcPostYNorm:
             raise ValueError(
                 f"ClusterMhcPostYNorm requires threads <= 1024, got {self.threads}"
             )
-        self.emit_mxfp8_dense = bool(emit_mxfp8_dense)
-        self.emit_mxfp8 = bool(emit_mxfp8) or self.emit_mxfp8_dense
-        self.emit_scale_rows = (
-            (not self.emit_mxfp8_dense)
-            if emit_scale_rows is None
-            else bool(emit_scale_rows)
+        self._init_mxfp8(
+            emit_mxfp8, emit_mxfp8_dense, min_amax, emit_scale_rows, packed_stores
         )
-        self.min_amax = float(min_amax)
+        self.vector_values = True
         self.use_pdl = bool(use_pdl)
         self.early_pdl = bool(early_pdl)
-        self.groups_k = self.hidden // 32
-        self.mma_tile_m_stride = ((self.groups_k + 3) // 4) * 512
 
     @cute.jit
     def __call__(
@@ -962,53 +1121,28 @@ class ClusterMhcPostYNorm:
                     max_abs = fmax_f32(max_abs, fabs_f32(vals_f[e]))
 
         if const_expr(self.emit_mxfp8):
-            # Uniform across all 32 lanes in every warp (zero warp divergence!)
-            max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=1))
-            max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2))
-            if active:
-                if const_expr(self.min_amax > 0.0):
-                    max_abs = fmax_f32(max_abs, Float32(self.min_amax))
-                _, scale_byte = pow2_ceil_ue8m0(
-                    max_abs * Float32(1.0 / FLOAT8_E4M3_MAX)
-                )
-                if max_abs == Float32(0.0):
-                    scale_byte = Uint32(127)
-                inv_sc = ue8m0_to_output_scale(scale_byte)
-                word_base = Int64(row) * Int64(self.hidden // 4) + Int64(pack * 2)
-                w_lo = cvt_f32x4_to_e4m3x4(
-                    vals_f[0] * inv_sc,
-                    vals_f[1] * inv_sc,
-                    vals_f[2] * inv_sc,
-                    vals_f[3] * inv_sc,
-                )
-                w_hi = cvt_f32x4_to_e4m3x4(
-                    vals_f[4] * inv_sc,
-                    vals_f[5] * inv_sc,
-                    vals_f[6] * inv_sc,
-                    vals_f[7] * inv_sc,
-                )
-                st_global_v2_u32(get_ptr_as_int64(a_values_u32, word_base), w_lo, w_hi)
-                if (lane & Int32(3)) == Int32(0):
-                    group = pack >> Int32(2)
-                    scale_u8 = scale_byte.to(Uint8)
-                    if const_expr(self.emit_scale_rows):
-                        a_scales[Int64(row) * Int64(self.groups_k) + Int64(group)] = (
-                            scale_u8
-                        )
-                    if const_expr(self.emit_mxfp8_dense):
-                        mma_r32 = row % Int32(32)
-                        mma_r4 = (row // Int32(32)) % Int32(4)
-                        mma_tm = row // Int32(128)
-                        mma_k4 = group % Int32(4)
-                        mma_tk = group // Int32(4)
-                        scale_mma_offset = (
-                            mma_r32 * Int32(16)
-                            + mma_r4 * Int32(4)
-                            + mma_tm * Int32(self.mma_tile_m_stride)
-                            + mma_k4
-                            + mma_tk * Int32(512)
-                        )
-                        a_scales_mma[Int64(scale_mma_offset)] = scale_u8
+            self._store_mxfp8(
+                vals_f,
+                max_abs,
+                active,
+                lane,
+                row,
+                pack,
+                a_values_u32,
+                a_scales,
+                a_scales_mma,
+            )
+        if const_expr(self.emit_mxfp8_dense):
+            gdim_x, gdim_y, _ = cute.arch.grid_dim()
+            _fill_scale_mma_mtail_127(
+                a_scales_mma,
+                Int32(gdim_y),
+                Int32(self.k_tiles),
+                Int32(row * gdim_x + c_rank),
+                Int32(gdim_x * gdim_y),
+                Int32(tid),
+                Int32(self.threads),
+            )
 
         if const_expr(self.cluster_size > 1):
             # Hold shared memory until every CTA in the cluster has read cta_sq
@@ -2300,6 +2434,7 @@ def _compile_cluster_post_y_norm(
         (not emit_mxfp8_dense) if emit_scale_rows is None else bool(emit_scale_rows)
     )
     min_amax = float(min_amax)
+    packed_stores = emit_mxfp8 and get_sm_version(ordinal) == 120
     use_pdl = bool(use_pdl)
     early_pdl = bool(early_pdl)
     norm_cute_dt = BFloat16 if norm_is_bf16 else Float32
@@ -2333,6 +2468,7 @@ def _compile_cluster_post_y_norm(
                 emit_mxfp8_dense=emit_mxfp8_dense,
                 min_amax=min_amax,
                 emit_scale_rows=emit_scale_rows_resolved,
+                packed_stores=packed_stores,
                 use_pdl=use_pdl,
                 early_pdl=early_pdl,
             )
@@ -2346,6 +2482,7 @@ def _compile_cluster_post_y_norm(
                 emit_mxfp8_dense,
                 min_amax,
                 emit_scale_rows_resolved,
+                packed_stores,
                 use_pdl,
                 early_pdl,
             )
@@ -2355,7 +2492,7 @@ def _compile_cluster_post_y_norm(
                 Int32(1),
                 current_cuda_stream(),
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_post_y_norm", 7, key
+                    "norm.mhc.cluster_post_y_norm", 8, key
                 ),
             )
     fixed_raw = (
@@ -2393,17 +2530,19 @@ def _compile_cluster_post_y_norm(
         x_t = residual if pre_only else x
         pp_t = incoming if pre_only else prev_post
         pc_t = incoming if pre_only else prev_comb
-        if emit_mxfp8 and a_values is None:
-            raise ValueError("emit_mxfp8=True requires a_values to be allocated")
-        if emit_mxfp8 and emit_scale_rows_resolved and a_scales is None:
-            raise ValueError("emit_scale_rows=True requires a_scales to be allocated")
-        if emit_mxfp8_dense and a_scales_mma is None:
-            raise ValueError(
-                "emit_mxfp8_dense=True requires a_scales_mma to be allocated"
+        if emit_mxfp8:
+            _check_mxfp8_outputs(
+                residual,
+                hidden,
+                a_values,
+                a_scales,
+                a_scales_mma,
+                emit_scale_rows_resolved,
+                emit_mxfp8_dense,
             )
-        av_t = a_values if (emit_mxfp8 and a_values is not None) else y
-        as_t = a_scales if (emit_mxfp8 and a_scales is not None) else y
-        am_t = a_scales_mma if (emit_mxfp8_dense and a_scales_mma is not None) else as_t
+        av_t = a_values if emit_mxfp8 else y
+        as_t = a_scales if emit_mxfp8 and emit_scale_rows_resolved else y
+        am_t = a_scales_mma if emit_mxfp8_dense else as_t
         stream_int = stream.cuda_stream if hasattr(stream, "cuda_stream") else stream
         run_compiled(
             raw,
@@ -2473,6 +2612,12 @@ def compile_cluster_post_y_norm(
     use_pdl: bool | None = None,
     early_pdl: bool | None = None,
 ):
+    """Compile lagged mHC and RMSNorm, optionally quantizing the rounded BF16 output.
+
+    Dense MXFP8 output requires caller-owned storage for complete 128-row
+    MMA tiles, including the UE8M0 127 padding in the last tile. See
+    ``compile_cluster_allreduce_post_y_norm`` for the shared output contract.
+    """
     resolved_pdl = (
         sm120_consumer_pdl_enabled(ordinal, env_var="B12X_MHC_SPLIT_PDL")
         if use_pdl is None
@@ -3183,7 +3328,7 @@ def _encode_bf16_sentinel_word(value: Uint32) -> Uint32:
     )
 
 
-class ClusterMhcAllReducePostYNorm:
+class ClusterMhcAllReducePostYNorm(_ClusterMxfp8):
     """Fused 1-hop Lamport-sentinel PCIe AllReduce + ``ClusterMhcPostYNorm``.
 
     Eliminates the standalone AllReduce kernel launch and intermediate ``[M, H]`` BF16
@@ -3216,6 +3361,11 @@ class ClusterMhcAllReducePostYNorm:
         early_release_dependents: bool = False,
         use_pdl: bool = True,
         transport: str = "oneshot",
+        *,
+        emit_mxfp8_dense: bool = False,
+        min_amax: float = 0.0,
+        emit_scale_rows: bool | None = None,
+        packed_stores: bool = False,
     ):
         self.hidden = int(hidden)
         self.world_size = int(world_size)
@@ -3254,7 +3404,10 @@ class ClusterMhcAllReducePostYNorm:
             raise ValueError(
                 f"ClusterMhcAllReducePostYNorm requires threads <= 1024, got {self.threads}"
             )
-        self.emit_mxfp8 = bool(emit_mxfp8)
+        self._init_mxfp8(
+            emit_mxfp8, emit_mxfp8_dense, min_amax, emit_scale_rows, packed_stores
+        )
+        self.vector_values = packed_stores
         self.has_addend = bool(has_addend)
         self.device_slot_selection = bool(device_slot_selection)
         self.slot_bias = int(slot_bias) & 1 if self.device_slot_selection else 0
@@ -3282,7 +3435,13 @@ class ClusterMhcAllReducePostYNorm:
         payload_ready_region_packs: Int64,
         tokens: Int32,
         stream: cuda.CUstream,
+        a_scales_mma_ptr: cute.Pointer | None = None,
     ):
+        a_scales_mma = None
+        if const_expr(self.emit_mxfp8_dense):
+            a_scales_mma = cute.make_tensor(
+                a_scales_mma_ptr, cute.make_layout((Int64(1) << Int64(30),))
+            )
         launch_call = self.kernel(
             peer_ptrs,
             signal_ptrs,
@@ -3303,6 +3462,7 @@ class ClusterMhcAllReducePostYNorm:
             shard_packs,
             payload_ready_region_packs,
             tokens,
+            a_scales_mma,
         )
         if const_expr(self.cluster_size > 1):
             launch_call.launch(
@@ -3341,6 +3501,7 @@ class ClusterMhcAllReducePostYNorm:
         shard_packs: Int64,
         payload_ready_region_packs: Int64,
         tokens: Int32,
+        a_scales_mma: cute.Tensor | None = None,
     ):
         c_rank, by, _ = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
@@ -3408,6 +3569,7 @@ class ClusterMhcAllReducePostYNorm:
                     y_ptr,
                     a_values_u32,
                     a_scales,
+                    a_scales_mma,
                     shard_packs,
                     payload_ready_region_packs,
                 )
@@ -3436,8 +3598,21 @@ class ClusterMhcAllReducePostYNorm:
                 y_ptr,
                 a_values_u32,
                 a_scales,
+                a_scales_mma,
                 shard_packs,
                 payload_ready_region_packs,
+            )
+
+        if const_expr(self.emit_mxfp8_dense):
+            # The grid is capped at 128 rows, but the final tile follows logical M.
+            _fill_scale_mma_mtail_127(
+                a_scales_mma,
+                tokens,
+                Int32(self.k_tiles),
+                Int32(by * gdim_x + c_rank),
+                Int32(gdim_x * gdim_y),
+                Int32(tid),
+                Int32(self.threads),
             )
 
         if const_expr(self.cluster_size > 1):
@@ -3477,6 +3652,7 @@ class ClusterMhcAllReducePostYNorm:
         y_ptr: cute.Pointer,
         a_values_u32: cute.Tensor,
         a_scales: cute.Tensor,
+        a_scales_mma: cute.Tensor | None,
         shard_packs: Int64,
         payload_ready_region_packs: Int64,
     ):
@@ -3885,32 +4061,17 @@ class ClusterMhcAllReducePostYNorm:
                     max_abs = fmax_f32(max_abs, fabs_f32(vals_f[e]))
 
         if const_expr(self.emit_mxfp8):
-            max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=1))
-            max_abs = fmax_f32(max_abs, cute.arch.shuffle_sync_bfly(max_abs, offset=2))
-            if active:
-                _, scale_byte = pow2_ceil_ue8m0(
-                    max_abs * Float32(1.0 / FLOAT8_E4M3_MAX)
-                )
-                if max_abs == Float32(0.0):
-                    scale_byte = Uint32(127)
-                inv_sc = ue8m0_to_output_scale(scale_byte)
-                word_base = Int64(row) * Int64(self.hidden // 4) + Int64(pack * 2)
-                a_values_u32[word_base] = cvt_f32x4_to_e4m3x4(
-                    vals_f[0] * inv_sc,
-                    vals_f[1] * inv_sc,
-                    vals_f[2] * inv_sc,
-                    vals_f[3] * inv_sc,
-                )
-                a_values_u32[word_base + Int64(1)] = cvt_f32x4_to_e4m3x4(
-                    vals_f[4] * inv_sc,
-                    vals_f[5] * inv_sc,
-                    vals_f[6] * inv_sc,
-                    vals_f[7] * inv_sc,
-                )
-                if (lane & Int32(3)) == Int32(0):
-                    a_scales[
-                        Int64(row) * Int64(self.hidden // 32) + Int64(pack >> Int32(2))
-                    ] = scale_byte.to(Uint8)
+            self._store_mxfp8(
+                vals_f,
+                max_abs,
+                active,
+                lane,
+                row,
+                pack,
+                a_values_u32,
+                a_scales,
+                a_scales_mma,
+            )
 
 
 @program_cache
@@ -3931,13 +4092,32 @@ def compile_cluster_allreduce_post_y_norm(
     early_release_dependents: bool = False,
     use_pdl: bool = True,
     transport: str = "auto",
+    emit_mxfp8_dense: bool = False,
+    min_amax: float = 0.0,
+    emit_scale_rows: bool | None = None,
 ):
+    """Compile fused AllReduce, lagged mHC and RMSNorm with optional MXFP8 output.
+
+    ``emit_mxfp8`` writes E4M3 values and compact K32 scales. As in
+    ``compile_cluster_post_y_norm``, ``emit_mxfp8_dense=True`` implies values
+    and writes dense MMA scales instead of compact scales. Set
+    ``emit_scale_rows=True`` for both. Provide disjoint 16-byte aligned buffers:
+    ``a_values`` [M,H], ``a_scales`` [M,H/32] and, for dense output,
+    ``a_scales_mma`` with ceil(M/128) * ceil(H/128) * 512 bytes. The final
+    tile's unused rows receive UE8M0 127. ``min_amax`` floors each block maximum.
+    """
     hidden = int(hidden)
     world_size = int(world_size)
     rank = int(rank)
     norm_eps = float(norm_eps)
     norm_is_bf16 = norm_dtype == torch.bfloat16
-    emit_mxfp8 = bool(emit_mxfp8)
+    emit_mxfp8_dense = bool(emit_mxfp8_dense)
+    emit_mxfp8 = bool(emit_mxfp8) or emit_mxfp8_dense
+    emit_scale_rows_resolved = (
+        not emit_mxfp8_dense if emit_scale_rows is None else bool(emit_scale_rows)
+    )
+    min_amax = float(min_amax)
+    packed_stores = emit_mxfp8 and get_sm_version(ordinal) == 120
     has_addend = bool(has_addend)
     device_slot_selection = bool(device_slot_selection)
     slot_bias = int(slot_bias) & 1 if device_slot_selection else 0
@@ -3996,6 +4176,12 @@ def compile_cluster_allreduce_post_y_norm(
         make_ptr(Uint32, 16, cute.AddressSpace.gmem, assumed_align=16),
         make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),
     )
+    # Append the optional operand so existing row-only launch ABIs stay intact.
+    mma_arg = (
+        (make_ptr(Uint8, 16, cute.AddressSpace.gmem, assumed_align=16),)
+        if emit_mxfp8_dense
+        else ()
+    )
     compiled_by_spec: dict[tuple[int, str], object] = {}
     max_resident_rows_by_spec: dict[tuple[int, str], int | None] = {}
     with torch.cuda.device(ordinal):
@@ -4008,6 +4194,10 @@ def compile_cluster_allreduce_post_y_norm(
                 norm_is_bf16,
                 cluster_size=cs,
                 emit_mxfp8=emit_mxfp8,
+                emit_mxfp8_dense=emit_mxfp8_dense,
+                min_amax=min_amax,
+                emit_scale_rows=emit_scale_rows_resolved,
+                packed_stores=packed_stores,
                 has_addend=has_addend,
                 device_slot_selection=device_slot_selection,
                 slot_bias=slot_bias,
@@ -4024,6 +4214,10 @@ def compile_cluster_allreduce_post_y_norm(
                 "bf16" if norm_is_bf16 else "fp32",
                 cs,
                 emit_mxfp8,
+                emit_mxfp8_dense,
+                min_amax,
+                emit_scale_rows_resolved,
+                packed_stores,
                 has_addend,
                 device_slot_selection,
                 slot_bias,
@@ -4039,8 +4233,9 @@ def compile_cluster_allreduce_post_y_norm(
                 Int64(0),
                 Int32(1),
                 current_cuda_stream(),
+                *mma_arg,
                 compile_spec=KernelCompileSpec.from_key(
-                    "norm.mhc.cluster_allreduce_post_y_norm", 9, key
+                    "norm.mhc.cluster_allreduce_post_y_norm", 10, key
                 ),
             )
             compiled_by_spec[(cs, resolved_t)] = compiled
@@ -4079,6 +4274,7 @@ def compile_cluster_allreduce_post_y_norm(
         a_scales=None,
         stream=None,
         available_sms: int | None = None,
+        a_scales_mma=None,
     ):
         tokens = int(residual.shape[0])
         if tokens == 0:
@@ -4096,6 +4292,16 @@ def compile_cluster_allreduce_post_y_norm(
         elif input_addend is not None:
             raise ValueError(
                 "ClusterMhcAllReducePostYNorm compiled with has_addend=False does not accept input_addend"
+            )
+        if emit_mxfp8:
+            _check_mxfp8_outputs(
+                residual,
+                hidden,
+                a_values,
+                a_scales,
+                a_scales_mma,
+                emit_scale_rows_resolved,
+                emit_mxfp8_dense,
             )
         if int(shard_packs) < tokens * (hidden // 8):
             raise ValueError(
@@ -4141,8 +4347,20 @@ def compile_cluster_allreduce_post_y_norm(
                 f"exceeds resident cluster capacity ({max_resident} rows)"
             )
         add_t = input_addend if has_addend else x
-        av_t = a_values if (emit_mxfp8 and a_values is not None) else y
-        as_t = a_scales if (emit_mxfp8 and a_scales is not None) else y
+        av_t = a_values if emit_mxfp8 else y
+        as_t = a_scales if emit_mxfp8 and emit_scale_rows_resolved else y
+        mma_arg = (
+            (
+                make_ptr(
+                    Uint8,
+                    a_scales_mma.data_ptr(),
+                    cute.AddressSpace.gmem,
+                    assumed_align=16,
+                ),
+            )
+            if emit_mxfp8_dense
+            else ()
+        )
         sig_addr = (
             int(signal_table_address)
             if device_slot_selection
@@ -4215,6 +4433,7 @@ def compile_cluster_allreduce_post_y_norm(
                 Int64(int(payload_ready_region_packs)),
                 Int32(tokens),
                 launch_stream,
+                *mma_arg,
             ),
         )
 
@@ -4228,6 +4447,7 @@ __all__ = [
     "CLUSTER_AR_MHC_ONESHOT_MAX_TOKENS",
     "CLUSTER_AR_MHC_WORLD_SIZES",
     "ClusterMhcAllReducePostYNorm",
+    "MHC_CLUSTER_AR_SUPPORTS_MXFP8_DENSE",
     "MHC_SPLIT_LAGGED_SUPPORTS_FUSED_M18",
     "ReadOnlyFnFusedM18",
     "ReadOnlyFnPartial",

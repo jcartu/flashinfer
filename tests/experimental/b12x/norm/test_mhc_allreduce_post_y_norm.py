@@ -904,6 +904,88 @@ def test_safe_cluster_allreduce_size_clamp():
             _safe_cluster_allreduce_size(4, bad_cs, 188)
 
 
+@pytest.mark.parametrize(
+    "tokens,hidden,emit_rows,min_amax",
+    [
+        (1, 5120, None, 0.0),
+        (4, 7168, True, 1e-4),
+        (128, 4096, False, 0.0),
+        (129, 5120, True, 0.0),
+    ],
+)
+def test_cluster_dense_mxfp8_matches_row_quantizer(tokens, hidden, emit_rows, min_amax):
+    """Compare active bytes and poisoned MMA padding on both post-update paths."""
+    _sm120_required()
+    device = torch.device("cuda", torch.cuda.current_device())
+    world_size = 4
+    if not supports_cluster_allreduce_post_y_norm(
+        device, tokens, hidden, torch.bfloat16, world_size
+    ):
+        pytest.skip("insufficient SMs for full-grid Lamport co-residency")
+    xs, _, residual, post, comb, incoming, weight = _make_mhc_tensors(
+        tokens, hidden, world_size, torch.bfloat16, device, seed=42
+    )
+    weight[:32].zero_()
+    out = torch.empty_like(residual)
+    y = torch.empty_like(xs[0])
+    values = torch.empty_like(y, dtype=torch.uint8)
+    scales = torch.empty((tokens, hidden // 32), device=device, dtype=torch.uint8)
+    size = ((tokens + 127) // 128) * (hidden // 128) * 512
+    mma = torch.empty(size + 16, device=device, dtype=torch.uint8)
+    ref_values, ref_scales = torch.empty_like(values), torch.empty_like(scales)
+    ref_mma = torch.empty_like(mma[:size])
+    opts = dict(emit_mxfp8_dense=True, emit_scale_rows=emit_rows, min_amax=min_amax)
+    local = compile_cluster_post_y_norm(
+        device.index,
+        hidden,
+        False,
+        1e-20,
+        weight.dtype,
+        cluster_size=split_lagged_cluster_size(tokens),
+        **opts,
+    )
+    fused = compile_cluster_allreduce_post_y_norm(
+        device.index, hidden, world_size, 0, 1e-20, weight.dtype, **opts
+    )
+    load_programs(local)
+    load_programs(fused)
+    packs = tokens * (hidden // 8)
+    ring = _SimulatedLamportRing(
+        world_size=world_size, shard_packs=packs, region_packs=64, device=device
+    )
+    if cluster_allreduce_transport(tokens, world_size) == "rsag":
+        ring.populate_rsag_remote_peers(slot=0, target_rank=0, peer_xs=xs)
+    else:
+        ring.populate_remote_peers(slot=0, target_rank=0, peer_xs=xs)
+    inputs = (xs[0], residual, post, comb, incoming, weight, out, y)
+    for runner, args, kwargs in (
+        (local, inputs, {}),
+        (
+            fused,
+            (ring.peer_table_address, ring.signal_table_address, *inputs),
+            dict(shard_packs=packs, payload_ready_region_packs=64),
+        ),
+    ):
+        mma.fill_(19)
+        values.fill_(19)
+        scales.fill_(19)
+        runner(
+            *args,
+            **kwargs,
+            a_values=values,
+            a_scales=scales if emit_rows else None,
+            a_scales_mma=mma[:size],
+        )
+        quantize_mxfp8_rows_cute(
+            y, ref_values, ref_scales, ref_mma, expected_m=tokens, min_amax=min_amax
+        )
+        assert torch.equal(values, ref_values)
+        if emit_rows:
+            assert torch.equal(scales, ref_scales)
+        assert torch.equal(mma[:size], ref_mma)
+        assert torch.all(mma[size:] == 19)
+
+
 class _StubCompiled:
     def __init__(self, cs: int, transport: str):
         self.cluster_size = cs
@@ -921,6 +1003,68 @@ def _make_cpu_call_args(tokens: int, hidden: int = 5120):
     out = torch.empty_like(residual)
     y = torch.empty_like(x)
     return (x, residual, prev_post, prev_comb, incoming, norm_weight, out, y)
+
+
+def test_cluster_dense_mxfp8_rejects_missing_or_short_outputs(monkeypatch):
+    """Reject missing payloads and truncated final MMA tiles before launch."""
+    monkeypatch.setattr(torch.cuda, "device", lambda _ord: contextlib.nullcontext())
+    monkeypatch.setattr(_split_lagged_mod, "current_cuda_stream", lambda: None)
+    monkeypatch.setattr(
+        _split_lagged_mod,
+        "b12x_compile",
+        lambda k, *args, **kw: _StubCompiled(k.cluster_size, "oneshot"),
+    )
+    tokens, hidden = 129, 4096
+    inputs = _make_cpu_call_args(tokens, hidden)
+    values = torch.empty(tokens, hidden, dtype=torch.uint8)
+    scales = torch.empty(tokens, hidden // 32, dtype=torch.uint8)
+    mma = torch.empty(2 * (hidden // 128) * 512 + 16, dtype=torch.uint8)
+    for compile_fn, params, prefix, kwargs in (
+        (compile_cluster_post_y_norm, (False,), (), {}),
+        (
+            compile_cluster_allreduce_post_y_norm,
+            (4, 0),
+            (16, 32),
+            dict(shard_packs=tokens * (hidden // 8)),
+        ),
+    ):
+        compile_fn.cache_clear()
+        try:
+            run = compile_fn(
+                0,
+                hidden,
+                *params,
+                1e-20,
+                torch.bfloat16,
+                cluster_size=1,
+                emit_mxfp8_dense=True,
+                emit_scale_rows=True,
+                use_pdl=False,
+            )
+            with pytest.raises(ValueError, match="a_values"):
+                run(*prefix, *inputs, **kwargs)
+            with pytest.raises(ValueError, match="a_scales to be allocated"):
+                run(*prefix, *inputs, **kwargs, a_values=values)
+            with pytest.raises(ValueError, match="a_scales_mma to be allocated"):
+                run(*prefix, *inputs, **kwargs, a_values=values, a_scales=scales)
+            for av, sf, am, error in (
+                (values[:-1], scales, mma, "a_values requires"),
+                (values, scales[:-1], mma, "a_scales requires"),
+                (values, scales, mma[:-17], "32768"),
+                (values, scales, mma[1:], "aligned"),
+                (values, scales, mma.expand(2, -1), "dense MMA storage"),
+            ):
+                with pytest.raises(ValueError, match=error):
+                    run(
+                        *prefix,
+                        *inputs,
+                        **kwargs,
+                        a_values=av,
+                        a_scales=sf,
+                        a_scales_mma=am,
+                    )
+        finally:
+            compile_fn.cache_clear()
 
 
 def test_compile_cluster_allreduce_post_y_norm_clamps_oversubscribed_caller(
