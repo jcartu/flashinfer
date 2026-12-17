@@ -58,6 +58,47 @@ def _compiled_fc1_shape(
     )
 
 
+def test_m128_strip_schedules_have_distinct_compile_identities(monkeypatch):
+    from itertools import product
+
+    schedules = {}
+
+    def capture(launch, *args, compile_spec, **kwargs):
+        kernel = launch._kernel
+        schedule = (
+            kernel.materialized_phase1_kernel.p1_group_n,
+            kernel.materialized_phase2_kernel.p2_group_n,
+        )
+        schedules[compile_spec.hash_key] = schedule
+        raise _Compiled
+
+    monkeypatch.setattr(_impl, "b12x_compile", capture)
+    monkeypatch.setattr(
+        _impl, "current_cuda_stream", _impl.cute.runtime.make_fake_stream
+    )
+    monkeypatch.setattr(_impl, "_DYNAMIC_KERNEL_CACHE", {})
+    for p1, p2 in product((None, 9), (None, 4, 10, 20)):
+        with pytest.raises(_Compiled):
+            _impl._get_dynamic_kernel(
+                384,
+                4096,
+                5120,
+                768,
+                6,
+                24576,
+                topk_ids_dtype=torch.int32,
+                fast_math=True,
+                mac_override=170,
+                quant_mode="w4a8_mx",
+                w4a8_repacked=True,
+                share_input_across_experts=True,
+                planned_tile_m=128,
+                w4a8_p1_group_n=p1,
+                w4a8_p2_group_n=p2,
+            )
+    assert set(schedules.values()) == set(product((12, 9), (8, 4, 10, 20)))
+
+
 @pytest.mark.parametrize("n,rows", [(320, 768), (384, 768), (1024, 2048)])
 def test_w4a8_nvfp4_fc1_covers_padded_gate_and_up_halves(monkeypatch, n, rows):
     assert _compiled_fc1_shape(monkeypatch, "w4a8_nvfp4", n)[0] == rows

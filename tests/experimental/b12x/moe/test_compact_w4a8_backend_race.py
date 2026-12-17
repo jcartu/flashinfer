@@ -75,8 +75,53 @@ def test_capped_micro_survives_past_the_uncapped_grid_limit(device, effort, toke
         for _, config in TUNING.eligible_plan(_query(tokens, effort), device).candidates
     ]
     micro = [config for config in configs if config.backend == "micro"]
-    assert micro
-    assert all(config.max_active_clusters is not None for config in micro)
+    if device == RTX and effort == "default":
+        assert {config.backend for config in configs} == {"dynamic"}
+    else:
+        assert micro
+        assert all(config.max_active_clusters is not None for config in micro)
+
+
+@pytest.mark.parametrize(
+    "tokens,expected",
+    [
+        (1, (64, 1, 1)),
+        (4, (64, 1, 1)),
+        (8, (64, 1, 1)),
+        (9, (128, 2, 2)),
+        (16, (128, 2, 2)),
+        (64, (128, 2, 2)),
+    ],
+)
+def test_sm120_compact_micro_fc1_default_and_race(tokens, expected):
+    device = DeviceIdentity("nvidia", (12, 0), 170, "RTX 5090")
+
+    def geometry(config):
+        return (
+            config.micro_fc1_tile_n,
+            config.micro_fc1_max_copy_groups,
+            config.micro_fc1_pipeline_stages,
+        )
+
+    untuned = _query(tokens, "off")
+    default = TUNING.configure(untuned, device=device, search=False).default
+    assert default.backend == "micro"
+    assert geometry(default) == expected
+
+    plan = TUNING.eligible_plan(_query(tokens), device)
+    assert {(64, 1, 1), (128, 2, 2)} <= {
+        geometry(config) for _, config in plan.candidates if config.backend == "micro"
+    }
+
+
+def test_sm120_compact_micro_pruning_only_changes_default_effort():
+    for tokens in (192, 193):
+        default = _choices(RTX, tokens)
+        audit = _choices(RTX, tokens, effort="audit")
+        assert default <= audit
+        assert ("micro", False) in audit
+        assert (("micro", False) in default) == (tokens == 192)
+        assert ("micro", False) in _choices(GB10, tokens)
 
 
 def test_off_effort_keeps_expansion():

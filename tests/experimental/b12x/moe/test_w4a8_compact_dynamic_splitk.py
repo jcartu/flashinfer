@@ -10,6 +10,7 @@ from b12x.moe._shared.kernels.w4a8_compact_activation import (
     W4A8CompactMicroActivationKernel,
 )
 from b12x.moe._shared.kernels.w4a8_compact_micro import (
+    _DirectW4A8CompactLaunch,
     _coalesced_eligible,
     _layout,
     _split_k_buffer_sizes,
@@ -118,6 +119,35 @@ def test_coalesced_eligible_and_splitk_layout_contracts():
             max_split_slots=256,
             max_split_base_tasks=128,
         )
+
+
+@pytest.mark.parametrize(
+    "arch,sms,tile_n,stages,limit",
+    [(120, 170, 64, 1, 255), (120, 170, 128, 2, 85), (121, 48, 64, 1, 48)],
+)
+def test_compact_fc1_split_window_fits_workspace(arch, sms, tile_n, stages, limit):
+    launch = _DirectW4A8CompactLaunch(
+        max_tokens=16,
+        num_topk=6,
+        k=5120,
+        n=576,
+        experts=384,
+        input_scale_count=384,
+        down_scale_count=384,
+        swiglu_limit=None,
+        fast_math=True,
+        fc1_tile_n=tile_n,
+        fc1_pipeline_stages=stages,
+        fc1_max_copy_groups=stages,
+        sm_count=sms,
+        sm_version=arch,
+    )
+    fc1 = launch.projection
+    assert fc1.split_k_max_base_tasks == limit
+    assert 2 in fc1.valid_splits
+    assert 2 * limit <= fc1.max_split_grid
+    assert 2 * limit * fc1.split_slot_floats <= launch.split_k_partials_floats
+    assert limit <= launch.split_k_arrive_len
 
 
 @pytest.fixture(scope="module")

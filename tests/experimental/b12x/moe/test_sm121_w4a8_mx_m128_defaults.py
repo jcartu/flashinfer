@@ -454,7 +454,7 @@ def test_sm121_compact_n64_csf_inline_and_autotuner_cta_budget_preserved(
 
 
 @pytest.mark.parametrize("device", [_SM120, _SM103, None])
-def test_non_sm121_and_deviceless_defaults_are_invariant(
+def test_sm120_compact_promotion_preserves_other_device_defaults(
     monkeypatch: pytest.MonkeyPatch,
     device: DeviceIdentity | None,
 ) -> None:
@@ -473,7 +473,7 @@ def test_non_sm121_and_deviceless_defaults_are_invariant(
     )
     assert _heuristic_moe_decode_config(q_dense, device).dynamic_tile_m == 64
 
-    # Compact-N64 BF16 prefill stays M16 on SM120, SM103, and device=None.
+    # Only SM120 promotes these compact shards on the devices under test.
     q_n64_bf16 = _make_query(
         num_experts=128,
         hidden_size=4096,
@@ -482,9 +482,9 @@ def test_non_sm121_and_deviceless_defaults_are_invariant(
         num_tokens=1024,
         prequantized_input=False,
     )
-    assert _heuristic_moe_decode_config(q_n64_bf16, device).dynamic_tile_m == 16
+    bf16 = _heuristic_moe_decode_config(q_n64_bf16, device)
+    assert bf16.dynamic_tile_m == (128 if device == _SM120 else 16)
 
-    # Compact-N64 prequantized at r/e=32 (<48) stays M64 on SM120, SM103, and device=None.
     q_n64_pq = _make_query(
         num_experts=384,
         hidden_size=5120,
@@ -493,7 +493,8 @@ def test_non_sm121_and_deviceless_defaults_are_invariant(
         num_tokens=2048,
         prequantized_input=True,
     )
-    assert _heuristic_moe_decode_config(q_n64_pq, device).dynamic_tile_m == 64
+    prequant = _heuristic_moe_decode_config(q_n64_pq, device)
+    assert prequant.dynamic_tile_m == (128 if device == _SM120 else 64)
 
 
 @pytest.mark.parametrize(

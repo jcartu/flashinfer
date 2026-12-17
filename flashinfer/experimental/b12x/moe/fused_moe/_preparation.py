@@ -1256,7 +1256,23 @@ def _dynamic_program_arguments(plan, caps) -> dict[str, object]:
         "csf_inline_phase2": csf_inline_phase2,
         "split_phase_pdl": split_phase_pdl,
         "packed_m32": packed_m32,
+        "w4a8_p1_group_n": plan.decode_config.w4a8_p1_group_n,
+        "w4a8_p2_group_n": plan.decode_config.w4a8_p2_group_n,
     }
+
+
+def _w4a8_dynamic_options(dynamic, caps, weight_pack):
+    options = {}
+    for key in ("split_phase_pdl", "packed_m32", "w4a8_p1_group_n", "w4a8_p2_group_n"):
+        if dynamic.get(key):
+            options[key] = dynamic[key]
+    if (
+        weight_pack != W4A8_DEFAULT_WEIGHT_PACK
+        and dynamic["w4a8_repacked"]
+        and not (caps.weight_plan.trellis_bits or 0)
+    ):
+        options["w4a8_weight_pack"] = weight_pack
+    return options
 
 
 def _dynamic_plan_materializes_intermediate(plan, caps, dynamic) -> bool:
@@ -1640,17 +1656,7 @@ def _program_carriers(
             # The A operands come from the fused boundary, not from the
             # kernel its run launches.
             trellis_options["trellis_pre_quantized_a"] = True
-        w4a8_dynamic_options = {}
-        if dynamic.get("split_phase_pdl", False):
-            w4a8_dynamic_options["split_phase_pdl"] = True
-        if dynamic.get("packed_m32", False):
-            w4a8_dynamic_options["packed_m32"] = True
-        if (
-            w4a8_weight_pack != W4A8_DEFAULT_WEIGHT_PACK
-            and dynamic["w4a8_repacked"]
-            and not (caps.weight_plan.trellis_bits or 0)
-        ):
-            w4a8_dynamic_options["w4a8_weight_pack"] = w4a8_weight_pack
+        w4a8_dynamic_options = _w4a8_dynamic_options(dynamic, caps, w4a8_weight_pack)
         for dtype in (torch.int32, torch.int64):
             launch, _ = _impl._get_dynamic_kernel(
                 plan.weight_E,
@@ -1952,17 +1958,7 @@ def compile_fused_moe_split_phases(
         trellis_options["trellis_fp32_boundary"] = True
     if trellis_codebook == PROCEDURAL_NPK and _impl._TRELLISMX_PRE_QUANTIZED_A:
         trellis_options["trellis_pre_quantized_a"] = True
-    w4a8_dynamic_options = {}
-    if dynamic.get("split_phase_pdl", False):
-        w4a8_dynamic_options["split_phase_pdl"] = True
-    if dynamic.get("packed_m32", False):
-        w4a8_dynamic_options["packed_m32"] = True
-    if (
-        w4a8_weight_pack != W4A8_DEFAULT_WEIGHT_PACK
-        and dynamic["w4a8_repacked"]
-        and not (caps.weight_plan.trellis_bits or 0)
-    ):
-        w4a8_dynamic_options["w4a8_weight_pack"] = w4a8_weight_pack
+    w4a8_dynamic_options = _w4a8_dynamic_options(dynamic, caps, w4a8_weight_pack)
     launches = []
     with torch.cuda.device(ordinal):
         for split_phase in (1, 2):

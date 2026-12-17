@@ -514,8 +514,15 @@ def supports_prequant_mxfp8(plan, tokens: int) -> bool:
         getattr(variant.config, "backend", None) == "dynamic"
         and getattr(variant.scratch.caps, "prequantized_input", False)
         and getattr(variant.config, "dynamic_route_mode", None) != "direct"
-        and 0 < tokens <= 128
-        and tokens <= int(variant.scratch.caps.max_tokens)
+        and 0 < tokens <= min(512, int(variant.scratch.caps.max_tokens))
+        and (
+            tokens <= 128
+            or (
+                variant.config.dynamic_route_mode == "grouped"
+                and prepared.device.identity is not None
+                and prepared.device.identity.compute_capability == (12, 0)
+            )
+        )
     )
 
 

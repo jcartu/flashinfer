@@ -9,6 +9,7 @@ from b12x.moe import fused_moe
 from b12x.moe.fused_moe._binding_ops import (
     prepared_moe_mxfp8_out,
     prepared_moe_out,
+    supports_prequant_mxfp8,
 )
 from b12x.moe.fused_moe._impl import _heuristic_moe_decode_config
 from b12x.moe.fused_moe._tuning import (
@@ -19,6 +20,33 @@ from b12x.moe.fused_moe._tuning import (
 from b12x.preparation import PreparationSession, PreparedCall
 from b12x.preparation.types import FrozenMapping
 from tests.experimental.b12x.conftest import require_b12x
+
+
+def test_dynamic_prequant_respects_prepared_device_and_capacity():
+    from types import SimpleNamespace
+
+    from b12x.preparation import DeviceIdentity
+    from b12x.preparation.device import DetectedDevice
+
+    caps = SimpleNamespace(prequantized_input=True, max_tokens=640)
+    state = SimpleNamespace(
+        config=MoeDecodeConfig(
+            "dynamic", "triton", None, 128, dynamic_route_mode="grouped"
+        ),
+        scratch=SimpleNamespace(caps=caps),
+    )
+    prepared = SimpleNamespace(state=state)
+    plan = SimpleNamespace(_prepared=prepared)
+    for cc, limit in (((12, 0), 512), ((12, 1), 128)):
+        prepared.device = DetectedDevice(0, DeviceIdentity("nvidia", cc, 170, "test"))
+        assert supports_prequant_mxfp8(plan, limit)
+        assert not supports_prequant_mxfp8(plan, limit + 1)
+    prepared.device = DetectedDevice(0, DeviceIdentity("nvidia", (12, 0), 170, "test"))
+    caps.max_tokens = 129
+    assert supports_prequant_mxfp8(plan, 129)
+    assert not supports_prequant_mxfp8(plan, 130)
+    caps.prequantized_input = False
+    assert not supports_prequant_mxfp8(plan, 129)
 
 
 def test_execution_capacity_and_query_prequantized_input_validation():
@@ -297,6 +325,10 @@ def test_dynamic_w4a8_mx_prequantized_matches_bf16_eager_and_compiled():
     scratch_mx = torch.zeros(
         plan_mx.scratch_specs()[0].nbytes, dtype=torch.uint8, device=device
     )
+
+    if torch.cuda.get_device_capability(device) == (12, 0):
+        assert supports_prequant_mxfp8(plan_mx, M)
+        assert not supports_prequant_mxfp8(plan_bf16, M)
 
     # Validation checks on missing or unexpected a_scales.
     with pytest.raises(ValueError, match="requires a_scales"):

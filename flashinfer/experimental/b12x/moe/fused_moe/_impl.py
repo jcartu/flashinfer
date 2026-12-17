@@ -133,8 +133,12 @@ from ._tuning import (
     MoeDecodeConfig,
     MoeDecodeQuery,
     _NRV2_M1_DIRECT_SHAPES,
+    _W4A8_P1_GROUPS,
+    _W4A8_P2_GROUPS,
+    _compact_n64_external_route_plan_requires_m16,
     _nrv2_staged_prefill_geometry,
     _nrv2_staged_prefill_tokens,
+    _sm120_w4a8_m128_eligible,
 )
 
 logger = logging.getLogger(__name__)
@@ -4832,33 +4836,15 @@ def _heuristic_moe_decode_config(
             and query.controls.get("dynamic_w4a8_share_input") is not False
         )
         if compact_n64_pipeline:
-            # Larger compact launches use the split-materialized M16 kernels
-            # through 128 tokens (including pre-quantized MXFP8 inputs). Wider
-            # pre-quantized prefill batches use dense shared-input repacked
-            # routing: M64 for moderate prefill densities and M128 (with exact
-            # N64 Phase 1 and K64 Phase 2) once average expert occupancy reaches
-            # >= 48 rows. On SM121, M128 beats both M16 and M64 once average
-            # expert occupancy reaches >= 16 routed rows/expert for both BF16
-            # and pre-quantized MXFP8 inputs, unless an explicit external route
-            # plan request on BF16 input requires M16.
-            keep_compact_m16_external_route_plan = bool(
-                not query.prequantized_input
-                and query.controls.get("dynamic_external_route_plan")
-                and _dynamic_external_route_plan_supported(
-                    quant_mode=query.quant_mode,
-                    activation=query.activation,
-                    routed_rows=query.routed_rows,
-                    planned_tile_m=16,
-                    dynamic_route_mode="grouped",
-                    deterministic_output=bool(query.deterministic_output),
-                    w4a8_n64_repacked=True,
-                    prequantized_input=False,
-                    work_source=query.controls.get("dynamic_work_source"),
+            # M128 narrows the live rows in each expert tile. For sparse
+            # compact batches, keep M16 rather than padding the input to M64.
+            if query.num_tokens > 128 and _sm120_w4a8_m128_eligible(query, device):
+                dynamic_tile_m = (
+                    128 if query.routed_rows >= 8 * query.num_experts else 16
                 )
-            )
-            if (
+            elif (
                 sm121_w4a8_mx_m128_eligible
-                and not keep_compact_m16_external_route_plan
+                and not _compact_n64_external_route_plan_requires_m16(query)
                 and query.num_tokens > 128
                 and query.routed_rows >= 16 * query.num_experts
             ):
@@ -4971,23 +4957,28 @@ def _heuristic_moe_decode_config(
         route_planner = "triton"
     max_active_clusters = None
     micro_fc1_tile_n = 128
+    micro_fc1_stages = 2
     if (
         backend == "micro"
-        and capability == (12, 1)
         and query.quant_mode == "w4a8_mx"
         and query.source_format == "fp4_e8m0_k32"
         and query.intermediate_size % 128 == 64
     ):
-        max_active_clusters = (
-            12 if query.num_tokens < 12 else (16 if query.num_tokens <= 48 else 24)
-        )
-        if device is not None and device.sm_count > 0:
-            max_active_clusters = min(max_active_clusters, device.sm_count)
-        micro_fc1_tile_n = (
-            64
-            if (query.num_tokens >= 4 and query.intermediate_size % 128 == 64)
-            else 128
-        )
+        if capability == (12, 1):
+            max_active_clusters = (
+                12 if query.num_tokens < 12 else (16 if query.num_tokens <= 48 else 24)
+            )
+            if device is not None:
+                max_active_clusters = min(max_active_clusters, device.sm_count)
+            micro_fc1_tile_n = 64 if query.num_tokens >= 4 else 128
+        elif (
+            capability == (12, 0)
+            and query.activation == "silu"
+            and query.num_tokens <= 8
+        ):
+            # Single-stage N64 helps at M=1 but regresses at M=16 on RTX 5090.
+            micro_fc1_tile_n = 64
+            micro_fc1_stages = 1
     return MoeDecodeConfig(
         backend=backend,
         route_planner=route_planner,
@@ -4996,6 +4987,8 @@ def _heuristic_moe_decode_config(
         dynamic_route_mode=dynamic_route_mode,
         w4a16_route_mode=None,
         micro_fc1_tile_n=micro_fc1_tile_n,
+        micro_fc1_max_copy_groups=micro_fc1_stages,
+        micro_fc1_pipeline_stages=micro_fc1_stages,
     )
 
 
@@ -15639,6 +15632,8 @@ def _get_dynamic_kernel(
     skip_zero_scatter: bool = False,
     split_phase_pdl: bool = False,
     packed_m32: bool = False,
+    w4a8_p1_group_n: int | None = None,
+    w4a8_p2_group_n: int | None = None,
     w4a8_weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     device: int | torch.device | str | None = None,
 ):
@@ -15811,8 +15806,16 @@ def _get_dynamic_kernel(
     )
     w4a8_n256_tma = bool(w4a8_m128_fast and not w4a8_n64_repacked)
     w4a8_l2_multitile = bool(w4a8_m128_fast and (w4a8_n64_repacked or w4a8_n256_tma))
-    w4a8_p1_group_n_val = 12 if w4a8_m128_fast else 4
-    w4a8_p2_group_n_val = 8
+    if (w4a8_p1_group_n is not None or w4a8_p2_group_n is not None) and not (
+        w4a8_m128_fast and not w4a8_packed_m32 and quant_mode == "w4a8_mx"
+    ):
+        raise ValueError("W4A8 strip widths require materialized M128 execution")
+    w4a8_p1_group_n_val = (
+        w4a8_p1_group_n
+        if w4a8_p1_group_n is not None
+        else (12 if w4a8_m128_fast else 4)
+    )
+    w4a8_p2_group_n_val = w4a8_p2_group_n if w4a8_p2_group_n is not None else 8
     w4a8_pdl_split = bool(
         w4a8_m128_fast
         and external_route_plan
@@ -15898,6 +15901,11 @@ def _get_dynamic_kernel(
         *(
             (("w4a8_p1_group_n", int(w4a8_p1_group_n_val)),)
             if w4a8_p1_group_n_val != 4
+            else ()
+        ),
+        *(
+            (("w4a8_p2_group_n", w4a8_p2_group_n_val),)
+            if w4a8_p2_group_n_val != 8
             else ()
         ),
         *(("w4a8_packed_m32",) if w4a8_packed_m32 else ()),
@@ -16451,6 +16459,8 @@ def _launch_dynamic_flat(
     precomputed_cta_counts: bool = False,
     split_phase_pdl: bool = False,
     packed_m32: bool = False,
+    w4a8_p1_group_n: int | None = None,
+    w4a8_p2_group_n: int | None = None,
     trellis_codebook: str = LUT_E4M3,
     trellis_exact_hadamard: bool = False,
     trellis_fp32_boundary: bool = False,
@@ -16803,6 +16813,8 @@ def _launch_dynamic_flat(
         skip_zero_scatter=bool(skip_zero_scatter),
         split_phase_pdl=bool(split_phase_pdl),
         packed_m32=bool(packed_m32),
+        w4a8_p1_group_n=w4a8_p1_group_n,
+        w4a8_p2_group_n=w4a8_p2_group_n,
         device=a.device,
         w4a8_weight_pack=resolved_w4a8_weight_pack,
     )
@@ -17110,7 +17122,8 @@ _DYNAMIC_POLICY_TILE_MS = tuple(_DYNAMIC_TILE_M_POLICY_CODES)
 # (0 = fused, 1 = frontend+FC1, 2 = FC2); bit 45 signals precomputed per-CTA
 # router histograms in materialized_intermediate; bit 46 selects split-phase
 # consumer/producer PDL; bit 47 selects compact packed-M32 W4A8; bit 48 selects
-# opt-in canonical_presplit W4A8 weight pack (0 = standard); bit 52 selects
+# opt-in canonical_presplit W4A8 weight pack (0 = standard); bit 49 and bits
+# 50..51 index the W4A8 P1 and P2 strip widths respectively; bit 52 selects
 # per-expert NRV2 scale rescaling; bits 53..60 encode reserve_sms (0..255);
 # bit 61 selects prequantized input; bit 62 selects FC1 budget three. The signed
 # high bit selects unweighted route output storage.
@@ -17122,6 +17135,8 @@ _DYNAMIC_PRECOMPUTED_CTA_COUNTS_BIT = 1 << 45
 _DYNAMIC_SPLIT_PHASE_PDL_BIT = 1 << 46
 _DYNAMIC_PACKED_M32_BIT = 1 << 47
 _DYNAMIC_W4A8_CANONICAL_PRESPLIT_BIT = 1 << 48
+_DYNAMIC_W4A8_P1_GROUP_SHIFT = 49
+_DYNAMIC_W4A8_P2_GROUP_SHIFT = 50
 _DYNAMIC_CLUSTER_FIELD_LIMIT = _DYNAMIC_CSF_INLINE_PHASE2_BIT
 _DYNAMIC_NRV2_RESCALE_SCALES_SHIFT = 52
 _DYNAMIC_NRV2_RESCALE_SCALES_BIT = 1 << _DYNAMIC_NRV2_RESCALE_SCALES_SHIFT
@@ -17153,6 +17168,8 @@ def _encode_dynamic_launch_policy(
     precomputed_cta_counts: bool = False,
     split_phase_pdl: bool = False,
     packed_m32: bool = False,
+    w4a8_p1_group_n: int | None = None,
+    w4a8_p2_group_n: int | None = None,
     trellis_exact_hadamard: bool = False,
     trellis_fp32_boundary: bool = False,
     trellis_procedural_npk: bool = False,
@@ -17205,6 +17222,8 @@ def _encode_dynamic_launch_policy(
         | (_DYNAMIC_PRECOMPUTED_CTA_COUNTS_BIT if precomputed_cta_counts else 0)
         | (_DYNAMIC_SPLIT_PHASE_PDL_BIT if split_phase_pdl else 0)
         | (_DYNAMIC_PACKED_M32_BIT if packed_m32 else 0)
+        | (_W4A8_P1_GROUPS.index(w4a8_p1_group_n) << _DYNAMIC_W4A8_P1_GROUP_SHIFT)
+        | (_W4A8_P2_GROUPS.index(w4a8_p2_group_n) << _DYNAMIC_W4A8_P2_GROUP_SHIFT)
         | (_DYNAMIC_NRV2_RESCALE_SCALES_BIT if nrv2_rescale_scales else 0)
         | (
             _DYNAMIC_W4A8_CANONICAL_PRESPLIT_BIT
@@ -17267,6 +17286,13 @@ def _decode_dynamic_split_phase_pdl(value: int) -> bool:
 
 def _decode_dynamic_packed_m32(value: int) -> bool:
     return bool(int(value) & _DYNAMIC_PACKED_M32_BIT)
+
+
+def _decode_dynamic_w4a8_group_n(value: int) -> tuple[int | None, int | None]:
+    return (
+        _W4A8_P1_GROUPS[(value >> _DYNAMIC_W4A8_P1_GROUP_SHIFT) & 1],
+        _W4A8_P2_GROUPS[(value >> _DYNAMIC_W4A8_P2_GROUP_SHIFT) & 3],
+    )
 
 
 def _decode_dynamic_w4a8_weight_pack(value: int) -> str:
@@ -17391,6 +17417,7 @@ def _tp_moe_dynamic_launch_op(
         trellis_procedural_npk,
         trellis_pre_quantized_a,
     ) = _decode_dynamic_trellis_policy(launch_policy)
+    p1_group_n, p2_group_n = _decode_dynamic_w4a8_group_n(launch_policy)
     swiglu_clamp_after_silu = bool(launch_policy & 256)
     prequantized_input = bool(launch_policy & _DYNAMIC_PREQUANTIZED_INPUT_BIT)
     nrv2_rescale_scales = bool(launch_policy & _DYNAMIC_NRV2_RESCALE_SCALES_BIT)
@@ -17485,6 +17512,8 @@ def _tp_moe_dynamic_launch_op(
         precomputed_cta_counts=_decode_dynamic_precomputed_cta_counts(launch_policy),
         split_phase_pdl=_decode_dynamic_split_phase_pdl(launch_policy),
         packed_m32=_decode_dynamic_packed_m32(launch_policy),
+        w4a8_p1_group_n=p1_group_n,
+        w4a8_p2_group_n=p2_group_n,
         trellis_codebook=(PROCEDURAL_NPK if trellis_procedural_npk else LUT_E4M3),
         trellis_exact_hadamard=bool(trellis_exact_hadamard),
         trellis_fp32_boundary=bool(trellis_fp32_boundary),
@@ -17613,6 +17642,8 @@ def _launch_dynamic(
     precomputed_cta_counts: bool = False,
     split_phase_pdl: bool = False,
     packed_m32: bool = False,
+    w4a8_p1_group_n: int | None = None,
+    w4a8_p2_group_n: int | None = None,
     trellis_codebook: str = LUT_E4M3,
     trellis_exact_hadamard: bool = False,
     trellis_fp32_boundary: bool = False,
@@ -17663,6 +17694,8 @@ def _launch_dynamic(
         precomputed_cta_counts=precomputed_cta_counts,
         split_phase_pdl=split_phase_pdl,
         packed_m32=packed_m32,
+        w4a8_p1_group_n=w4a8_p1_group_n,
+        w4a8_p2_group_n=w4a8_p2_group_n,
         trellis_exact_hadamard=trellis_exact_hadamard,
         trellis_fp32_boundary=trellis_fp32_boundary,
         trellis_procedural_npk=(str(trellis_codebook).lower() == PROCEDURAL_NPK),
@@ -20081,6 +20114,8 @@ def b12x_moe_fp4(
             precomputed_cta_counts=bool(binding.precomputed_cta_counts),
             split_phase_pdl=bool(getattr(decode_config, "split_phase_pdl", False)),
             packed_m32=bool(getattr(decode_config, "packed_m32", False)),
+            w4a8_p1_group_n=decode_config.w4a8_p1_group_n,
+            w4a8_p2_group_n=decode_config.w4a8_p2_group_n,
             share_input_across_experts=(
                 (quant_mode == "nvfp4" and decode_config.nvfp4_share_input)
                 or (

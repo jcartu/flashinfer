@@ -148,11 +148,10 @@ M16/M32 inline candidates at routing densities above one tile per expert are
 searched only at `B12X_AUTOTUNE_EFFORT=audit`; the default effort omits them.
 Resident-grid caps race a power-of-two ladder plus half, three-quarter,
 seven-eighth and full rungs up to the cooperative residency bound. The
-default effort omits caps below a quarter of the SMs, and on the compact W4A8
-path it races the micro kernel only up to 16 tokens and the dynamic kernel only
-from 8 tokens; the audit races every rung and both kernels. `off` selects the
-heuristic configuration. Effort is captured in the tuning query and does not affect
-compiled program identities. Compact MXFP4 W4A8
+default effort omits caps below a quarter of the SMs. On SM120 it skips
+compact W4A8 micro above 192 tokens. Audit retains legal capped micro grids.
+`off` selects the heuristic configuration. Effort is captured in the tuning
+query and does not affect compiled program identities. Compact MXFP4 W4A8
 retains reconstructed K128 scale words across both K64 pipeline steps.
 
 Packed FP4 W4A16 execution searches FC1/FC2 tile pairs, route-block sizes,
@@ -162,9 +161,24 @@ queries retain the launch search of each constituent precision, including
 W4A8 resident-grid caps. Benchmark callbacks must time the complete routed
 operation, including activation conversion and output reduction.
 
-Eligible compact N64 MXFP4 shards offer direct-route micro kernels through
-16 tokens and grouped M16 or M64 compute. M64 FC1 uses M32 arithmetic when a
-source tile has at most 32 live rows, while retaining its prepared M64 storage
+On SM120, untuned compact SiLU micro uses N64 FC1 with one copy group and
+one pipeline stage through 8 tokens. Larger micro batches use N128 with two
+copy groups and two stages. The autotuner races both configurations. The
+untuned micro limit remains 64 tokens and at most 1024 routed pairs. Above
+128 tokens, eligible unpinned compact SiLU and SiTU plans use grouped M128
+from eight routed rows per expert, otherwise M16. Explicit BF16 external
+routing still requires M16. A grouped dynamic plan prepared for MXFP8 on
+SM120 advertises prequantized input through 512 tokens, within its capacity.
+
+Eligible SM120 materialized M128 plans can tune the width of each phase's
+output strip. `w4a8_p1_group_n` accepts `None` (12 tiles) or 9;
+`w4a8_p2_group_n` accepts `None` (8 tiles), 4, 10 or 20. The automatic
+search races these widths on CSF prefill from 3072 tokens when the default
+is M128. Audit also compares expanded and asymmetric scales and, with
+prequantized Triton routing, a grid capped at the available SM count.
+
+M64 FC1 uses M32 arithmetic when a source tile has at most 32 live rows,
+while retaining its prepared M64 storage
 and launch capacity. Four-lane groups quantize each activated K32 block with
 the same BF16 boundary and MXFP8 scale calculation.
 

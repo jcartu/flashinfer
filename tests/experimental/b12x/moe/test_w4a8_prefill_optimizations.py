@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -26,6 +28,7 @@ from b12x.moe.fused_moe._impl import (
     _decode_dynamic_skip_zero_scatter,
     _decode_dynamic_split_phase_launch,
     _decode_dynamic_split_phase_pdl,
+    _decode_dynamic_w4a8_group_n,
     _dynamic_uses_split_materialized,
     _encode_dynamic_launch_policy,
 )
@@ -430,6 +433,118 @@ def test_fused_router_hist_helpers_and_validation(monkeypatch):
             renormalize=True,
             out_cta_counts=bad_counts,
         )
+
+
+@pytest.mark.parametrize("prequant", [False, True])
+@pytest.mark.parametrize("activation", ["silu", "situ"])
+def test_sm120_compact_m128_density_and_control_boundaries(prequant, activation):
+    query = replace(
+        _make_w4a8_query(
+            num_tokens=512,
+            intermediate_size=576,
+            prequantized_input=prequant,
+        ),
+        activation=activation,
+    )
+    for tokens, expected in ((128, 16), (129, 16), (511, 16), (512, 128)):
+        q = replace(query, num_tokens=tokens, routed_rows=tokens * query.top_k)
+        cfg = TUNING.configure(q, device=_SM120).default
+        assert cfg.dynamic_tile_m == expected
+        assert TUNING.lower(q, _SM120, TUNING.config_payload(cfg)) == cfg
+    for control in (
+        "dynamic_w4a8_repacked",
+        "dynamic_w4a8_share_input",
+        "dynamic_w4a8_materialized",
+    ):
+        q = replace(query, controls=FrozenMapping({control: False}))
+        fallback = TUNING.default_config(q, _SM120)
+        assert fallback.dynamic_tile_m == (64 if prequant else 16)
+
+
+def test_sm120_wide_prefill_strip_choices_and_reservation():
+    q = replace(
+        _make_w4a8_query(
+            num_tokens=4096,
+            hidden_size=5120,
+            intermediate_size=576,
+            csf_inline_scales=True,
+        ),
+        reserve_sms=4,
+    )
+    default = TUNING.default_config(q, _SM120)
+    base = TUNING.config_payload(default)
+    assert TUNING.lower(q, _SM120, base) == default
+    choices = {cfg for _, cfg in TUNING.choices(q, _SM120)}
+    assert choices == {
+        replace(default, w4a8_p1_group_n=p1, w4a8_p2_group_n=p2)
+        for p1, p2 in product((None, 9), (None, 4, 10, 20))
+    }
+    audit = replace(q, autotune_effort="audit")
+    candidates = {cfg for _, cfg in TUNING.choices(audit, _SM120)}
+    assert choices <= candidates
+    assert {c.max_active_clusters for c in candidates} == {None, 166}
+    assert {c.csf_inline_phase2 for c in candidates} == {False, True}
+    assert all(not c.csf_inline_scales for c in candidates)
+    off = replace(q, autotune_effort="off")
+    assert [cfg for _, cfg in TUNING.choices(off, _SM120)] == [default]
+    for cfg in candidates:
+        assert MoeDecodeConfig.from_config(TUNING.config_payload(cfg)) == cfg
+    legacy = dict(base)
+    del legacy["w4a8_p1_group_n"], legacy["w4a8_p2_group_n"]
+    assert MoeDecodeConfig.from_config(FrozenMapping(legacy)) == default
+    for name, width, error in (
+        ("w4a8_p1_group_n", 9.0, TypeError),
+        ("w4a8_p1_group_n", 5, ValueError),
+        ("w4a8_p2_group_n", True, TypeError),
+        ("w4a8_p2_group_n", 9, ValueError),
+    ):
+        with pytest.raises(error, match=name):
+            TUNING.configure(
+                q, device=_SM120, override=replace(default, **{name: width})
+            )
+    tuned = replace(default, w4a8_p1_group_n=9)
+    sm121 = DeviceIdentity("nvidia", (12, 1), 48, "GB10")
+    for query, cfg, device in (
+        (q, tuned, sm121),
+        (q, replace(tuned, dynamic_tile_m=64), _SM120),
+        (
+            replace(q, controls=FrozenMapping({"dynamic_w4a8_repacked": False})),
+            tuned,
+            _SM120,
+        ),
+    ):
+        with pytest.raises(ValueError, match="strip widths"):
+            validate_moe_decode_config(query, cfg, device)
+
+
+def test_strip_widths_preserve_other_dynamic_policy_fields():
+    # Exercise the carrier independently of the subset of flags legal together.
+    for enabled in (False, True):
+        kwargs = dict(
+            volatile_launch_state=True,
+            external_route_plan_requested=True,
+            policy_max_active_clusters=(1 << 27) - 2,
+            planned_tile_m=128,
+            planned_direct_routing=False,
+            w4a8_n64_repacked=True,
+            precomputed_cta_counts=enabled,
+            split_phase_pdl=enabled,
+            packed_m32=enabled,
+            w4a8_weight_pack="canonical_presplit" if enabled else "standard",
+            nrv2_rescale_scales=enabled,
+            reserve_sms=255,
+            prequantized_input=True,
+            materialized_fc1_cta_budget=3,
+        )
+        baseline = _encode_dynamic_launch_policy(**kwargs)
+        for p1, p2 in product((None, 9), (None, 4, 10, 20)):
+            policy = _encode_dynamic_launch_policy(
+                **kwargs, w4a8_p1_group_n=p1, w4a8_p2_group_n=p2
+            )
+            assert policy & ~(7 << 49) == baseline
+            assert _decode_dynamic_w4a8_group_n(policy) == (p1, p2)
+            signed = policy - _DYNAMIC_RAW_ROUTES_BIT
+            assert _decode_dynamic_w4a8_group_n(signed) == (p1, p2)
 
 
 def test_dynamic_launch_policy_bitfield_roundtrip_and_split_helper():

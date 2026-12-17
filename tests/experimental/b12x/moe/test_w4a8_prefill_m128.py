@@ -1556,10 +1556,14 @@ def test_w4a8_m128_worksteal_swizzle_buckets_and_reset_contracts():
         rem = task_slot - full_strip_tasks
         return full_strips * group_n + (rem % rem_n), rem // rem_n
 
-    # Verify N3 (Phase 1, including output_tiles < 3) and N8 (Phase 2) are exact bijections.
+    # Include exact strips, partial strips and a split between scale halves.
     for group_n, tile_counts in (
         (3, (1, 2, 3, 4, 5, 9, 11, 12)),
+        (9, (1, 8, 9, 10, 11, 12, 18, 19)),
+        (4, (3, 4, 5, 40)),
         (8, (1, 2, 7, 8, 9, 16, 17)),
+        (10, (9, 10, 11, 40)),
+        (20, (19, 20, 21, 40)),
     ):
         for output_tiles in tile_counts:
             for total_source_halves in (1, 2, 5):
@@ -1711,9 +1715,11 @@ def test_w4a8_m128_triton_route_plan_kernels_zero_worksteal_counters():
             assert barrier_epoch.item() == 0
 
 
-@pytest.mark.parametrize(("inter_tiles", "n64_tail"), [(1, False), (6, True)])
+@pytest.mark.parametrize(
+    ("inter_tiles", "n64_tail", "group_n"), [(1, False, 12), (6, True, 12), (6, True, 9)]
+)
 def test_w4a8_m128_phase1_worksteal_n3_swizzle_and_empty_direct(
-    inter_tiles: int, n64_tail: bool
+    inter_tiles: int, n64_tail: bool, group_n: int
 ):
     """Direct SM120 Phase-1 work-stealing across output_tiles < 3 and = 11, all 6 buckets, and empty."""
     import cutlass
@@ -1779,19 +1785,20 @@ def test_w4a8_m128_phase1_worksteal_n3_swizzle_and_empty_direct(
     task_head = torch.zeros((1,), dtype=torch.int32, device=device)
     p2_task_head = torch.zeros((1,), dtype=torch.int32, device=device)
 
-    p1 = W4A8MaterializedPhase1Kernel(
-        source_tile_m=128,
-        n64_repacked=False,
-        n64_tail=n64_tail,
-        num_topk=1,
-    )
-
     def _p(dtype, t, align=16):
         return make_ptr(
             dtype, t.data_ptr(), cute.AddressSpace.gmem, assumed_align=align
         )
 
     def _compile(use_dyn: bool):
+        p1 = W4A8MaterializedPhase1Kernel(
+            source_tile_m=128,
+            n64_repacked=False,
+            n64_tail=n64_tail,
+            num_topk=1,
+            p1_group_n=group_n if use_dyn else 12,
+        )
+
         @cute.jit
         def _wrap(
             pa_p,

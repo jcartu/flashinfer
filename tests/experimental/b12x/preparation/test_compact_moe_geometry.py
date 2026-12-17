@@ -13,9 +13,8 @@ from .test_fused_moe_effort import DEVICES, query
 def test_native_compact_search_preserves_default_and_explores_fc1_tiles(device):
     q = replace(query(tokens=8), intermediate_size=576)
     configuration = TUNING.configure(q, device=device)
-    expected_tile_n = 64 if device.compute_capability == (12, 1) else 128
-    assert configuration.default.micro_fc1_tile_n == expected_tile_n
     candidates = [config for _, config in TUNING.iterate(configuration)]
+    assert configuration.default in candidates
     assert {c.micro_fc1_tile_n for c in candidates if c.backend == "micro"} == {64, 128}
     assert all(c.micro_fc1_tile_n == 128 for c in candidates if c.backend != "micro")
     for config in candidates:
@@ -109,8 +108,8 @@ def test_compact_geometry_and_materialized_budget_remain_independent():
 def test_compact_copy_group_choices_preserve_default_and_roundtrip(device):
     q = replace(query(tokens=8), intermediate_size=576, csf_inline_scales=True)
     configuration = TUNING.configure(q, device=device)
-    assert configuration.default.micro_fc1_max_copy_groups == 2
     configs = [c for _, c in TUNING.iterate(configuration)]
+    assert configuration.default in configs
     assert {c.micro_fc1_max_copy_groups for c in configs if c.backend == "micro"} == {
         1,
         2,
@@ -196,10 +195,12 @@ def test_compact_geometry_copy_and_input_quantization_choices(device):
         for fuse in ((False, True) if tile == 128 else (False,))
         for inline in (False, True)
     }
-    expected_tile_n = 64 if device.compute_capability == (12, 1) else 128
-    assert configuration.default.micro_fc1_tile_n == expected_tile_n
-    assert configuration.default.micro_fc1_max_copy_groups == 2
-    assert configuration.default.compact_fuse_input_quantization is False
+    default = configuration.default
+    assert default.micro_fc1_tile_n == 64
+    expected_depth = 1 if device.compute_capability == (12, 0) else 2
+    assert default.micro_fc1_max_copy_groups == expected_depth
+    assert default.micro_fc1_pipeline_stages == expected_depth
+    assert default.compact_fuse_input_quantization is False
     for _, config in TUNING.iterate(configuration):
         assert MoeDecodeConfig.from_config(FrozenMapping(config.to_dict())) == config
 
@@ -242,8 +243,8 @@ def test_compact_input_quantization_rejects_unpaired_n64_tiles():
 def test_compact_pipeline_stage_choices_preserve_default_and_roundtrip(device):
     q = replace(query(tokens=8), intermediate_size=576, csf_inline_scales=True)
     configuration = TUNING.configure(q, device=device)
-    assert configuration.default.micro_fc1_pipeline_stages == 2
     configs = [config for _, config in TUNING.iterate(configuration)]
+    assert configuration.default in configs
     assert {
         (
             c.micro_fc1_tile_n,

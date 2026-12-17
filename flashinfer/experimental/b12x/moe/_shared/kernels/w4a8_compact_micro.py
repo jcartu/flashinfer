@@ -183,6 +183,7 @@ class _DirectW4A8CompactLaunch:
         use_pdl: bool = False,
         fc1_split_k: bool = True,
         sm_count: int | None = None,
+        sm_version: int | None = None,
         weight_pack: str = W4A8_DEFAULT_WEIGHT_PACK,
     ):
         self.weight_pack = normalize_w4a8_weight_pack(weight_pack)
@@ -258,9 +259,11 @@ class _DirectW4A8CompactLaunch:
                     4 if (fc1_tile_n == 64 or fc1_pipeline_stages == 1) else 2
                 )
                 split_k_target_tasks = self.sm_count * fc1_min_blocks
-                # Cap base tasks at split_k_target_tasks // 4 to stay in the
-                # winning sk >= 4 regime and avoid sk = 2 drag on SM120.
+                # Four resident CTAs can use two K slices through 1.5 base
+                # tasks per SM. Keep the quarter-wave limit on other paths.
                 split_k_max_base_tasks = max(1, split_k_target_tasks // 4)
+                if sm_version == 120 and fc1_min_blocks == 4:
+                    split_k_max_base_tasks = split_k_target_tasks * 3 // 8
                 max_split_base_tasks = min(max_base_tasks, split_k_max_base_tasks)
             else:
                 max_split_slots = 0
@@ -613,6 +616,7 @@ def _compiled_direct_w4a8_compact_cached(
         use_pdl=use_pdl,
         fc1_split_k=fc1_split_k,
         sm_count=sm_count,
+        sm_version=get_sm_version(device_index),
         weight_pack=resolved_pack,
     )
     ids_type = cutlass.Int32 if ids_dtype == torch.int32 else cutlass.Int64
@@ -674,7 +678,7 @@ def _compiled_direct_w4a8_compact_cached(
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
             "moe.w4a8.compact_micro",
-            52,
+            53,
             (
                 max_tokens,
                 num_topk,

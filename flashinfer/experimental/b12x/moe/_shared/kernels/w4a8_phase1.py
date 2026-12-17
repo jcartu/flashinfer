@@ -101,7 +101,7 @@ from b12x.moe._shared.trellis_codebooks import (
 )
 
 
-_W4A8_P1_VALID_GROUP_N = (4, 6, 12)
+_W4A8_P1_VALID_GROUP_N = (4, 6, 9, 12)
 _W4A8_P1_DEFAULT_GROUP_N = 12
 _W4A8_K128_BID_VALID_MIN_M = (16, 32, 48, 64, 80, 96, 112, 128)
 _W4A8_K128_BID_DEFAULT_MIN_M = 16
@@ -5701,8 +5701,8 @@ class W4A8MaterializedPhase1Kernel:
             output_tile = Int32(0)
             source_half = Int32(0)
             if cutlass.const_expr(self.fast_m128_src):
-                # Strip N64 output tiles in even groups (default p1_group_n=12;
-                # valid values {4, 6, 12}) so paired u16 scale halves never split across strips.
+                # Each N64 tile stores its own u16 scale half. A strip may
+                # end between halves, so nine tiles can cover I=576 exactly.
                 group_n = Int32(self.p1_group_n)
                 full_strips = output_tiles // group_n
                 strip_tasks = total_source_halves * group_n

@@ -655,6 +655,10 @@ def test_w4a8_prefill_strided_a_preinit_scatter_and_asym_csf(
         csf_inline_scales=False,
         csf_inline_phase2=True,
     )
+    if num_tokens == 3072 and torch.cuda.get_device_capability(device) == (12, 0):
+        from dataclasses import replace
+
+        cfg_asym = replace(cfg_asym, w4a8_p1_group_n=9, w4a8_p2_group_n=10)
 
     # 1. Baseline contiguous MXFP8 with materialized scales & zeroed scatter.
     cap_base = ExecutionCapacity(

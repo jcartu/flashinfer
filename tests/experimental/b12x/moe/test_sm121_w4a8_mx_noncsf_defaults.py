@@ -519,7 +519,7 @@ def test_sm121_noncsf_boundaries_and_exclusions(
             "dynamic",
             64,
         ),
-        # Compact-N64 r/e=10 stays M16 (BF16) / M64 (prequant) on non-SM121 / device=None.
+        # Compact-N64 at ten rows per expert crosses the SM120 M128 boundary.
         (
             dict(
                 num_experts=512,
@@ -545,7 +545,7 @@ def test_sm121_noncsf_boundaries_and_exclusions(
         ),
     ],
 )
-def test_non_sm121_and_deviceless_defaults_unchanged(
+def test_non_sm121_and_deviceless_tile_selection(
     device: DeviceIdentity | None,
     kwargs: dict[str, object],
     want_backend: str,
@@ -553,6 +553,8 @@ def test_non_sm121_and_deviceless_defaults_unchanged(
 ) -> None:
     query = _make_query(**kwargs)
     cfg = TUNING.default_config(query, device)
+    if device == _SM120 and query.intermediate_size % 128 == 64:
+        want_tile_m = 128
     assert cfg.backend == want_backend
     assert cfg.dynamic_tile_m == want_tile_m
     validate_moe_decode_config(query, cfg, device)

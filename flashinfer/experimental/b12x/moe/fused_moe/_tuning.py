@@ -154,6 +154,12 @@ class MoeDecodeQuery:
         return d
 
 
+# Index zero preserves the existing launch policy and kernel defaults (12, 8).
+# The two axes share the three remaining bits of the dynamic launch policy.
+_W4A8_P1_GROUPS = (None, 9)
+_W4A8_P2_GROUPS = (None, 4, 10, 20)
+
+
 @dataclass(frozen=True)
 class MoeDecodeConfig:
     backend: str
@@ -183,6 +189,8 @@ class MoeDecodeConfig:
     nvfp4_decode_tc_chunk_groups: int = 1
     split_phase_pdl: bool = False
     packed_m32: bool = False
+    w4a8_p1_group_n: int | None = None
+    w4a8_p2_group_n: int | None = None
 
     @classmethod
     def from_config(cls, payload: FrozenMapping) -> "MoeDecodeConfig":
@@ -218,6 +226,8 @@ class MoeDecodeConfig:
                 "csf_inline_phase2",
                 "split_phase_pdl",
                 "packed_m32",
+                "w4a8_p1_group_n",
+                "w4a8_p2_group_n",
             }
             != expected
         ):
@@ -280,8 +290,10 @@ class MoeDecodeConfig:
             "w4a16_block_size_m",
             "w4a16_pipeline_stages",
             "w4a16_fc1_pipeline_stages",
+            "w4a8_p1_group_n",
+            "w4a8_p2_group_n",
         ):
-            if payload[name] is not None and type(payload[name]) is not int:
+            if payload.get(name) is not None and type(payload[name]) is not int:
                 raise TypeError(f"{name} must be an integer or null")
         tiles = payload["w4a16_tile_config"]
         if tiles is not None and (
@@ -339,6 +351,8 @@ class MoeDecodeConfig:
             nvfp4_decode_tc_chunk_groups=nvfp4_decode_tc_chunk_groups,
             split_phase_pdl=split_phase_pdl,
             packed_m32=packed_m32,
+            w4a8_p1_group_n=payload.get("w4a8_p1_group_n"),
+            w4a8_p2_group_n=payload.get("w4a8_p2_group_n"),
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -370,6 +384,8 @@ class MoeDecodeConfig:
             "nvfp4_decode_tc_chunk_groups": self.nvfp4_decode_tc_chunk_groups,
             "split_phase_pdl": self.split_phase_pdl,
             "packed_m32": self.packed_m32,
+            "w4a8_p1_group_n": self.w4a8_p1_group_n,
+            "w4a8_p2_group_n": self.w4a8_p2_group_n,
         }
 
 
@@ -846,6 +862,32 @@ def _w4a8_repacked_and_materialized(query: MoeDecodeQuery) -> tuple[bool, bool]:
         )
     )
     return True, bool(materialized)
+
+
+def _sm120_w4a8_m128_eligible(query, device) -> bool:
+    """Unpinned, grouped token output with native materialized MX weights."""
+    if (
+        device is None
+        or device.compute_capability != (12, 0)
+        or query.quant_mode != "w4a8_mx"
+        or query.source_format != "fp4_e8m0_k32"
+        or query.activation not in {"silu", "situ"}
+        or query.io_dtype != "bfloat16"
+        or query.output_layout != "token"
+        or query.apply_router_weight_on_input
+        or query.split_fc1_scales
+        or query.collect_activation_amax
+        or query.hidden_size % 256
+        or query.intermediate_size % 64
+        or query.controls.get("dynamic_tile_mn") is not None
+        or query.controls.get("dynamic_work_source") == "ready_queue"
+        or query.controls.get("dynamic_w4a8_materialized") is False
+        or query.controls.get("dynamic_w4a8_share_input") is False
+        or _compact_n64_external_route_plan_requires_m16(query)
+    ):
+        return False
+    repacked, materialized = _w4a8_repacked_and_materialized(query)
+    return repacked and materialized
 
 
 def _csf_inline_eligible(query, config):
@@ -1440,6 +1482,23 @@ def validate_moe_decode_config(
         )
     ):
         raise TypeError("Scale and NVFP4 lowering controls must be boolean")
+    if config.w4a8_p1_group_n is not None or config.w4a8_p2_group_n is not None:
+        for name, widths in (
+            ("w4a8_p1_group_n", _W4A8_P1_GROUPS),
+            ("w4a8_p2_group_n", _W4A8_P2_GROUPS),
+        ):
+            width = getattr(config, name)
+            if width is not None and type(width) is not int:
+                raise TypeError(f"{name} must be an integer or null")
+            if width not in widths:
+                raise ValueError(f"{name} must be one of {widths}")
+        if not (
+            config.backend == "dynamic"
+            and config.dynamic_tile_m == 128
+            and config.dynamic_route_mode == "grouped"
+            and _sm120_w4a8_m128_eligible(query, _device)
+        ):
+            raise ValueError("W4A8 strip widths require SM120 grouped materialized M128")
     if config.packed_m32 and not _packed_m32_eligible(query, config):
         raise ValueError(
             "packed_m32 requires repacked non-N64 W4A8 MX grouped dynamic tile_m=32"
@@ -1841,6 +1900,15 @@ def _csf_default_config(query, config, device):
         and query.num_tokens >= _MOE_W4A8_PREFILL_CSF_INLINE_MIN_TOKENS
     )
     if _compact_w4a8_query(query):
+        inline_rows = config.dynamic_tile_m
+        if (
+            device.compute_capability == (12, 0)
+            and not query.prequantized_input
+            and inline_rows == 128
+        ):
+            # Promoting BF16 compute to M128 must not raise the previous
+            # M16 crossover for expanding the compact scale planes.
+            inline_rows = 16
         result = replace(
             config,
             csf_inline_scales=bool(
@@ -1849,9 +1917,8 @@ def _csf_default_config(query, config, device):
                 and (
                     config.backend == "micro"
                     or (
-                        config.dynamic_tile_m is not None
-                        and query.routed_rows
-                        <= config.dynamic_tile_m * query.num_experts
+                        inline_rows is not None
+                        and query.routed_rows <= inline_rows * query.num_experts
                     )
                 )
             ),
@@ -2589,16 +2656,16 @@ def _tuning_parameters(query, device):
         default_cfg = _default_config(query, device)
         if not default_cfg.csf_inline_scales:
             extra_values["csf_inline_scales"] = (False,)
-        # Gate each SM120 wide-M prefill lockout on exact eligibility and
-        # consistency with default_cfg so effort="off" never excludes
-        # default_cfg and the candidate space is never emptied.
+        # Keep the normal wide-prefill race bounded. Audit also compares
+        # expanded scales and a single reserve-aware resident grid.
+        audit = query.autotune_effort == AutotuneEffort.AUDIT
         phase2_probe = replace(
             default_cfg, csf_inline_scales=False, csf_inline_phase2=False
         )
         phase2_eligible = _csf_inline_phase2_eligible(query, phase2_probe)
         if not phase2_eligible:
             extra_values["csf_inline_phase2"] = (False,)
-        elif query.num_tokens >= 4096 and default_cfg.csf_inline_phase2:
+        elif not audit and query.num_tokens >= 4096 and default_cfg.csf_inline_phase2:
             extra_values["csf_inline_phase2"] = (True,)
         else:
             extra_values["csf_inline_phase2"] = (False, True)
@@ -2608,6 +2675,9 @@ def _tuning_parameters(query, device):
             and query.controls.get("dynamic_tile_mn") is None
         ):
             extra_values["dynamic_tile_m"] = (128,)
+            if _sm120_w4a8_m128_eligible(query, device):
+                extra_values["w4a8_p1_group_n"] = _W4A8_P1_GROUPS
+                extra_values["w4a8_p2_group_n"] = _W4A8_P2_GROUPS
         prequant_triton_ok = (
             query.prequantized_input
             and default_cfg.backend == "dynamic"
@@ -2623,6 +2693,13 @@ def _tuning_parameters(query, device):
             extra_values["route_planner"] = ("triton",)
             if default_cfg.max_active_clusters is None:
                 extra_values["max_active_clusters"] = (None,)
+                if audit:
+                    from b12x._lib.utils.device import effective_cooperative_sms
+
+                    cap = effective_cooperative_sms(
+                        None, query.reserve_sms, available_sms=device.sm_count
+                    )
+                    extra_values["max_active_clusters"] = (None, cap)
     elif not query.csf_inline_scales:
         extra_values["csf_inline_phase2"] = (False,)
     if _compact_n64_external_route_plan_requires_m16(launch_query):
@@ -2694,6 +2771,14 @@ def _tuning_parameters(query, device):
     )
 
     def compact_w4a8_search(p):
+        # Long compact micro grids remain legal, but are expensive to race.
+        if (
+            is_sm120
+            and compact_micro
+            and launch_query.num_tokens > 192
+            and p["backend"] == "micro"
+        ):
+            return False
         if launch_query.quant_mode != "w4a8_mx" or p["backend"] != "dynamic":
             return True
         if compact_w4a8:
@@ -3054,7 +3139,7 @@ NVFP4_PREFILL_DIRECT_POOL_TUNING = replace(
 TUNING = TuningContract(
     component_id="moe.decode",
     query_schema_version=34,
-    config_schema_version=39,
+    config_schema_version=40,
     query_fields=frozenset(MoeDecodeQuery.__dataclass_fields__),
     config_fields=frozenset(MoeDecodeConfig.__dataclass_fields__),
     encode_query=MoeDecodeQuery.to_dict,
@@ -3063,7 +3148,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=validate_moe_decode_config,
     default_config=_default_config,
-    candidate_contract_version=90,
+    candidate_contract_version=91,
     knobs=(
         Knob(
             name="backend",
@@ -3179,6 +3264,18 @@ TUNING = TuningContract(
             binding=ParameterBinding.COMPILE,
             when=FrozenMapping({"backend": "dynamic", "csf_inline_scales": False}),
             otherwise=False,
+        ),
+        Knob(
+            name="w4a8_p1_group_n",
+            values=(None,),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"dynamic_tile_m": 128, "dynamic_route_mode": "grouped"}),
+        ),
+        Knob(
+            name="w4a8_p2_group_n",
+            values=(None,),
+            binding=ParameterBinding.COMPILE,
+            when=FrozenMapping({"dynamic_tile_m": 128, "dynamic_route_mode": "grouped"}),
         ),
         Knob(
             name="compact_fuse_input_quantization",
