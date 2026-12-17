@@ -145,6 +145,7 @@ from .persistent_layer._intrinsics import (
     ld_global_cs_u32_ro,
     ld_global_nc_f32_ro,
     ld_global_nc_u8_zext_u32_ro,
+    ld_global_nc_v4_f32_ro as ld_global_nc_v4_f32,
     ld_relaxed_gpu_u32,
     ldmatrix_x4_u32,
     mma_mxf8_mxf8_m16n8k32_imm,
@@ -197,6 +198,7 @@ from .persistent_layer._layout import (
     validate_positions_tensor,
     validate_rank_and_world_size,
     validate_sh_dn_k_stride,
+    validate_steering_inputs,
 )
 from .persistent_layer._push_v2 import (
     PUSH_V2_CHUNK_COLS,
@@ -208,6 +210,7 @@ from .persistent_layer._push_v2 import (
     PUSH_V2_TWO_SHOT_W0_MIN_M,
     allocate_push_v2_inbox,
     apply_post_mhc_v4,
+    finalize_steer_coeffs,
     load_peer_bases,
     pack_peer_ptrs_tensor,
     pub_chunk_byte_off,
@@ -255,6 +258,10 @@ _PRE_CTRL_SH_GU_CURSOR = 9
 _PRE_CTRL_SH_GU_TILES_DONE = 10
 _PRE_CTRL_SH_GU_READY = 11
 _PRE_CTRL_SH_DN_CURSOR = 12
+_PRE_CTRL_ATTN_STEER_DONE = 13
+_PRE_CTRL_ATTN_STEER_READY = 14
+_PRE_CTRL_SH2_ALL_DONE = 15
+_PRE_CTRL_SH_STEER_READY = 16
 _PRE_CTRL_CTA_DONE = 30
 _PRE_CTRL_EPOCH = 31
 _PRE_CTRL_WORDS = 32
@@ -362,6 +369,8 @@ def _trellismx_persistent_layer_workspace_layout_cached(
     alloc("sh_gu_arrive", max_tgs * inter_half_tiles * 4)
     alloc("sh_inter_fp8_ptx", mr * inter_k128_ceil * 32 * 4)
     alloc("sh_inter_sf", mr * LAYER_INTER_SF_ROW_STRIDE)
+    alloc("steer_dot_chunks", mr * PUSH_V2_CHUNKS * 4)
+    alloc("steer_coeff", mr * 4)
     alloc("pre_ctrl", _PRE_CTRL_WORDS * 4)
 
     # Post-FFN Push-v2 + J_PN buffers (completely disjoint from Pre-FFN ctrl/epoch!)
@@ -1324,6 +1333,7 @@ class TrellisMXPreFFNMegakernel:
         p8_input_mode: str = "1plane",
         two_shot_w0_min: int = PUSH_V2_TWO_SHOT_W0_MIN_M,
         inbox_max_rows: int | None = None,
+        steer_enabled: bool = False,
     ):
         if mode not in TRELLISMX_SUPPORTED_MODES:
             raise ValueError(
@@ -1389,6 +1399,7 @@ class TrellisMXPreFFNMegakernel:
 
         self.world_size = int(world_size)
         self.p8_input_mode = str(p8_input_mode)
+        self.steer_enabled = bool(steer_enabled)
         self.two_shot_w0_min = int(two_shot_w0_min)
         self.inbox_max_rows = int(
             max_rows if inbox_max_rows is None else inbox_max_rows
@@ -1440,6 +1451,8 @@ class TrellisMXPreFFNMegakernel:
         self._ws_off_sh_gu_arrive = ws_layout["sh_gu_arrive"][0]
         self._ws_off_sh_inter_fp8_ptx = ws_layout["sh_inter_fp8_ptx"][0]
         self._ws_off_sh_inter_sf = ws_layout["sh_inter_sf"][0]
+        self._ws_off_steer_dot_chunks = ws_layout["steer_dot_chunks"][0]
+        self._ws_off_steer_coeff = ws_layout["steer_coeff"][0]
         self._ws_off_pre_ctrl = ws_layout["pre_ctrl"][0]
 
         self._ws_off_woa_cursor = self._ws_off_pre_ctrl + _PRE_CTRL_WOA_CURSOR * 4
@@ -1457,6 +1470,16 @@ class TrellisMXPreFFNMegakernel:
         )
         self._ws_off_sh_gu_ready = self._ws_off_pre_ctrl + _PRE_CTRL_SH_GU_READY * 4
         self._ws_off_sh_dn_cursor = self._ws_off_pre_ctrl + _PRE_CTRL_SH_DN_CURSOR * 4
+        self._ws_off_attn_steer_done = (
+            self._ws_off_pre_ctrl + _PRE_CTRL_ATTN_STEER_DONE * 4
+        )
+        self._ws_off_attn_steer_ready = (
+            self._ws_off_pre_ctrl + _PRE_CTRL_ATTN_STEER_READY * 4
+        )
+        self._ws_off_sh2_all_done = self._ws_off_pre_ctrl + _PRE_CTRL_SH2_ALL_DONE * 4
+        self._ws_off_sh_steer_ready = (
+            self._ws_off_pre_ctrl + _PRE_CTRL_SH_STEER_READY * 4
+        )
         self._ws_off_cta_done = self._ws_off_pre_ctrl + _PRE_CTRL_CTA_DONE * 4
         self._ws_off_epoch = self._ws_off_pre_ctrl + _PRE_CTRL_EPOCH * 4
 
@@ -1468,7 +1491,10 @@ class TrellisMXPreFFNMegakernel:
         self._smem_task0_off = self._smem_union_bytes + 4
         self._smem_epoch_off = self._smem_union_bytes + 8
         self._smem_mlive_off = self._smem_union_bytes + 12
+        self._smem_any_steered_off = self._smem_union_bytes + 20
+        self._smem_steer_alpha_off = self._smem_union_bytes + 24
         self._smem_tok_valid_off = self._smem_union_bytes + 32
+        self._smem_tok_steered_off = self._smem_union_bytes + 48
         self.smem_total_words = (self._smem_union_bytes + 128) // 4
 
         self.gate_n_blocks = self.num_experts // 64
@@ -1860,6 +1886,10 @@ class TrellisMXPreFFNMegakernel:
         sh_dn_vals_base: Int64,
         sh_dn_sfa_base: Int64,
         shared_out_base: Int64,
+        total_sh_dn: Int32,
+        smem_flag: Int32,
+        steer_scale_base: Int64,
+        steer_dir_base: Int64,
     ) -> None:
         """One (tg, ot=32 output cols) MXFP8 shared down tile -> caller shared_out BF16.
 
@@ -2276,6 +2306,78 @@ class TrellisMXPreFFNMegakernel:
                         )
         cute.arch.sync_threads()
 
+        # Optional inline Point-2 shared-expert steering: 1-pass 16-subwarp
+        # deterministic chunk dot reduction over shared_out[tg_first..tg_first+tg_cnt, ot].
+        if cutlass.const_expr(self.steer_enabled):
+            smem_any_steered_sd = smem_base + Int32(self._smem_any_steered_off)
+            if ld_shared_i32(smem_any_steered_sd) != Int32(0):
+                smem_tok_steered_sd = smem_base + Int32(self._smem_tok_steered_off)
+                sub_st = tid >> Int32(4)
+                vec_st = tid & Int32(15)
+                col0_st = ot * Int32(PUSH_V2_CHUNK_COLS) + (vec_st << Int32(3))
+                active_st = Int32(1) if sub_st < tg_cnt else Int32(0)
+                tok_st = tg_first + sub_st
+                steered_st = Int32(0)
+                dot_st = Float32(0.0)
+                if active_st != Int32(0):
+                    steered_st = _is_tok_valid(smem_tok_steered_sd, tok_st)
+                    if steered_st != Int32(0):
+                        d_ptr = steer_dir_base + (col0_st.to(Int64) << Int64(2))
+                        d0, d1, d2, d3 = ld_global_nc_v4_f32(d_ptr)
+                        d4, d5, d6, d7 = ld_global_nc_v4_f32(d_ptr + Int64(16))
+                        sh_off = (
+                            tok_st.to(Int64) * Int64(LAYER_HIDDEN) + col0_st.to(Int64)
+                        ) << Int64(1)
+                        u0, u1, u2, u3 = ld_global_ca_v4_u32(shared_out_base + sh_off)
+                        x0, x1 = unpack_bf16x2_fast(u0)
+                        x2, x3 = unpack_bf16x2_fast(u1)
+                        x4, x5 = unpack_bf16x2_fast(u2)
+                        x6, x7 = unpack_bf16x2_fast(u3)
+                        dot_st = ((x0 * d0 + x1 * d1) + (x2 * d2 + x3 * d3)) + (
+                            (x4 * d4 + x5 * d5) + (x6 * d6 + x7 * d7)
+                        )
+                dot_st = dot_st + cute.arch.shuffle_sync_bfly(dot_st, offset=1)
+                dot_st = dot_st + cute.arch.shuffle_sync_bfly(dot_st, offset=2)
+                dot_st = dot_st + cute.arch.shuffle_sync_bfly(dot_st, offset=4)
+                dot_st = dot_st + cute.arch.shuffle_sync_bfly(dot_st, offset=8)
+                if (
+                    active_st != Int32(0)
+                    and steered_st != Int32(0)
+                    and vec_st == Int32(0)
+                ):
+                    st_global_cg_f32(
+                        ws_base
+                        + Int64(self._ws_off_steer_dot_chunks)
+                        + ((tok_st * Int32(PUSH_V2_CHUNKS) + ot).to(Int64) << Int64(2)),
+                        dot_st,
+                    )
+                cute.arch.sync_threads()
+                if tid == Int32(0):
+                    prev_sh2 = atom_add_acq_rel_gpu_i32(
+                        ws_base + Int64(self._ws_off_sh2_all_done), Int32(1)
+                    )
+                    st_shared_i32(
+                        smem_flag,
+                        Int32(1) if prev_sh2 == total_sh_dn - Int32(1) else Int32(0),
+                    )
+                cute.arch.sync_threads()
+                if ld_shared_i32(smem_flag) == Int32(1):
+                    finalize_steer_coeffs(
+                        m_live,
+                        tid,
+                        LAYER_THREADS,
+                        smem_base + Int32(self._smem_steer_alpha_off),
+                        smem_tok_steered_sd,
+                        ws_base + Int64(self._ws_off_steer_dot_chunks),
+                        steer_scale_base,
+                        ws_base + Int64(self._ws_off_steer_coeff),
+                    )
+                    cute.arch.sync_threads()
+                    if tid == Int32(0):
+                        st_release_gpu_u32(
+                            ws_base + Int64(self._ws_off_sh_steer_ready), Uint32(1)
+                        )
+
     @cute.jit
     def __call__(
         self,
@@ -2319,6 +2421,10 @@ class TrellisMXPreFFNMegakernel:
         shared_out: cute.Pointer,
         ws: cute.Pointer,
         peer_ptrs: cute.Pointer,
+        steer_scale: cute.Pointer,
+        steer_alpha: cute.Pointer,
+        steer_dir: cute.Pointer,
+        steer_gain_delta: cute.Pointer,
         # Scalars
         m_tokens: Int32,
         o_stride: Int32,
@@ -2376,6 +2482,10 @@ class TrellisMXPreFFNMegakernel:
             cute.make_tensor(shared_out, flat),
             cute.make_tensor(ws, flat),
             cute.make_tensor(peer_ptrs, flat),
+            cute.make_tensor(steer_scale, flat),
+            cute.make_tensor(steer_alpha, flat),
+            cute.make_tensor(steer_dir, flat),
+            cute.make_tensor(steer_gain_delta, flat),
             m_tokens,
             o_stride,
             ffn_norm_is_bf16,
@@ -2439,6 +2549,10 @@ class TrellisMXPreFFNMegakernel:
         shared_out: cute.Tensor,
         ws: cute.Tensor,
         peer_ptrs: cute.Tensor,
+        steer_scale: cute.Tensor,
+        steer_alpha: cute.Tensor,
+        steer_dir: cute.Tensor,
+        steer_gain_delta: cute.Tensor,
         m_tokens: Int32,
         o_stride: Int32,
         ffn_norm_is_bf16: Int32,
@@ -2511,6 +2625,45 @@ class TrellisMXPreFFNMegakernel:
             smem_mlive,
             smem_tok_valid,
         )
+
+        # Read mutable steer_scale / steer_alpha strictly after griddepcontrol_wait();
+        # canonical s_t == 0.0 (+0.0 and -0.0) skips all steering work (0-ULP parity).
+        if cutlass.const_expr(self.steer_enabled):
+            smem_any_steered = smem_base + Int32(self._smem_any_steered_off)
+            smem_steer_alpha = smem_base + Int32(self._smem_steer_alpha_off)
+            smem_tok_steered = smem_base + Int32(self._smem_tok_steered_off)
+            if tid == Int32(0):
+                s_scale_base = get_ptr_as_int64(steer_scale, Int64(0))
+                s_alpha_base = get_ptr_as_int64(steer_alpha, Int64(0))
+                s_alpha_v = ld_global_cg_f32(s_alpha_base)
+                m_live_st = ld_shared_i32(smem_mlive)
+                st0 = Uint32(0)
+                st1 = Uint32(0)
+                st2 = Uint32(0)
+                any_st = Int32(0)
+                t_st = Int32(0)
+                while t_st < m_live_st:
+                    if _is_tok_valid(smem_tok_valid, t_st) != Int32(0):
+                        s_t = ld_global_cg_f32(
+                            s_scale_base + (t_st.to(Int64) << Int64(2))
+                        )
+                        if s_t != Float32(0.0):
+                            any_st = Int32(1)
+                            bit_v = Uint32(1) << (t_st & Int32(31)).to(Uint32)
+                            w_idx = t_st >> Int32(5)
+                            if w_idx == Int32(0):
+                                st0 = st0 | bit_v
+                            elif w_idx == Int32(1):
+                                st1 = st1 | bit_v
+                            else:
+                                st2 = st2 | bit_v
+                    t_st = t_st + Int32(1)
+                st_shared_i32(smem_any_steered, any_st)
+                st_shared_f32(smem_steer_alpha, s_alpha_v)
+                st_shared_i32(smem_tok_steered + Int32(0), st0.to(Int32))
+                st_shared_i32(smem_tok_steered + Int32(4), st1.to(Int32))
+                st_shared_i32(smem_tok_steered + Int32(8), st2.to(Int32))
+            cute.arch.sync_threads()
 
         # =====================================================================
         # STAGE A: Attention Tail (invRoPE + wo_a + wo_b + Push-v2 J_XA + J_OWNA)
@@ -2713,6 +2866,11 @@ class TrellisMXPreFFNMegakernel:
                             ws_off_wob_chunk_done=self._ws_off_wob_chunk_done,
                         )
                     if do_xa != Int32(0):
+                        steer_scale_xa = Int64(0)
+                        steer_dir_xa = Int64(0)
+                        if cutlass.const_expr(self.steer_enabled):
+                            steer_scale_xa = get_ptr_as_int64(steer_scale, Int64(0))
+                            steer_dir_xa = get_ptr_as_int64(steer_dir, Int64(0))
                         run_xa_chunk(
                             xa_chunk,
                             m_tokens,
@@ -2733,6 +2891,20 @@ class TrellisMXPreFFNMegakernel:
                             ws_off_y_wob_local=self._ws_off_y_wob_local,
                             ws_off_y_attn=self._ws_off_y_attn,
                             ws_off_xa_chunk_done=self._ws_off_xa_chunk_done,
+                            steer_enabled=self.steer_enabled,
+                            smem_flag=smem_flag,
+                            smem_any_steered=smem_base
+                            + Int32(self._smem_any_steered_off),
+                            smem_steer_alpha=smem_base
+                            + Int32(self._smem_steer_alpha_off),
+                            smem_tok_steered=smem_base
+                            + Int32(self._smem_tok_steered_off),
+                            steer_scale_base=steer_scale_xa,
+                            steer_dir_base=steer_dir_xa,
+                            ws_off_steer_dot_chunks=self._ws_off_steer_dot_chunks,
+                            ws_off_steer_coeff=self._ws_off_steer_coeff,
+                            ws_off_attn_steer_done=self._ws_off_attn_steer_done,
+                            ws_off_attn_steer_ready=self._ws_off_attn_steer_ready,
                         )
                     if cutlass.const_expr(not lockfree_wob):
                         if m_live_b == Int32(0):
@@ -2766,6 +2938,13 @@ class TrellisMXPreFFNMegakernel:
                         if cutlass.const_expr(self.max_rows == 8)
                         else (ow_idx % owna_spans)
                     )
+                    steer_scale_ow = Int64(0)
+                    steer_dir_ow = Int64(0)
+                    steer_gain_ow = Int64(0)
+                    if cutlass.const_expr(self.steer_enabled):
+                        steer_scale_ow = get_ptr_as_int64(steer_scale, Int64(0))
+                        steer_dir_ow = get_ptr_as_int64(steer_dir, Int64(0))
+                        steer_gain_ow = get_ptr_as_int64(steer_gain_delta, Int64(0))
                     run_owna_slice(
                         s_ow,
                         span_ow,
@@ -2791,6 +2970,14 @@ class TrellisMXPreFFNMegakernel:
                         ws_off_xa_chunk_done=self._ws_off_xa_chunk_done,
                         ws_off_owna_done=self._ws_off_owna_done,
                         ws_off_owna_ready=self._ws_off_owna_ready,
+                        steer_enabled=self.steer_enabled,
+                        smem_any_steered=smem_base + Int32(self._smem_any_steered_off),
+                        smem_tok_steered=smem_base + Int32(self._smem_tok_steered_off),
+                        steer_scale_base=steer_scale_ow,
+                        steer_dir_base=steer_dir_ow,
+                        steer_gain_delta_base=steer_gain_ow,
+                        ws_off_steer_coeff=self._ws_off_steer_coeff,
+                        ws_off_attn_steer_ready=self._ws_off_attn_steer_ready,
                     )
             else:
                 owna_active = Int32(1)
@@ -2815,6 +3002,13 @@ class TrellisMXPreFFNMegakernel:
                             if cutlass.const_expr(self.max_rows == 8)
                             else (ow_idx % owna_spans)
                         )
+                        steer_scale_ow = Int64(0)
+                        steer_dir_ow = Int64(0)
+                        steer_gain_ow = Int64(0)
+                        if cutlass.const_expr(self.steer_enabled):
+                            steer_scale_ow = get_ptr_as_int64(steer_scale, Int64(0))
+                            steer_dir_ow = get_ptr_as_int64(steer_dir, Int64(0))
+                            steer_gain_ow = get_ptr_as_int64(steer_gain_delta, Int64(0))
                         run_owna_slice(
                             s_ow,
                             span_ow,
@@ -2840,6 +3034,16 @@ class TrellisMXPreFFNMegakernel:
                             ws_off_xa_chunk_done=self._ws_off_xa_chunk_done,
                             ws_off_owna_done=self._ws_off_owna_done,
                             ws_off_owna_ready=self._ws_off_owna_ready,
+                            steer_enabled=self.steer_enabled,
+                            smem_any_steered=smem_base
+                            + Int32(self._smem_any_steered_off),
+                            smem_tok_steered=smem_base
+                            + Int32(self._smem_tok_steered_off),
+                            steer_scale_base=steer_scale_ow,
+                            steer_dir_base=steer_dir_ow,
+                            steer_gain_delta_base=steer_gain_ow,
+                            ws_off_steer_coeff=self._ws_off_steer_coeff,
+                            ws_off_attn_steer_ready=self._ws_off_attn_steer_ready,
                         )
                         if total_owna <= Int32(self.grid_ctas):
                             owna_active = Int32(0)
@@ -3235,6 +3439,11 @@ class TrellisMXPreFFNMegakernel:
                 cute.arch.sync_threads()
                 sh_dn_vals_base = get_ptr_as_int64(sh_dn_vals, Int64(0))
                 sh_dn_sfa_base = get_ptr_as_int64(sh_dn_scale_mma, Int64(0))
+                steer_scale_sh = Int64(0)
+                steer_dir_sh = Int64(0)
+                if cutlass.const_expr(self.steer_enabled):
+                    steer_scale_sh = get_ptr_as_int64(steer_scale, Int64(0))
+                    steer_dir_sh = get_ptr_as_int64(steer_dir, Int64(0))
                 while sd_t < total_sh_dn:
                     sd_tg = (
                         Int32(0)
@@ -3262,6 +3471,10 @@ class TrellisMXPreFFNMegakernel:
                         sh_dn_vals_base,
                         sh_dn_sfa_base,
                         shared_out_base,
+                        total_sh_dn,
+                        smem_flag,
+                        steer_scale_sh,
+                        steer_dir_sh,
                     )
                     if cutlass.const_expr(max_sh_dn <= self.grid_ctas):
                         sd_t = total_sh_dn
@@ -3275,6 +3488,60 @@ class TrellisMXPreFFNMegakernel:
                             smem_task0,
                             pre_sync=True,
                         )
+
+        # Optional inline Point-2 shared-expert steering update: 1-wave coalesced
+        # in-place BF16 transform on shared_out[0..m_live_f) after sh_steer_ready.
+        if cutlass.const_expr(self.steer_enabled):
+            smem_any_steered_f = smem_base + Int32(self._smem_any_steered_off)
+            if total_sh_dn > Int32(0) and ld_shared_i32(smem_any_steered_f) != Int32(0):
+                if tid_f == Int32(0):
+                    spin_wait_ge_u32(
+                        ws_base + Int64(self._ws_off_sh_steer_ready), Uint32(1)
+                    )
+                cute.arch.sync_threads()
+                smem_tok_steered_f = smem_base + Int32(self._smem_tok_steered_off)
+                steer_dir_base_f = get_ptr_as_int64(steer_dir, Int64(0))
+                total_vecs_st = m_live_f * Int32(LAYER_HIDDEN // 8)
+                grid_threads_st = Int32(self.grid_ctas * LAYER_THREADS)
+                v_idx = bid * Int32(LAYER_THREADS) + tid_f
+                while v_idx < total_vecs_st:
+                    tok_v = v_idx // Int32(LAYER_HIDDEN // 8)
+                    if _is_tok_valid(smem_tok_steered_f, tok_v) != Int32(0):
+                        col_v = (v_idx % Int32(LAYER_HIDDEN // 8)) << Int32(3)
+                        coeff_v = ld_global_cg_f32(
+                            ws_base
+                            + Int64(self._ws_off_steer_coeff)
+                            + (tok_v.to(Int64) << Int64(2))
+                        )
+                        d_ptr = steer_dir_base_f + (col_v.to(Int64) << Int64(2))
+                        d0, d1, d2, d3 = ld_global_nc_v4_f32(d_ptr)
+                        d4, d5, d6, d7 = ld_global_nc_v4_f32(d_ptr + Int64(16))
+                        sh_off = (
+                            tok_v.to(Int64) * Int64(LAYER_HIDDEN) + col_v.to(Int64)
+                        ) << Int64(1)
+                        u0, u1, u2, u3 = ld_global_cg_v4_u32(shared_out_base + sh_off)
+                        s0, s1 = unpack_bf16x2_fast(u0)
+                        s2, s3 = unpack_bf16x2_fast(u1)
+                        s4, s5 = unpack_bf16x2_fast(u2)
+                        s6, s7 = unpack_bf16x2_fast(u3)
+                        o0 = pack_bf16x2_rn(
+                            bf_round_f32(s0 - coeff_v * d0),
+                            bf_round_f32(s1 - coeff_v * d1),
+                        )
+                        o1 = pack_bf16x2_rn(
+                            bf_round_f32(s2 - coeff_v * d2),
+                            bf_round_f32(s3 - coeff_v * d3),
+                        )
+                        o2 = pack_bf16x2_rn(
+                            bf_round_f32(s4 - coeff_v * d4),
+                            bf_round_f32(s5 - coeff_v * d5),
+                        )
+                        o3 = pack_bf16x2_rn(
+                            bf_round_f32(s6 - coeff_v * d6),
+                            bf_round_f32(s7 - coeff_v * d7),
+                        )
+                        st_global_cg_v4_u32(shared_out_base + sh_off, o0, o1, o2, o3)
+                    v_idx = v_idx + grid_threads_st
 
         # Zero padded tail rows [m_live .. m_tokens) in shared_out
         if m_live_f < m_tokens:
@@ -4201,6 +4468,7 @@ def _compile_trellismx_pre_ffn_cached(
     p8_input_mode: str,
     two_shot_w0_min: int = PUSH_V2_TWO_SHOT_W0_MIN_M,
     inbox_max_rows: int | None = None,
+    steer_enabled: bool = False,
 ):
     resolved_inbox_rows = max_rows if inbox_max_rows is None else int(inbox_max_rows)
     kernel = TrellisMXPreFFNMegakernel(
@@ -4219,6 +4487,7 @@ def _compile_trellismx_pre_ffn_cached(
         p8_input_mode=p8_input_mode,
         two_shot_w0_min=two_shot_w0_min,
         inbox_max_rows=resolved_inbox_rows,
+        steer_enabled=steer_enabled,
     )
     key = (
         str(mode),
@@ -4236,18 +4505,23 @@ def _compile_trellismx_pre_ffn_cached(
         str(p8_input_mode),
         int(two_shot_w0_min),
         int(resolved_inbox_rows),
+        bool(steer_enabled),
     )
 
     def dummy(align: int = 16):
         return make_ptr(cutlass.Uint8, 128, cute.AddressSpace.gmem, assumed_align=align)
 
-    ptrs = [dummy(16) for _ in range(38)]
+    ptrs = [dummy(16) for _ in range(42)]
     ptrs[23] = dummy(1)  # image_mask
     ptrs[24] = dummy(4)  # num_valid_tokens
     ptrs[25] = dummy(8)  # positions
     ptrs[33] = dummy(4)  # topk_ids_out
     ptrs[34] = dummy(4)  # topk_weights_out
     ptrs[37] = dummy(8)  # peer_ptrs
+    ptrs[38] = dummy(4)  # steer_scale
+    ptrs[39] = dummy(4)  # steer_alpha
+    ptrs[40] = dummy(16)  # steer_dir
+    ptrs[41] = dummy(4)  # steer_gain_delta
 
     with torch.cuda.device(device_index):
         raise_if_kernel_resolution_frozen(
@@ -4297,6 +4571,7 @@ def _compile_trellismx_pre_ffn_cached(
             "p8_input_mode": str(p8_input_mode),
             "two_shot_w0_min": int(two_shot_w0_min),
             "inbox_max_rows": int(resolved_inbox_rows),
+            "steer_enabled": bool(steer_enabled),
         },
     )
 
@@ -4318,6 +4593,7 @@ def compile_trellismx_pre_ffn(
     p8_input_mode: str = "1plane",
     two_shot_w0_min: int = PUSH_V2_TWO_SHOT_W0_MIN_M,
     inbox_max_rows: int | None = None,
+    steer_enabled: bool = False,
     device: torch.device | int | None = None,
 ):
     """Precompile and cache a specialized ``TrellisMXPreFFNMegakernel``."""
@@ -4348,6 +4624,7 @@ def compile_trellismx_pre_ffn(
         str(p8_input_mode),
         int(two_shot_w0_min),
         resolved_inbox_rows,
+        bool(steer_enabled),
     )
 
 
@@ -4417,6 +4694,12 @@ def launch_trellismx_pre_ffn(
     world_size: int = 1,
     two_shot_w0_min: int = PUSH_V2_TWO_SHOT_W0_MIN_M,
     inbox_max_rows: int | None = None,
+    # Optional inline per-token rank-1 steering (Point 1: y_attn [full_tail], Point 2: shared_out)
+    steer_scale: torch.Tensor | None = None,
+    steer_alpha: torch.Tensor | None = None,
+    steer_dir: torch.Tensor | None = None,
+    steer_gain_delta: torch.Tensor | None = None,
+    steer_enabled: bool | None = None,
     compiled: Any | None = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Launch ``TrellisMXPreFFNMegakernel`` and return ``(topk_ids_out, topk_weights_out, shared_out)``."""
@@ -4562,6 +4845,23 @@ def launch_trellismx_pre_ffn(
     has_valid_tokens = 1 if num_valid_tokens is not None else 0
     valid_tokens_t = num_valid_tokens if has_valid_tokens else dummy
     positions_mode, positions_t = validate_positions_tensor(positions, m_tokens, dummy)
+    (
+        resolved_steer_enabled,
+        steer_scale_t,
+        steer_alpha_t,
+        steer_dir_t,
+        steer_gain_delta_t,
+    ) = validate_steering_inputs(
+        steer_enabled=steer_enabled,
+        steer_scale=steer_scale,
+        steer_alpha=steer_alpha,
+        steer_dir=steer_dir,
+        steer_gain_delta=steer_gain_delta,
+        require_gain_delta=full_tail,
+        require_cuda=True,
+        m_tokens=m_tokens,
+        dummy=dummy,
+    )
     sh_dn_k_stride = validate_sh_dn_k_stride(intermediate, sh_dn_vals)
 
     if compiled is None:
@@ -4581,6 +4881,7 @@ def launch_trellismx_pre_ffn(
             p8_input_mode=p8_input_mode,
             two_shot_w0_min=two_shot_w0_min,
             inbox_max_rows=inbox_max_rows,
+            steer_enabled=resolved_steer_enabled,
             device=shared_out.device,
         )
     else:
@@ -4598,6 +4899,7 @@ def launch_trellismx_pre_ffn(
             "score_func": str(score_func),
             "use_pdl": bool(use_pdl),
             "two_shot_w0_min": int(two_shot_w0_min),
+            "steer_enabled": bool(resolved_steer_enabled),
         }
         if sm_count is not None:
             expected_meta["sm_count"] = resolve_persistent_sm_count(sm_count)
@@ -4655,6 +4957,10 @@ def launch_trellismx_pre_ffn(
             _tensor_ptr(shared_out),
             _tensor_ptr(ws),
             _tensor_ptr(peer_ptrs_t, 8),
+            _tensor_ptr(steer_scale_t, 4),
+            _tensor_ptr(steer_alpha_t, 4),
+            _tensor_ptr(steer_dir_t, 16),
+            _tensor_ptr(steer_gain_delta_t, 4),
             Int32(m_tokens),
             Int32(o_stride_val),
             Int32(ffn_norm_is_bf16),

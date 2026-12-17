@@ -652,6 +652,7 @@ def test_persistent_megakernels_enforce_and_record_min_compute_sms(monkeypatch):
                 "use_pdl": True,
                 "two_shot_w0_min": tmx_mod.PUSH_V2_TWO_SHOT_W0_MIN_M,
                 "inbox_max_rows": 8,
+                "steer_enabled": False,
             },
         )
         post_h = attach_compiled_meta(

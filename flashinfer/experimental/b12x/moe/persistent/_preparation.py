@@ -218,8 +218,9 @@ def _reject_steering_kwargs(kwargs: dict[str, Any]) -> None:
         raise ValueError(
             "b12x.moe.persistent plan()/bind()/run() does not yet support inline "
             f"steering kwargs ({', '.join(bad)}); use compile_w4a8_persistent_layer / "
-            "launch_w4a8_persistent_layer or compile_w4a8_persistent_ffn / "
-            "launch_w4a8_persistent_ffn directly"
+            "launch_w4a8_persistent_layer, compile_w4a8_persistent_ffn / "
+            "launch_w4a8_persistent_ffn, or compile_trellismx_pre_ffn / "
+            "launch_trellismx_pre_ffn directly"
         )
 
 
