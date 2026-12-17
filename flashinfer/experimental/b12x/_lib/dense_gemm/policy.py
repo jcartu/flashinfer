@@ -365,6 +365,62 @@ def _use_low_sm_mxfp8_large_prefill_bk64(
     return n >= 2048
 
 
+def _use_high_sm_mxfp8_128x256_bk64_prefill(
+    m: int,
+    expected_m: Optional[int],
+    n: int,
+    k: Optional[int],
+    sm_count: int,
+    *,
+    block_fp8: bool = False,
+    plain_fp8: bool = False,
+    sfb_k_replicated: bool = False,
+) -> bool:
+    """Select (128, 256, 64) for large high-SM MXFP8 prefill shapes."""
+    return bool(
+        not block_fp8
+        and not plain_fp8
+        and not sfb_k_replicated
+        and expected_m is not None
+        and m >= 512
+        and expected_m >= 1536
+        and n >= 4096
+        and n % 16 == 0
+        and k is not None
+        and k >= 5120
+        and k % 128 == 0
+        and not _use_low_sm_dense_tactics(sm_count)
+        and not _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count)
+    )
+
+
+def _use_sm120_mxfp8_128x256_bk64_prefill(
+    m: int,
+    expected_m: Optional[int],
+    n: int,
+    k: Optional[int],
+    sm_count: int,
+    *,
+    block_fp8: bool = False,
+    plain_fp8: bool = False,
+    sfb_k_replicated: bool = False,
+) -> bool:
+    """Select (128, 256, 64) on high-SM SM120 (>=128 SMs, e.g. RTX 5090)."""
+    return bool(
+        _use_high_sm_mxfp8_128x256_bk64_prefill(
+            m,
+            expected_m,
+            n,
+            k,
+            sm_count,
+            block_fp8=block_fp8,
+            plain_fp8=plain_fp8,
+            sfb_k_replicated=sfb_k_replicated,
+        )
+        and sm_count >= 128
+    )
+
+
 def _select_mxfp8_tile_k(
     m: int,
     n: int,
@@ -374,10 +430,22 @@ def _select_mxfp8_tile_k(
     *,
     batch: int = 1,
     plain_fp8: bool = False,
+    sfb_k_replicated: bool = False,
+    allow_128x256: bool = True,
 ) -> int:
     if k % 128 != 0 and k % 64 == 0:
         return 64
     plan_m = expected_m if expected_m is not None else m
+    if allow_128x256 and _use_sm120_mxfp8_128x256_bk64_prefill(
+        m,
+        expected_m,
+        n,
+        k,
+        sm_count,
+        plain_fp8=plain_fp8,
+        sfb_k_replicated=sfb_k_replicated,
+    ):
+        return 64
     if _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count, batch=batch):
         return 64
     if _use_low_sm_mxfp8_large_prefill_bk64(
@@ -513,6 +581,8 @@ def _select_default_dense_gemm_plan(
     select_swapped_output_storage: bool = False,
     allow_fp4_swap: bool = True,
     batch: int = 1,
+    sfb_k_replicated: bool = False,
+    allow_128x256: bool = True,
 ) -> _DenseGemmPlan:
     tile = _select_default_mma_tiler_mn(
         m,
@@ -524,6 +594,22 @@ def _select_default_dense_gemm_plan(
         k=k,
         batch=batch,
     )
+    use_128x256 = (
+        is_mxfp8
+        and allow_128x256
+        and _use_sm120_mxfp8_128x256_bk64_prefill(
+            m,
+            expected_m,
+            n,
+            k,
+            sm_count,
+            block_fp8=block_fp8,
+            plain_fp8=plain_fp8,
+            sfb_k_replicated=sfb_k_replicated,
+        )
+    )
+    if use_128x256 and not select_swapped_output_storage:
+        tile = (128, 256)
     plan_m = expected_m if expected_m is not None else m
     if block_fp8 and _select_block_fp8_decode_slices(plan_m, n, k, sm_count) > 1:
         tile = (32, 64)
@@ -645,6 +731,7 @@ def _select_default_dense_gemm_plan(
         and expected_m >= 2048
         and k >= 8192
         and (n + 127) // 128 < sm_count
+        and not use_128x256
         and not _use_high_sm_mxfp8_bk64_prefill(expected_m, n, k, sm_count, batch=batch)
     ):
         # Deep-K prefill reloads the full weight matrix once per M tile. A

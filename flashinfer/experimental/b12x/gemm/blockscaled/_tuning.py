@@ -28,9 +28,8 @@ from b12x.preparation.tuning import (
 )
 from b12x._lib.dense_gemm.config import (
     PREFILL_128X256_VARIANTS as _PREFILL_128X256_VARIANTS,
-    prefill_variant_flags,
 )
-from b12x.gemm._tuning import _codegen_snapshot, _is_sm121_device
+from b12x.gemm._tuning import _codegen_snapshot
 
 MXFP8_PREFILL_MIN_ROWS = 2048
 _MXFP8_TC_GEMV_LARGE_K_MAX_M = 20
@@ -170,6 +169,7 @@ def quantized_query(query, *, expected_m):
         in_features=query.padded_in_features,
         out_features=query.out_features,
         output_mode="functional" if functional else "provided",
+        workspace_form=query.workspace_form,
         alpha_mode="unit" if functional else "tensor",
         expected_m=expected_m,
         overrides=FrozenMapping({"load_path": "tma", "swap_ab": False})
@@ -629,7 +629,23 @@ def _default_config(query, device):
         and (
             not query.source_contiguous
             or query.num_tokens <= 28
-            or (sm120 and query.num_tokens <= 48 and query.out_features <= 5120)
+            or (
+                sm120
+                and query.out_features <= 5120
+                and (
+                    (query.num_tokens <= 48 and query.out_features < 1152)
+                    or (
+                        query.num_tokens <= 32
+                        and query.in_features > 5120
+                        and not query.source_contiguous
+                    )
+                    or (
+                        query.num_tokens <= 32
+                        and query.out_features >= 2048
+                        and query.in_features >= 1536
+                    )
+                )
+            )
             or (
                 sm121
                 and query.num_tokens <= 32
@@ -1363,23 +1379,9 @@ def _validate_config(query, config, device):
                 raise ValueError(
                     "prefill_variant='v15_241_sk' requires workspace_form='provided'"
                 )
-            from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+            from b12x.gemm._tuning import _prefill_workspace_bytes
 
-            sm_count = (
-                int(device.sm_count)
-                if device is not None and getattr(device, "sm_count", None)
-                else 188
-            )
-            if (
-                streamk_required_bytes(
-                    query.num_tokens,
-                    query.out_features,
-                    1,
-                    query.padded_in_features,
-                    sm_count,
-                )
-                <= 0
-            ):
+            if not _prefill_workspace_bytes(inner, device, config.prefill_variant):
                 raise ValueError(
                     "prefill_variant='v15_241_sk' requires Stream-K eligible geometry"
                 )
@@ -1609,39 +1611,23 @@ def _tuning_parameters(query, device):
             if ew not in prq_warp_values:
                 prq_warp_values.append(ew)
 
-    from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
-
     race_prefill_variants = (
         query.recipe == "mxfp8"
         and query.activation_mode != "a16"
         and query.num_tokens >= 512
     )
-    sm_count_for_sk = (
-        int(device.sm_count)
-        if device is not None and getattr(device, "sm_count", None)
-        else 188
-    )
-    sk_bytes_for_params = streamk_required_bytes(
-        query.num_tokens,
-        query.out_features,
-        1,
-        query.padded_in_features,
-        sm_count_for_sk,
-    )
-    prefill_sk_eligible = (
-        race_prefill_variants
-        and query.workspace_form == "provided"
-        and sk_bytes_for_params > 0
-        and (
+    active_prefill_variants = _PREFILL_128X256_VARIANTS[:2]
+    if race_prefill_variants and query.workspace_form == "provided":
+        from b12x.gemm._tuning import _prefill_workspace_bytes
+        from ._preparation import _quantized_base_layout
+
+        prefill = quantized_query(query, expected_m=quantized_expected_m(query))
+        sk_bytes = _prefill_workspace_bytes(prefill, device, "v15_241_sk")
+        if sk_bytes and (
             query.workspace_nbytes is None
-            or query.workspace_nbytes >= sk_bytes_for_params
-        )
-    )
-    active_prefill_variants = (
-        _PREFILL_128X256_VARIANTS
-        if prefill_sk_eligible
-        else _PREFILL_128X256_VARIANTS[:2]
-    )
+            or query.workspace_nbytes >= _quantized_base_layout(query, 1)[2] + sk_bytes
+        ):
+            active_prefill_variants = _PREFILL_128X256_VARIANTS
 
     def _is_128x256_dense(dense) -> bool:
         return (
@@ -2056,58 +2042,22 @@ def _tuning_parameters(query, device):
 def _equivalence(query, device, config):
     if config.mode == "quantized":
         dense = config.dense_config
-        if dense is None and query.recipe in ("nvfp4", "mxfp4", "mxfp8"):
-            from b12x.gemm._tuning import TUNING as DENSE_TUNING
-
-            inner = quantized_query(query, expected_m=quantized_expected_m(query))
-            dense = DENSE_TUNING.config_payload(
-                DENSE_TUNING.default_config(inner, device)
-            )
         pv = config.prefill_variant
-        if (
-            pv is None
-            and dense is not None
-            and query.recipe == "mxfp8"
-            and dense.get("tile_m") == 128
-            and dense.get("tile_n") == 256
-            and not dense.get("swap_ab")
-            and (dense.get("split_k_slices") or 1) == 1
+        if query.recipe in ("nvfp4", "mxfp4", "mxfp8") and (
+            dense is None or dense["tile_n"] == 256
         ):
-            if (
-                config.dense_config is None
-                and _is_sm121_device(device)
-                and dense.get("tile_k") == 64
-            ):
-                pv = "v15_241_dp"
-            else:
-                from b12x._lib.dense_gemm._prefill_128x256 import (
-                    streamk_should_auto_enable,
-                )
+            from b12x.gemm._tuning import TUNING as DENSE_TUNING
+            from ._preparation import _resolved_dense
 
-                sm_c = (
-                    int(device.sm_count)
-                    if device is not None and getattr(device, "sm_count", None)
-                    else 188
-                )
-                pv = (
-                    "v15_241_sk"
-                    if streamk_should_auto_enable(
-                        query.num_tokens,
-                        query.out_features,
-                        1,
-                        query.padded_in_features,
-                        sm_c,
-                    )
-                    else "v15_421_dp"
-                )
-        dense_dict = None if dense is None else dense.to_dict()
-        if (
-            dense_dict is not None
-            and pv is not None
-            and "prefill_variant" in dense_dict
-        ):
-            dense_dict = dict(dense_dict)
+            identity = getattr(device, "identity", device)
+            inner, resolved = _resolved_dense(
+                query, config, identity, quantized_expected_m(query)
+            )
+            dense_dict = DENSE_TUNING.equivalence_key(inner, identity, resolved)
+            pv = dense_dict["prefill_variant"]
             dense_dict["prefill_variant"] = None
+        else:
+            dense_dict = None if dense is None else dense.to_dict()
         return {
             "mode": "quantized",
             "fuse_swiglu": config.fuse_swiglu,
@@ -2213,7 +2163,7 @@ TUNING = TuningContract(
     validate_query=_validate_query,
     validate_config=_validate_config,
     default_config=_default_config,
-    candidate_contract_version=80,
+    candidate_contract_version=81,
     knobs=(
         Knob(
             name="mode", values=("a16", "quantized"), binding=ParameterBinding.COMPILE

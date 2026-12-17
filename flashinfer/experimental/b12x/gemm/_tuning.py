@@ -564,6 +564,37 @@ def _effective_sm_count(query, device):
     return getattr(device, "sm_count", None)
 
 
+def _prefill_workspace_bytes(query, device, variant):
+    """Only automatic Stream-K may fall back to DP to fit a caller's limit."""
+    if query.workspace_form != "provided":
+        return 0
+    from b12x._lib.dense_gemm.preparation import _prefill_128x256_streamk_bytes
+
+    needed = _prefill_128x256_streamk_bytes(
+        query.max_rows,
+        query.out_features,
+        query.batch,
+        query.in_features,
+        _effective_sm_count(query, device) or 188,
+        _prefill_variant_flags(variant)[1],
+    )
+    if (
+        variant is None
+        and query.workspace_nbytes is not None
+        and query.workspace_nbytes < needed
+    ):
+        return 0
+    return needed
+
+
+def _equivalence(query, device, config):
+    payload = vars(config).copy()
+    if config.tile_n == 256 and config.prefill_variant is None:
+        sk_bytes = _prefill_workspace_bytes(query, device, None)
+        payload["prefill_variant"] = "v15_241_sk" if sk_bytes else "v15_421_dp"
+    return payload
+
+
 def _is_sm121_device(device) -> bool:
     return getattr(device, "compute_capability", None) == (12, 1)
 
@@ -738,16 +769,7 @@ def validate_config(query, config, device):
                 raise ValueError(
                     "dense prefill_variant='v15_241_sk' requires workspace_form='provided'"
                 )
-            from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
-
-            sm_count = int(effective_sm_count) if effective_sm_count else 188
-            sk_bytes = streamk_required_bytes(
-                query.max_rows,
-                query.out_features,
-                query.batch,
-                query.in_features,
-                sm_count,
-            )
+            sk_bytes = _prefill_workspace_bytes(query, device, config.prefill_variant)
             if sk_bytes <= 0:
                 raise ValueError(
                     "dense prefill_variant='v15_241_sk' requires Stream-K eligible geometry"
@@ -1118,16 +1140,7 @@ def _parameters(query, device):
             )
         )
 
-    from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
-
-    sm_count_for_sk = int(effective_sm_count) if effective_sm_count else 188
-    sk_bytes_for_params = streamk_required_bytes(
-        query.max_rows,
-        query.out_features,
-        query.batch,
-        query.in_features,
-        sm_count_for_sk,
-    )
+    sk_bytes_for_params = _prefill_workspace_bytes(query, device, "v15_241_sk")
     prefill_sk_eligible = (
         query.recipe == "mxfp8"
         and query.entry_point in ("gemm.mm", "gemm.blockscaled.mm")
@@ -1333,7 +1346,7 @@ TUNING = TuningContract(
     default_config=default_config,
     validate_query=_validate_query,
     validate_config=validate_config,
-    candidate_contract_version=52,
+    candidate_contract_version=53,
     knobs=(
         Knob(name="backend", values=("cutedsl",), binding=ParameterBinding.COMPILE),
         Knob(name="tile_m", values=(16, 32, 64, 128), binding=ParameterBinding.COMPILE),
@@ -1388,4 +1401,5 @@ TUNING = TuningContract(
         ),
     ),
     parameters=_parameters,
+    equivalence_key=_equivalence,
 )

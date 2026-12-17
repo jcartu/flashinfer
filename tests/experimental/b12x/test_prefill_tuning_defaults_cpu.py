@@ -311,8 +311,8 @@ def test_dense_gemm_streamk_auto_swiglu_direct_and_compact_predicates() -> None:
 
     # Compact efficiency predicates on dense, blockscaled, and wo_projection preserve
     # default membership and off <= default <= audit while pruning dominated configs.
-    assert DENSE_TUNING.candidate_contract_version == 52
-    assert BS_TUNING.candidate_contract_version == 80
+    assert DENSE_TUNING.candidate_contract_version == 53
+    assert BS_TUNING.candidate_contract_version == 81
     dq = DenseGemmQuery(
         recipe="mxfp8",
         entry_point="gemm.mm",
@@ -481,8 +481,9 @@ def test_blockscaled_3d_preencoded_qb_races_prefill_variants_and_auto_sk_guard()
     assert q.entry_point == "gemm.blockscaled.mm"
 
     choices = [cfg for _, cfg in DENSE_TUNING.choices(q, SM120)]
+    # Automatic DP and explicit DP share one candidate after deduplication.
     variants_128x256 = {
-        cfg.prefill_variant
+        DENSE_TUNING.equivalence_key(q, SM120, cfg)["prefill_variant"]
         for cfg in choices
         if (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (128, 256, 64)
         and not cfg.swap_ab

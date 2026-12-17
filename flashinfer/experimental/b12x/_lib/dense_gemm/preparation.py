@@ -227,7 +227,14 @@ def _lower_dense_gemm(
             128
             if block_fp8
             else _select_mxfp8_tile_k(
-                m, n, k, expected_m, sm_count, batch=l, plain_fp8=plain_fp8
+                m,
+                n,
+                k,
+                expected_m,
+                sm_count,
+                batch=l,
+                plain_fp8=plain_fp8,
+                sfb_k_replicated=sfb_k_replicated,
             )
         )
     elif ab_dtype in ("float6_e3m2fn", "float6_e2m3fn"):
@@ -520,6 +527,7 @@ def _lower_dense_gemm(
                 n=n,
             ),
             batch=l,
+            sfb_k_replicated=sfb_k_replicated,
         )
         if mma_tiler_mn is None:
             mma_tiler_mn = default_plan.mma_tiler_mn
@@ -902,41 +910,47 @@ def _lower_dense_gemm(
     )
 
 
+def _prefill_128x256_streamk_bytes(m, n, l, k, sm_count, streamk):
+    """Scratch for the compiled variant, including the automatic tail policy."""
+    if streamk is False:
+        return 0
+    from b12x._lib.dense_gemm._prefill_128x256 import (
+        streamk_required_bytes,
+        streamk_should_auto_enable,
+    )
+    from b12x._lib.dense_gemm.config import (
+        _prefill_128x256_streamk_enabled,
+        _prefill_128x256_v15_enabled,
+    )
+
+    if not (_prefill_128x256_v15_enabled() and _prefill_128x256_streamk_enabled()):
+        return 0
+    if streamk is None and not streamk_should_auto_enable(m, n, l, k, sm_count):
+        return 0
+    return streamk_required_bytes(m, n, l, k, sm_count)
+
+
 def resolve_prefill_128x256_flags(
     p: _DenseLowering,
 ) -> tuple[bool | None, bool | None]:
     """Resolve ``(prefill_streamk, prefill_atom_241)`` for a lowered dense GEMM."""
     if p.mma_tiler_mn != (128, 256):
         return None, None
-    from b12x._lib.dense_gemm._prefill_128x256 import (
-        streamk_required_bytes,
-        streamk_should_auto_enable,
-    )
     from b12x._lib.dense_gemm.config import (
         _prefill_128x256_atom241_race_enabled,
-        _prefill_128x256_streamk_enabled,
         _prefill_128x256_v15_enabled,
     )
 
-    tile_m, tile_n = p.mma_tiler_mn
-    sk_feasible = (
-        _prefill_128x256_v15_enabled()
-        and _prefill_128x256_streamk_enabled()
-        and not p.plain_fp8
+    use_sk = (
+        not p.plain_fp8
         and not p.block_fp8
         and not p.swap_ab
         and p.policy.split_k_slices == 1
-        and streamk_required_bytes(
-            p.m, p.n, p.l, p.k, p.sm_count, tile_m=tile_m, tile_n=tile_n
+        and _prefill_128x256_streamk_bytes(
+            p.m, p.n, p.l, p.k, p.sm_count, p.prefill_streamk
         )
         > 0
     )
-    if p.prefill_streamk is not None:
-        use_sk = bool(p.prefill_streamk) and sk_feasible
-    else:
-        use_sk = sk_feasible and streamk_should_auto_enable(
-            p.m, p.n, p.l, p.k, p.sm_count, tile_m=tile_m, tile_n=tile_n
-        )
     if p.prefill_atom_241 is not None:
         use_241 = bool(p.prefill_atom_241) and _prefill_128x256_v15_enabled()
     else:

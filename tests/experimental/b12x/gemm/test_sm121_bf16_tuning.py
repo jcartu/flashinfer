@@ -75,7 +75,7 @@ def _assert_contract_invariants(
 
 
 def test_bf16_gemv_candidate_contract_version():
-    assert TUNING.candidate_contract_version == 36
+    assert TUNING.candidate_contract_version == 37
 
 
 @pytest.mark.parametrize(
@@ -290,6 +290,24 @@ def test_sm121_dense_prefill_boundaries_keep_torch(
 ) -> None:
     q = _q(max_rows=m, in_features=k, out_features=n, bias_dtype=bias_dtype)
     assert _assert_contract_invariants(q, SM121) == GemvConfig(backend="torch")
+
+
+@pytest.mark.parametrize(
+    "m,n,k,expected",
+    [
+        (1, 4096, 20480, GemvConfig(backend="tc", split_k=1)),
+        (2, 4096, 20480, GemvConfig(backend="torch")),
+        (8, 4096, 20480, GemvConfig(backend="torch")),
+        (1, 1024, 4096, GemvConfig(backend="tc", split_k=2)),
+    ],
+)
+def test_sm120_high_sm_large_weight_bf16_defaults(
+    m: int, n: int, k: int, expected: GemvConfig
+) -> None:
+    q = _q(max_rows=m, in_features=k, out_features=n)
+    assert _assert_contract_invariants(q, SM120) == expected
+    if m == 1 and k * n * 2 > (128 << 20):
+        assert _assert_contract_invariants(q, SM103).backend == "tc"
 
 
 @pytest.mark.parametrize(

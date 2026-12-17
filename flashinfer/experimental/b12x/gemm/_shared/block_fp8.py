@@ -97,8 +97,10 @@ class BlockFP8LinearScratchCaps:
             raise ValueError(f"source_dtype must be bf16/fp16, got {self.source_dtype}")
         if self.output_dtype not in (torch.bfloat16, torch.float16):
             raise ValueError(f"output_dtype must be bf16/fp16, got {self.output_dtype}")
-        if self.output_mode not in ("functional", "provided"):
-            raise ValueError("block-FP8 output_mode must be functional or provided")
+        if self.output_mode not in ("functional", "owned", "provided"):
+            raise ValueError(
+                "block-FP8 output_mode must be functional, owned or provided"
+            )
 
 
 @dataclass(frozen=True)
@@ -420,22 +422,26 @@ def _scratch_plan(
         raise ValueError(
             "block-FP8 fused workspace must be a nonnegative FP32 byte count"
         )
-    layout = _block_fp8_linear_scratch_layout(
-        tokens=caps.max_tokens,
-        in_features=caps.in_features,
-        out_features=caps.out_features,
-        output_dtype=caps.output_dtype,
-    )
-    total = _align_up(layout.nbytes, _SCRATCH_ALIGN_BYTES) + workspace_nbytes
+    total = workspace_nbytes
+    if caps.output_mode == "provided":
+        # Only bound calls map the quantized activation into caller scratch.
+        layout = _block_fp8_linear_scratch_layout(
+            tokens=caps.max_tokens,
+            in_features=caps.in_features,
+            out_features=caps.out_features,
+            output_dtype=caps.output_dtype,
+        )
+        total += _align_up(layout.nbytes, _SCRATCH_ALIGN_BYTES)
+    specs = ()
+    if total:
+        specs = (
+            scratch_buffer_spec(
+                "block_fp8_linear.scratch", nbytes=total, device=caps.device
+            ),
+        )
     return _BlockFP8LinearScratchPlan(
         caps=caps,
-        _scratch_specs=(
-            scratch_buffer_spec(
-                "block_fp8_linear.scratch",
-                nbytes=total,
-                device=caps.device,
-            ),
-        ),
+        _scratch_specs=specs,
         mma_tiler_mn=mma_tiler_mn,
         workspace_nbytes=workspace_nbytes,
     )

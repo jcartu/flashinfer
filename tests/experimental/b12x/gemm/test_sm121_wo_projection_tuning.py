@@ -60,7 +60,7 @@ def _query(
 
 
 def test_candidate_contract_version():
-    assert TUNING.candidate_contract_version == 17
+    assert TUNING.candidate_contract_version == 18
 
 
 @pytest.mark.parametrize(
@@ -390,16 +390,22 @@ def test_non_sm121_devices_unchanged():
 
     q_pf = _query(
         groups=8,
-        group_width=4096,
+        group_width=5120,
         rank=1024,
-        hidden=5120,
+        hidden=4096,
         max_tokens=4096,
         operation="prequantized",
     )
     for dev in (SM120_PRO, SM120_5080):
         cfg = TUNING.default_config(q_pf, dev)
-        assert cfg.wo_a_prefill_variant is None
-        assert cfg.wo_b_prefill_variant is None
+        if dev.sm_count >= 128:
+            assert (cfg.wo_a_mma_tiler_mn, cfg.wo_a_tile_k) == ((128, 256), 64)
+            assert (cfg.wo_b_mma_tiler_mn, cfg.wo_b_tile_k) == ((128, 256), 64)
+            assert cfg.wo_a_prefill_variant in ("v15_241_dp", "v15_241_sk")
+            assert cfg.wo_b_prefill_variant in ("v15_241_dp", "v15_241_sk")
+        else:
+            assert cfg.wo_a_prefill_variant is None
+            assert cfg.wo_b_prefill_variant is None
     # Low-SM SM120 (green-context 48 SMs) must NOT unblock (128, 256).
     cfg_low120 = TUNING.default_config(q_pf, SM120_LOW_SM)
     assert cfg_low120.wo_a_mma_tiler_mn != (128, 256)

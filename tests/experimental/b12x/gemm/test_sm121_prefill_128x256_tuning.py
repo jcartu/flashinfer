@@ -9,15 +9,19 @@ import pytest
 import torch
 
 from b12x import gemm
+from b12x._lib.dense_gemm._prefill_128x256 import streamk_required_bytes
+from b12x._lib.dense_gemm.preparation import resolve_prefill_128x256_flags
 from b12x.gemm._tuning import DenseGemmConfig, DenseGemmQuery, TUNING as DENSE_TUNING
 from b12x.gemm.blockscaled._linear import pack_mxfp8_linear_weight
 from b12x.gemm.blockscaled._tuning import BlockscaledQuery, TUNING as BS_TUNING
 from b12x.preparation import (
+    DetectedDevice,
     DeviceIdentity,
     FrozenMapping,
     PreparationSession,
     PreparedCall,
     detect_device,
+    plan_memory_requirements,
 )
 
 from ..conftest import require_b12x
@@ -93,7 +97,7 @@ def _prefill_256_cfg(
 
 
 def test_dense_candidate_contract_version_bumped() -> None:
-    assert DENSE_TUNING.candidate_contract_version == 52
+    assert DENSE_TUNING.candidate_contract_version == 53
 
 
 @pytest.mark.parametrize(
@@ -415,10 +419,97 @@ def test_sm121_prefill_default_helper_handles_missing_or_nonpositive_sm_count() 
     )
 
 
+@pytest.mark.parametrize(
+    "ident,m,n,k",
+    [
+        (SM120_170, 2048, 4096, 8192),
+        (SM120_170, 2048, 8192, 8192),
+        (SM120_188, 4096, 4096, 16384),
+    ],
+)
+def test_sm120_blockscaled_streamk_default_and_workspace_boundary(ident, m, n, k):
+    from b12x.gemm.blockscaled._a16 import _layout
+    from b12x.gemm.blockscaled._preparation import (
+        _dense_lowering,
+        _streamk_workspace_bytes,
+    )
+    from b12x.gemm.blockscaled._tuning import BlockscaledConfig, quantized_query
+
+    device = DetectedDevice(ordinal=0, identity=ident)
+    sk = streamk_required_bytes(m, n, 1, k, ident.sm_count)
+    assert sk > 0
+    # Stream-K shares the partials region, after the packed inputs and alpha.
+    _, _, offset, base = _layout(m, n, k, False, split_k=1)
+    q = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=m,
+        in_features=k,
+        padded_in_features=k,
+        out_features=n,
+        expected_m=m,
+        output_mode="provided",
+        workspace_form="provided",
+        workspace_nbytes=offset + sk,
+        autotune_effort="default",
+    )
+    cfg = BS_TUNING.configure(q, device=ident).default
+    assert cfg == BlockscaledConfig(mode="quantized")
+    inner = quantized_query(q, expected_m=m)
+    dense = DENSE_TUNING.config_payload(DENSE_TUNING.default_config(inner, ident))
+    explicit = replace(cfg, dense_config=dense, prefill_variant="v15_241_sk")
+    BS_TUNING.parameter_space(q, ident).validate(BS_TUNING.config_payload(explicit))
+    BS_TUNING.validate_config(q, explicit, ident)
+    key = BS_TUNING.equivalence_key(q, ident, explicit)
+    assert key["prefill_variant"] == "v15_241_sk"
+    winners = [
+        c
+        for _, c in BS_TUNING.choices(q, ident)
+        if BS_TUNING.equivalence_key(q, ident, c) == key
+    ]
+    assert winners == [cfg]
+    for candidate in (winners[0], explicit):
+        lowering = _dense_lowering(q, candidate, device)
+        assert resolve_prefill_128x256_flags(lowering) == (True, True)
+        assert _streamk_workspace_bytes(q, candidate, ident) == sk
+        assert _streamk_workspace_bytes(q, candidate, device) == sk
+        memory = plan_memory_requirements(gemm.blockscaled.plan(q), candidate, device)
+        assert memory.scratch_nbytes == offset + sk
+
+    tight = replace(q, workspace_nbytes=offset + sk - 1)
+    with pytest.raises(ValueError, match="workspace"):
+        BS_TUNING.validate_config(tight, explicit, ident)
+    for limited in (tight, replace(q, workspace_form="owned", workspace_nbytes=None)):
+        BS_TUNING.validate_config(limited, cfg, ident)
+        lowering = _dense_lowering(limited, cfg, device)
+        assert lowering.prefill_streamk is False
+        assert resolve_prefill_128x256_flags(lowering) == (False, False)
+        assert _streamk_workspace_bytes(limited, cfg, device) == 0
+        dp = replace(explicit, prefill_variant="v15_421_dp")
+        assert BS_TUNING.equivalence_key(limited, ident, cfg) == (
+            BS_TUNING.equivalence_key(limited, ident, dp)
+        )
+    memory = plan_memory_requirements(gemm.blockscaled.plan(tight), cfg, device)
+    assert memory.scratch_nbytes == base
+    assert not any(
+        c.prefill_variant == "v15_241_sk" for _, c in BS_TUNING.choices(tight, ident)
+    )
+    with pytest.raises(ValueError, match="workspace"):
+        BS_TUNING.validate_config(replace(q, workspace_nbytes=base - 1), cfg, ident)
+
+    # Unfused SwiGLU reserves a BF16 activation before the packed layout.
+    gated = replace(
+        tight,
+        source_activation="swiglu_bf16",
+        workspace_nbytes=tight.workspace_nbytes + 2 * m * k,
+    )
+    BS_TUNING.validate_config(gated, cfg, ident)
+    assert _streamk_workspace_bytes(gated, cfg, ident) == 0
+    assert _streamk_workspace_bytes(gated, replace(cfg, fuse_swiglu=True), ident) == sk
+
+
 def test_sm121_blockscaled_default_pins_v15_241_dp_and_preserves_streamk_choice() -> (
     None
 ):
-    from b12x._lib.dense_gemm.preparation import resolve_prefill_128x256_flags
     from b12x.gemm.blockscaled._preparation import (
         _dense_lowering,
         _streamk_workspace_bytes,
@@ -480,8 +571,8 @@ def test_sm121_blockscaled_default_pins_v15_241_dp_and_preserves_streamk_choice(
             assert "v15_421_dp" in explicit_default_pvs
             assert ("v15_241_sk" in explicit_default_pvs) is sk_eligible
 
-    # SM120, SM103, and device=None keep pre-existing default lowering and
-    # equivalence resolution unchanged.
+    # SM103 (148 SMs) meets the same 128-SM threshold as high-SM SM120.
+    # Both select (128, 256, 64) with automatic variant selection here.
     bq_sk = BlockscaledQuery(
         recipe="mxfp8",
         num_tokens=4096,
@@ -503,13 +594,87 @@ def test_sm121_blockscaled_default_pins_v15_241_dp_and_preserves_streamk_choice(
     for dev in (SM120_170, SM120_188, SM103):
         bcfg_dev = BS_TUNING.default_config(bq_sk, dev)
         lowering_dev = _dense_lowering(bq_sk, bcfg_dev, SimpleNamespace(identity=dev))
-        assert lowering_dev.mma_tiler_mn != (128, 256)
+        assert (*lowering_dev.mma_tiler_mn, lowering_dev.tile_k) == (128, 256, 64)
+        assert lowering_dev.prefill_atom_241 is None
+        assert lowering_dev.prefill_streamk is None
+        assert bcfg_dev.prefill_variant is None
         eq_dev = _equivalence(bq_sk, dev, explicit_256_none)
-        assert eq_dev["prefill_variant"] in ("v15_241_sk", "v15_421_dp")
-        assert eq_dev["prefill_variant"] != "v15_241_dp"
+        assert eq_dev["prefill_variant"] == "v15_241_sk"
     eq_none = _equivalence(bq_sk, None, explicit_256_none)
     assert eq_none["prefill_variant"] in ("v15_241_sk", "v15_421_dp")
     assert eq_none["prefill_variant"] != "v15_241_dp"
+
+
+def test_sm120_dense_plan_streamk_fits_declared_workspace() -> None:
+    from b12x.gemm._preparation import _configured_lowering
+
+    device = DetectedDevice(ordinal=0, identity=SM120_170)
+    q = _query(2048, 4096, 8192, expected_m=2048)
+    sk = streamk_required_bytes(2048, 4096, 1, 8192, SM120_170.sm_count)
+    assert sk > 0
+    for form, limit, use_sk in (
+        ("provided", None, True),
+        ("provided", sk, True),
+        ("provided", sk - 4, False),
+        ("provided", 0, False),
+        ("owned", None, False),
+    ):
+        active = replace(q, workspace_form=form, workspace_nbytes=limit)
+        cfg = DENSE_TUNING.configure(active, device=SM120_170, search=False).default
+        assert cfg.prefill_variant is None
+        lowering = _configured_lowering(active, cfg, SM120_170)
+        assert resolve_prefill_128x256_flags(lowering) == (use_sk, use_sk)
+        memory = plan_memory_requirements(gemm.plan(active), cfg, device)
+        assert memory.scratch_nbytes == (sk if use_sk else 0)
+        key = DENSE_TUNING.equivalence_key(active, SM120_170, cfg)
+        assert key["prefill_variant"] == ("v15_241_sk" if use_sk else "v15_421_dp")
+        pinned = replace(cfg, prefill_variant="v15_241_sk")
+        if use_sk:
+            DENSE_TUNING.validate_config(active, pinned, SM120_170)
+        else:
+            assert lowering.prefill_streamk is False
+            with pytest.raises(ValueError, match="workspace"):
+                DENSE_TUNING.validate_config(active, pinned, SM120_170)
+
+
+@pytest.mark.parametrize("output_mode", ["provided", "functional", "owned"])
+def test_sm120_block_fp8_linear_streamk_workspace(output_mode):
+    from b12x.gemm import block_fp8_linear as linear
+    from b12x.gemm.block_fp8_linear._preparation import (
+        _dense_lowering,
+        _workspace_nbytes,
+    )
+
+    device = DetectedDevice(ordinal=0, identity=SM120_170)
+    plan = linear.plan(
+        linear.Caps(
+            device="cpu",
+            max_tokens=2048,
+            out_features=4096,
+            in_features=8192,
+            block_size=(32, 32),
+            output_mode=output_mode,
+        )
+    )
+    q = plan.query
+    cfg = plan.contract.configure(q, device=SM120_170).default
+    lowering = _dense_lowering(q, cfg, SM120_170)
+    memory = plan_memory_requirements(plan, cfg, device)
+    if output_mode == "provided":
+        assert resolve_prefill_128x256_flags(lowering) == (True, True)
+        sk = streamk_required_bytes(2048, 4096, 1, 8192, SM120_170.sm_count)
+        assert _workspace_nbytes(q, lowering) == sk > 0
+        dp = replace(cfg, prefill_variant="v15_421_dp")
+        base = plan_memory_requirements(plan, dp, device).scratch_nbytes
+        assert memory.scratch_nbytes == base + sk
+    else:
+        assert lowering.prefill_streamk is False
+        assert resolve_prefill_128x256_flags(lowering) == (False, False)
+        assert _workspace_nbytes(q, lowering) == memory.scratch_nbytes == 0
+        with pytest.raises(ValueError, match="workspace"):
+            plan.contract.validate_config(
+                q, replace(cfg, prefill_variant="v15_241_sk"), SM120_170
+            )
 
 
 def test_sm121_block_fp8_linear_contract_weight_block_sizes_and_alignment() -> None:
@@ -564,6 +729,70 @@ def test_sm121_block_fp8_linear_contract_weight_block_sizes_and_alignment() -> N
     )
     cfg_w128 = BLOCK_FP8_TUNING.configure(q_w128, device=GB10).default
     assert cfg_w128.tile_n != 256
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_sm120_dense_zero_scratch_and_blockscaled_streamk_execution() -> None:
+    from b12x._lib.dense_gemm._prefill_128x256 import STREAMK_LOCKS_BYTES
+    from b12x.gemm.blockscaled._a16 import _layout
+    from ._blockscaled import prepared
+
+    device = require_b12x()
+    ident = detect_device(device).identity
+    if ident.compute_capability != (12, 0) or ident.sm_count < 128:
+        pytest.skip("Requires high-SM SM120")
+    m, n, k = 2048, 4096, 8192
+    sk = streamk_required_bytes(m, n, 1, k, ident.sm_count)
+    if not sk:
+        pytest.skip("No Stream-K tail on this SM count")
+
+    # Small integers are exact through both MXFP8 activation paths.
+    def operand(rows):
+        values = torch.randint(-1, 2, (rows, k), dtype=torch.int8, device=device)
+        scales = torch.full((rows, k // 32), 127, dtype=torch.uint8, device=device)
+        return pack_mxfp8_linear_weight(values.to(torch.float8_e4m3fn), scales)
+
+    a = operand(m).weight
+    weight = operand(n)
+    b = weight.weight
+    x = a.values.to(torch.bfloat16)
+    ref = (x.float() @ b.values.float().T).to(torch.bfloat16)
+    lhs = (a.values.view(m, k, 1), a.scale_mma)
+    rhs = (b.values.view(n, k, 1), b.scale_mma)
+    out = torch.empty_like(ref)
+    empty = torch.empty(0, dtype=torch.float32, device=device)
+    plan = gemm.plan(_query(m, n, k, expected_m=m, workspace_nbytes=0))
+
+    def prepare_dense(state):
+        return PreparedCall(
+            run=lambda: state.run(
+                *lhs, *rhs, None, out.unsqueeze(-1), empty, torch.bfloat16, None
+            )
+        )
+
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=2
+    ) as session:
+        session.configure_scratch_limit(0)
+        session.prepare((plan.request(name="dense_dp", prepare_call=prepare_dense),))
+        assert plan.prepared.state.core.lowering.prefill_streamk is False
+        out.fill_(float("nan"))
+        gemm.mm(lhs, rhs, out=out.unsqueeze(-1), workspace=empty, plan=plan)
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+
+    offset = _layout(m, n, k, False, split_k=1)[2]
+    ws = torch.empty(offset + sk, dtype=torch.uint8, device=device)
+    with prepared(x, weight, out=out, workspace=ws, expected_m=m) as packed:
+        state = packed.prepared.state
+        assert state.config.dense_config is None
+        assert resolve_prefill_128x256_flags(state.dense.lowering) == (True, True)
+        assert state.required_workspace == ws.numel()
+        out.fill_(float("nan"))
+        ws.fill_(255)
+        gemm.blockscaled.mm(x, weight, out=out, workspace=ws, plan=packed)
+        torch.testing.assert_close(out, ref, rtol=0, atol=0)
+        # A silent DP fallback would leave the poisoned partials untouched.
+        assert (ws[offset:-STREAMK_LOCKS_BYTES] != 255).any()
 
 
 def _mxfp8_fp32_ref(a_vals, a_scales, b_vals, b_scales, alpha=1.0):
@@ -706,7 +935,6 @@ def test_sm121_prefill_128x256_default_cudagraph_nan_and_fp32_parity(
 
 
 def test_sm121_prefill_128x256_blockscaled_default_and_partial_live_m_parity() -> None:
-    from b12x._lib.dense_gemm.preparation import resolve_prefill_128x256_flags
     from b12x.gemm import blockscaled
     from b12x.gemm.blockscaled._preparation import (
         _dense_lowering,

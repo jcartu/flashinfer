@@ -43,7 +43,6 @@ from ._tuning import (
     effective_a16_config,
     functional_mxfp8_quantization,
     mxfp8_a16_dequant,
-    prefill_variant_flags,
     quantized_expected_m,
     quantized_query,
 )
@@ -64,40 +63,38 @@ def _decode_query(payload):
     return BlockscaledQuery(**values)
 
 
-def _lower_dense_with_hint(query, config, device, expected_m):
-    from b12x.gemm._preparation import _configured_lowering
+def _resolved_dense(query, config, device, expected_m, *, partial_start=None):
+    """Resolve one dense invocation for compilation, scratch and tuning identity."""
     from b12x.gemm._tuning import TUNING as DENSE_TUNING, _is_sm121_device
 
     inner = quantized_query(query, expected_m=expected_m)
-    dense_config = (
+    dense = (
         DENSE_TUNING.decode_config(config.dense_config)
         if config.dense_config is not None
-        else DENSE_TUNING.default_config(inner, device.identity)
+        else DENSE_TUNING.default_config(inner, device)
     )
-    lowering = _configured_lowering(inner, dense_config, device.identity)
-    if config.prefill_variant is not None and lowering.mma_tiler_mn == (128, 256):
-        atom_241, use_sk = prefill_variant_flags(config.prefill_variant)
-        lowering = replace(
-            lowering,
-            prefill_atom_241=atom_241,
-            prefill_streamk=use_sk,
-        )
-    elif (
-        config.mode == "quantized"
-        and config.dense_config is None
-        and config.prefill_variant is None
-        and query.recipe == "mxfp8"
-        and _is_sm121_device(device.identity)
-        and lowering.mma_tiler_mn == (128, 256)
-        and lowering.tile_k == 64
-        and not lowering.swap_ab
-        and lowering.policy.split_k_slices == 1
-    ):
-        lowering = replace(
-            lowering,
-            prefill_atom_241=True,
-            prefill_streamk=False,
-        )
+    if dense.tile_n == 256:
+        if config.prefill_variant is not None:
+            dense = replace(dense, prefill_variant=config.prefill_variant)
+        elif config.dense_config is None and _is_sm121_device(device):
+            dense = replace(dense, prefill_variant="v15_241_dp")
+        elif query.workspace_form == "provided" and query.workspace_nbytes is not None:
+            # Only the aligned tail after activation, packed operands and alpha
+            # is available for FP32 partials. The base layout is checked separately.
+            if partial_start is None:
+                partial_start = _quantized_base_layout(query, 1)[2]
+            available = query.workspace_nbytes - _activation_bytes(query, config)
+            available = max(0, available - partial_start)
+            inner = replace(inner, workspace_nbytes=available // 4 * 4)
+    return inner, dense
+
+
+def _lower_dense_with_hint(query, config, device, expected_m):
+    from b12x.gemm._preparation import _configured_lowering
+
+    identity = getattr(device, "identity", device)
+    inner, dense = _resolved_dense(query, config, identity, expected_m)
+    lowering = _configured_lowering(inner, dense, identity)
     if query.recipe == "nrv2":
         lowering = replace(
             lowering,
@@ -473,55 +470,28 @@ def _workspace_bytes(query, config, device=None):
     )
 
 
-def _streamk_workspace_bytes(query, config, device) -> int:
-    """Transient Stream-K scratch for Prefill128x256 (0 B for owned/non-128x256)."""
+def _streamk_workspace_bytes(query, config, device, *, partial_start=None) -> int:
+    """Transient Stream-K scratch for the selected packed MXFP8 projection."""
     if (
         query.workspace_form != "provided"
-        or config.mode == "a16"
+        or config.mode != "quantized"
         or query.recipe != "mxfp8"
-        or config.dense_config is None
+        or query.num_tokens < 512
+        or (config.dense_config is not None and config.dense_config["tile_n"] != 256)
     ):
         return 0
-    if (
-        config.dense_config.get("tile_m") != 128
-        or config.dense_config.get("tile_n") != 256
-        or (config.dense_config.get("split_k_slices") or 1) != 1
-        or config.dense_config.get("swap_ab")
-    ):
-        return 0
-    if config.prefill_variant in ("v15_421_dp", "v15_241_dp"):
-        return 0
-    from b12x._lib.dense_gemm._prefill_128x256 import (
-        streamk_required_bytes,
-        streamk_should_auto_enable,
-    )
-    from b12x._lib.dense_gemm.config import (
-        _prefill_128x256_streamk_enabled,
-        _prefill_128x256_v15_enabled,
-    )
+    from b12x.gemm._tuning import _prefill_workspace_bytes
 
-    if not (_prefill_128x256_v15_enabled() and _prefill_128x256_streamk_enabled()):
+    identity = getattr(device, "identity", device)
+    if identity is None and config.dense_config is None:
+        # Device-free callers can only size the mandatory packed layout.
         return 0
-    sm_count = (
-        int(device.sm_count)
-        if device is not None and getattr(device, "sm_count", None)
-        else 188
+    inner, dense = _resolved_dense(
+        query, config, identity, quantized_expected_m(query), partial_start=partial_start
     )
-    if config.prefill_variant is None and not streamk_should_auto_enable(
-        query.num_tokens,
-        query.out_features,
-        1,
-        query.padded_in_features,
-        sm_count,
-    ):
+    if dense.tile_n != 256:
         return 0
-    return streamk_required_bytes(
-        query.num_tokens,
-        query.out_features,
-        1,
-        query.padded_in_features,
-        sm_count,
-    )
+    return _prefill_workspace_bytes(inner, identity, dense.prefill_variant)
 
 
 def _projection_workspace_bytes(query, config, device):
@@ -593,21 +563,30 @@ def _quantized_workspace_slices(query, config, device):
     from b12x.gemm._preparation import _default_lowering
 
     inner = quantized_query(query, expected_m=quantized_expected_m(query))
-    return _default_lowering(inner, device).policy.split_k_slices
+    identity = getattr(device, "identity", device)
+    return _default_lowering(inner, identity).policy.split_k_slices
 
 
-def _quantized_layout(query, config, device):
+def _quantized_base_layout(query, split_k):
     from ._a16 import _layout
 
-    scale_start, alpha_start, partial_start, needed = _layout(
+    return _layout(
         query.num_tokens,
         query.out_features,
         query.padded_in_features,
         query.recipe in ("nvfp4", "mxfp4", "nrv2"),
         group=16 if query.recipe in ("nvfp4", "nrv2") else 32,
-        split_k=_quantized_workspace_slices(query, config, device),
+        split_k=split_k,
     )
-    sk_bytes = _streamk_workspace_bytes(query, config, device)
+
+
+def _quantized_layout(query, config, device):
+    scale_start, alpha_start, partial_start, needed = _quantized_base_layout(
+        query, _quantized_workspace_slices(query, config, device)
+    )
+    sk_bytes = _streamk_workspace_bytes(
+        query, config, device, partial_start=partial_start
+    )
     if sk_bytes > 0:
         needed = max(needed, partial_start + sk_bytes)
     return scale_start, alpha_start, partial_start, needed

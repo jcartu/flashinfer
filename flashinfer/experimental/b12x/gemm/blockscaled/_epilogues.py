@@ -612,6 +612,20 @@ _SWIGLU_DOWN_ALL_TACTICS: tuple[str, ...] = (
 )
 
 
+def _swiglu_down_default_plan(rows: int, out_features: int, padded_k: int, sm_count: int):
+    # Only explicit SwiGLU-down tactics can opt into 128x256. The default
+    # needs zero Stream-K scratch and must support the fused residual epilogue.
+    return _select_default_dense_gemm_plan(
+        rows,
+        out_features,
+        padded_k,
+        sm_count,
+        is_mxfp8=True,
+        expected_m=rows,
+        allow_128x256=False,
+    )
+
+
 def _swiglu_down_uses_128x256(
     rows: int,
     out_features: int,
@@ -624,13 +638,8 @@ def _swiglu_down_uses_128x256(
         return spec[0] == (128, 256)
     if tactic != "cutedsl":
         return False
-    default_plan = _select_default_dense_gemm_plan(
-        int(rows),
-        int(out_features),
-        int(padded_k),
-        int(sm_count),
-        is_mxfp8=True,
-        expected_m=int(rows),
+    default_plan = _swiglu_down_default_plan(
+        int(rows), int(out_features), int(padded_k), int(sm_count)
     )
     return default_plan.mma_tiler_mn == (128, 256) and not default_plan.swap_ab
 
@@ -671,19 +680,14 @@ def _resolve_swiglu_down_policy(
 ):
     import cutlass
 
-    default_plan = _select_default_dense_gemm_plan(
-        rows,
-        out_features,
-        padded_k,
-        sm_count,
-        is_mxfp8=True,
-        expected_m=rows,
-    )
+    default_plan = _swiglu_down_default_plan(rows, out_features, padded_k, sm_count)
     if tactic in _SWIGLU_DOWN_TACTIC_SPECS:
         tiler_mn, tile_k = _SWIGLU_DOWN_TACTIC_SPECS[tactic]
         default_plan = _dc_replace(default_plan, mma_tiler_mn=tiler_mn, swap_ab=False)
     else:
-        tile_k = _select_mxfp8_tile_k(rows, out_features, padded_k, rows, sm_count)
+        tile_k = _select_mxfp8_tile_k(
+            rows, out_features, padded_k, rows, sm_count, allow_128x256=False
+        )
         if default_plan.mma_tiler_mn[0] != 128 and padded_k % 128 == 0:
             tile_k = 128
     _validate_mxfp8_bk64_plan(
@@ -722,7 +726,7 @@ def _swiglu_down_tactics(query: "SwiGLUDownQuery") -> tuple[str, ...]:
     if query.rows < 256:
         return tuple(tactics)
     allow_128x256 = query.rows >= 512 and query.padded_k % 128 == 0
-    allow_raster = query.rows >= 512 and query.padded_k % 128 == 0
+    allow_raster = query.rows >= 512 and query.padded_k % 64 == 0
     for name, (tiler_mn, tile_k) in _SWIGLU_DOWN_TACTIC_SPECS.items():
         if tile_k == 128 and query.padded_k % 128 != 0:
             continue

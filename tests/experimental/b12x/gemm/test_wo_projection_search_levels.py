@@ -317,9 +317,9 @@ def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
             assert TUNING.default_config(q_mid, sm120) == WoProjectionConfig(
                 backend="a16_tc_gemv",
                 decode_tile_n=16,
-                wo_a_split_k=1,
+                wo_a_split_k=2 if tokens == 24 else 1,
                 wo_a_warps=4,
-                wo_b_warps=4,
+                wo_b_warps=8 if tokens == 24 else 4,
             )
 
     # M = 25..32 keeps decode_tile_n=16 on SM121 (SM120 switches to 32).
@@ -345,9 +345,9 @@ def test_sm121_a16_tc_gemv_defaults_and_sm120_preservation():
             assert TUNING.default_config(q_g2, sm120) == WoProjectionConfig(
                 backend="a16_tc_gemv",
                 decode_tile_n=32,
-                wo_a_split_k=1,
+                wo_a_split_k=2,
                 wo_a_warps=4,
-                wo_b_warps=4,
+                wo_b_warps=8,
             )
 
     # Full boundary sweep: SM121 default is valid and nested in off/default/audit choices.

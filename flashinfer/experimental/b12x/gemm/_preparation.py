@@ -21,7 +21,13 @@ from b12x.preparation import (
     current_prepared_state,
 )
 from b12x.preparation.types import plan_from_handle, require_prepared
-from ._tuning import DenseGemmQuery, TUNING, launch_options, operand_options
+from ._tuning import (
+    DenseGemmQuery,
+    TUNING,
+    _prefill_workspace_bytes,
+    launch_options,
+    operand_options,
+)
 
 
 def _metadata_operands(query):
@@ -103,7 +109,14 @@ def _default_lowering(query, device):
 
 
 def _configured_lowering(query, config, device):
-    return _lower_query(query, device, launch_options(query, config))
+    options = launch_options(query, config)
+    if (
+        config.tile_n == 256
+        and config.prefill_variant is None
+        and not _prefill_workspace_bytes(query, device, None)
+    ):
+        options["_prefill_streamk_override"] = False
+    return _lower_query(query, device, options)
 
 
 def _split_k_elements(p, *, allow_streamk_scratch: bool = False):
@@ -116,44 +129,16 @@ def _split_k_elements(p, *, allow_streamk_scratch: bool = False):
         and not p.plain_fp8
         and not p.block_fp8
         and not p.swap_ab
-        and p.prefill_streamk is not False
+        and p.policy.split_k_slices == 1
     ):
-        from b12x._lib.dense_gemm._prefill_128x256 import (
-            streamk_required_bytes,
-            streamk_should_auto_enable,
-        )
-        from b12x._lib.dense_gemm.config import (
-            _prefill_128x256_streamk_enabled,
-            _prefill_128x256_v15_enabled,
-        )
+        from b12x._lib.dense_gemm.preparation import _prefill_128x256_streamk_bytes
 
-        if _prefill_128x256_v15_enabled() and (
-            p.prefill_streamk is True
-            or (
-                p.prefill_streamk is None
-                and _prefill_128x256_streamk_enabled()
-                and streamk_should_auto_enable(
-                    p.m,
-                    p.n,
-                    p.l,
-                    p.k,
-                    p.sm_count,
-                    tile_m=p.mma_tiler_mn[0],
-                    tile_n=p.mma_tiler_mn[1],
-                )
+        return (
+            _prefill_128x256_streamk_bytes(
+                p.m, p.n, p.l, p.k, p.sm_count, p.prefill_streamk
             )
-        ):
-            sk_bytes = streamk_required_bytes(
-                p.m,
-                p.n,
-                p.l,
-                p.k,
-                p.sm_count,
-                tile_m=p.mma_tiler_mn[0],
-                tile_n=p.mma_tiler_mn[1],
-            )
-            if sk_bytes > 0:
-                return (sk_bytes + 3) // 4
+            // 4
+        )
     return 0
 
 

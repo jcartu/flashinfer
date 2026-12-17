@@ -16,10 +16,17 @@ from b12x.gemm.blockscaled._epilogues import (
     SwiGLUDownQuery,
     SwiGLUDownState,
     _is_exact_inplace_alias,
+    _resolve_swiglu_down_policy,
+    _swiglu_down_uses_128x256,
     _tensors_overlap,
     swiglu_down_streamk_bytes,
 )
-from b12x.preparation import BackendConfig, DeviceIdentity
+from b12x.preparation import (
+    BackendConfig,
+    DetectedDevice,
+    DeviceIdentity,
+    plan_memory_requirements,
+)
 from b12x.testing.reference.helpers import require_b12x
 
 _SM121 = DeviceIdentity(
@@ -260,6 +267,77 @@ def test_sm121_choices_and_eligible_plan_unpruned(
     default_cfg = SWIGLU_DOWN_CONTRACT.default_config(query, _SM121)
     assert default_cfg in sm121_cfgs
     SWIGLU_DOWN_CONTRACT.validate_config(query, default_cfg, _SM121)
+
+
+def test_sm120_swiglu_down_default_needs_no_streamk_scratch() -> None:
+    query = _query(rows=2048, out_features=4096, padded_k=12288)
+    device = DetectedDevice(ordinal=0, identity=_SM120)
+    plan = blockscaled.plan_swiglu_down(query, device=torch.device("cpu"))
+    cfg = SWIGLU_DOWN_CONTRACT.default_config(query, _SM120)
+    assert cfg == BackendConfig(backend="cutedsl")
+    shape = (query.rows, query.out_features, query.padded_k, _SM120.sm_count)
+    dense, _, policy = _resolve_swiglu_down_policy(*shape, tactic=cfg.backend)
+    assert dense.mma_tiler_mn != (128, 256)
+    assert not dense.swap_ab and policy.split_k_slices == 1
+    assert _swiglu_down_uses_128x256(*shape, tactic=cfg.backend) is False
+    assert plan_memory_requirements(plan, cfg, device).scratch_nbytes == 0
+
+    for tactic in (
+        "cutedsl_128x256_k64",
+        "cutedsl_128x256_k64_raster",
+        "cutedsl_128x256_k64_raster_dp",
+    ):
+        explicit = BackendConfig(backend=tactic)
+        SWIGLU_DOWN_CONTRACT.validate_config(query, explicit, _SM120)
+        dense, tile_k, _ = _resolve_swiglu_down_policy(*shape, tactic=tactic)
+        assert (*dense.mma_tiler_mn, tile_k) == (128, 256, 64)
+        assert _swiglu_down_uses_128x256(*shape, tactic=tactic) is True
+        scratch = plan_memory_requirements(plan, explicit, device).scratch_nbytes
+        if tactic == "cutedsl_128x256_k64_raster_dp":
+            assert scratch == 0
+        else:
+            assert scratch > 0
+
+
+def test_sm120_blockscaled_mm_and_wo_keep_128x256_prefill() -> None:
+    from b12x.gemm.blockscaled._preparation import _dense_lowering
+    from b12x.gemm.blockscaled._tuning import TUNING as BS_TUNING, BlockscaledQuery
+    from b12x.gemm.wo_projection._tuning import TUNING as WO_TUNING, WoProjectionQuery
+
+    device = DetectedDevice(ordinal=0, identity=_SM120)
+    mm = BlockscaledQuery(
+        recipe="mxfp8",
+        num_tokens=4096,
+        out_features=7168,
+        in_features=8192,
+        padded_in_features=8192,
+        expected_m=4096,
+    )
+    lowering = _dense_lowering(mm, BS_TUNING.default_config(mm, _SM120), device)
+    assert (*lowering.mma_tiler_mn, lowering.tile_k) == (128, 256, 64)
+
+    wo = WoProjectionQuery(
+        dtype="bfloat16",
+        max_tokens=4096,
+        groups=8,
+        group_width=5120,
+        rank=1024,
+        hidden=7168,
+        operation="prequantized",
+    )
+    cfg = WO_TUNING.default_config(wo, _SM120)
+    WO_TUNING.validate_config(wo, cfg, _SM120)
+    assert (cfg.wo_a_mma_tiler_mn, cfg.wo_a_tile_k) == ((128, 256), 64)
+    assert (cfg.wo_b_mma_tiler_mn, cfg.wo_b_tile_k) == ((128, 256), 64)
+
+
+def test_sm120_swiglu_down_k64_raster_admitted_for_k64_aligned_shapes() -> None:
+    query = _query(rows=2048, padded_k=12288 + 64, out_features=4096)
+    choices = {cfg.backend for _, cfg in SWIGLU_DOWN_CONTRACT.choices(query, _SM120)}
+    assert "cutedsl_128x128_k64_raster" in choices
+    assert "cutedsl_128x256_k64_raster" not in choices
+    default_cfg = SWIGLU_DOWN_CONTRACT.default_config(query, _SM120)
+    SWIGLU_DOWN_CONTRACT.validate_config(query, default_cfg, _SM120)
 
 
 def test_streamk_bytes_zero_for_dp_tactic_and_nonzero_for_streamk_tactic() -> None:

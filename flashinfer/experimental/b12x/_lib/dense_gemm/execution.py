@@ -393,7 +393,14 @@ def dense_gemm(
             128
             if block_fp8
             else _select_mxfp8_tile_k(
-                m, n, k, expected_m, sm_count, batch=l, plain_fp8=plain_fp8
+                m,
+                n,
+                k,
+                expected_m,
+                sm_count,
+                batch=l,
+                plain_fp8=plain_fp8,
+                sfb_k_replicated=sfb_k_replicated,
             )
         )
     elif ab_dtype in ("float6_e3m2fn", "float6_e2m3fn"):
@@ -643,6 +650,7 @@ def dense_gemm(
                 n=n,
             ),
             batch=l,
+            sfb_k_replicated=sfb_k_replicated,
         )
         if mma_tiler_mn is None:
             mma_tiler_mn = default_plan.mma_tiler_mn

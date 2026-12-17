@@ -221,7 +221,6 @@ def test_low_sm_mxfp8_prefill_bk64_excludes_unqualified_boundaries(
         (2048, 1536, 4096, (128, 64), 128),
         (4096, 2048, 4096, (128, 64), 128),
         (4096, 2048, 8192, (128, 64), 128),
-        (4096, 4096, 8192, (128, 64), 128),
         (8192, 2048, 6144, (128, 64), 128),
     ],
 )
@@ -237,6 +236,47 @@ def test_high_sm_and_sm103_defaults_remain_unchanged(
     q = _mxfp8_query(expected_m, n, k, expected_m=expected_m)
     cfg = DENSE_TUNING.default_config(q, device)
     assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (*want_tile, want_tk)
+
+
+@pytest.mark.parametrize("device", (SM120_170, SM120_188))
+@pytest.mark.parametrize(
+    ("expected_m", "n", "k", "want_tile", "want_tk"),
+    [
+        (1536, 4096, 5120, (128, 128), 64),
+        (4096, 7168, 8192, (128, 256), 64),
+        (128, 4096, 5120, (32, 128), 128),
+        (1024, 4096, 5120, (64, 128), 128),
+        (4096, 2048, 8192, (128, 64), 128),
+        (4096, 4096, 4096, (128, 128), 64),
+    ],
+)
+def test_sm120_high_sm_mxfp8_128x256_prefill_policy(
+    device: DeviceIdentity,
+    expected_m: int,
+    n: int,
+    k: int,
+    want_tile: tuple[int, int],
+    want_tk: int,
+) -> None:
+    q = _mxfp8_query(expected_m, n, k, expected_m=expected_m)
+    cfg = _assert_dense_contract(q, device)
+    assert (cfg.tile_m, cfg.tile_n, cfg.tile_k) == (*want_tile, want_tk)
+    assert not cfg.swap_ab
+    if want_tile == (128, 256):
+        assert cfg.tile_k == 64
+
+
+def test_high_sm_128x256_includes_sm103_but_excludes_replicated_scales() -> None:
+    q_rep = replace(
+        _mxfp8_query(4096, 4096, 8192, expected_m=4096),
+        sfb_k_replicated=True,
+    )
+    cfg_rep = _assert_dense_contract(q_rep, SM120_188)
+    assert (cfg_rep.tile_m, cfg_rep.tile_n, cfg_rep.tile_k) == (128, 64, 128)
+    cfg_sm103 = _assert_dense_contract(
+        _mxfp8_query(4096, 4096, 8192, expected_m=4096), SM103
+    )
+    assert (cfg_sm103.tile_m, cfg_sm103.tile_n, cfg_sm103.tile_k) == (128, 256, 64)
 
 
 def test_grouped_batch_and_tensor_fp8_preserve_legacy_window_only() -> None:

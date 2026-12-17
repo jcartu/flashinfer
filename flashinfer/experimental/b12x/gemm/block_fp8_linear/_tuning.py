@@ -51,6 +51,7 @@ def dense_query(query):
         in_features=_physical_mxfp8_k(query.in_features),
         out_features=query.out_features,
         output_mode="provided",
+        workspace_form="provided" if query.output_mode == "provided" else "owned",
         alpha_mode="unit",
         expected_m=query.max_tokens,
         sfb_k_replicated=query.weight_block_size == 128,
@@ -70,7 +71,7 @@ def _validate_query(query, device):
         raise ValueError("block-FP8 input features must be a positive multiple of 32")
     if query.source_dtype not in ("bfloat16", "float16"):
         raise ValueError(f"unsupported source dtype {query.source_dtype!r}")
-    if query.output_mode not in ("functional", "provided"):
+    if query.output_mode not in ("functional", "owned", "provided"):
         raise ValueError(f"unsupported block-FP8 output mode {query.output_mode!r}")
     if query.weight_block_size not in (32, 128):
         raise ValueError("block-FP8 weight block size must be 32 or 128")
@@ -105,6 +106,9 @@ TUNING = TuningContract(
     default_config=_default_config,
     candidate_contract_version=dense.TUNING.candidate_contract_version,
     parameters=_parameters,
+    equivalence_key=lambda query, device, config: dense.TUNING.equivalence_key(
+        dense_query(query), device, config
+    ),
     knobs=dense.TUNING.knobs,
 )
 

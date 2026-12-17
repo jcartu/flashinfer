@@ -44,12 +44,11 @@ def _dense_lowering(query, config, device):
     return _configured_lowering(dense_query(query), config, device)
 
 
-def _workspace_nbytes(lowering):
-    policy = lowering.policy
-    return (
-        policy.split_k_slices * lowering.m * lowering.n * 4
-        if policy.split_k_slices > 1 and not policy.split_k_atomic_bf16
-        else 0
+def _workspace_nbytes(query, lowering):
+    from .._preparation import _split_k_elements
+
+    return 4 * _split_k_elements(
+        lowering, allow_streamk_scratch=query.output_mode == "provided"
     )
 
 
@@ -221,7 +220,7 @@ class _BlockFP8ExecutionState:
         )
 
     def run(self, source, packed_weight, *, bias=None, workspace=None, stream=None):
-        if self.query.output_mode != "functional":
+        if self.query.output_mode == "provided":
             raise ValueError(
                 "prepared block-FP8 plan requires caller-provided output binding"
             )
@@ -273,7 +272,7 @@ def plan(
         )
         resident = 0 if alpha is None else alpha.numel() * alpha.element_size()
         workspace_nbytes = _workspace_nbytes(
-            _dense_lowering(query, config, device.identity)
+            query, _dense_lowering(query, config, device.identity)
         )
         return MemoryRequirements(
             scratch=_scratch_plan(
@@ -306,7 +305,7 @@ def plan(
             if lowering.alpha_is_one
             else None,
         )
-        workspace_nbytes = _workspace_nbytes(lowering)
+        workspace_nbytes = _workspace_nbytes(query, lowering)
         return _BlockFP8ExecutionState(
             query,
             config,

@@ -333,7 +333,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             if config.programmatic_serialization:
                 a_options["_programmatic_serialization"] = True
             if config.wo_a_prefill_variant is not None:
-                from ..blockscaled._tuning import prefill_variant_flags
+                from b12x._lib.dense_gemm.config import prefill_variant_flags
 
                 a_241, a_sk = prefill_variant_flags(config.wo_a_prefill_variant)
                 a_options["_prefill_atom_241_override"] = a_241
@@ -392,7 +392,7 @@ def plan(caps: WOProjectionScratchCaps, *, invocation=FrozenMapping(), override=
             if config.programmatic_serialization:
                 b_options["_programmatic_serialization"] = True
             if config.wo_b_prefill_variant is not None:
-                from ..blockscaled._tuning import prefill_variant_flags
+                from b12x._lib.dense_gemm.config import prefill_variant_flags
 
                 b_241, b_sk = prefill_variant_flags(config.wo_b_prefill_variant)
                 b_options["_prefill_atom_241_override"] = b_241

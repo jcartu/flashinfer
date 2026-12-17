@@ -495,6 +495,19 @@ def default_config(query, device):
         tc_splits = _tc_split_k_candidates(query, device)
         return GemvConfig(backend="tc", split_k=_preferred_split(tc_splits, 4, 2, 1))
     if (
+        sm_count is not None
+        and sm_count >= 128
+        and not sm121
+        and weight_bytes > (128 << 20)
+        and query.out_features <= 16384
+        and not tc_excludes_torch
+        and not small_n_no_torch
+    ):
+        if query.max_rows == 1 and _tc_eligible(query):
+            return GemvConfig(backend="tc", split_k=1)
+        if query.max_rows >= 2 and _torch_eligible(query):
+            return GemvConfig(backend="torch")
+    if (
         _torch_eligible(query)
         and query.max_rows > 8
         and not tc_excludes_torch
@@ -870,7 +883,7 @@ TUNING = TuningContract(
             when=FrozenMapping({"backend": "prefill"}),
         ),
     ),
-    candidate_contract_version=36,
+    candidate_contract_version=37,
     parameters=_parameters,
     materialize=lambda query, device, choice: GemvConfig(**dict(choice)),
 )
