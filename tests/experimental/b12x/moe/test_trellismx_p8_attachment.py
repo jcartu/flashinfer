@@ -1,6 +1,6 @@
 """TrellisMX P8 runtime attachment, small-M ownership and execution contracts.
 
-CPU-only. The P8 runtime is a test double that exposes the attributes the
+Mostly CPU-only (plus targeted CUDA checks skipped when no GPU is present). The P8 runtime is a test double that exposes the attributes the
 attachment reads from ``P8NativeTPMoE`` (``fused_moe.trellismx_p8``); its module
 lives in a temporary package so the backend pin covers a real file.
 """
@@ -2503,3 +2503,61 @@ def test_p8_attachment_rejects_int32_expert_base_tables_for_int64_abi(
             )
         setattr(uni_rt, attr, orig)
     attach_trellismx_p8_runtime(uni_prepared, uni_rt, backend=fake_backend.backend)
+
+
+def test_same_bytes_chunked_comparison_above_16mib() -> None:
+    """_same_bytes verifies multi-chunk payloads (>16 MiB) and detects mismatches in any chunk."""
+    size = 17 * 1024 * 1024 + 13
+    gen = torch.Generator().manual_seed(0)
+    ref = torch.randint(0, 256, (size,), dtype=torch.uint8, generator=gen)
+    cand = ref.clone()
+
+    # Exact match across multiple 16 MiB chunks plus uneven trailing bytes.
+    trellismx_p8._same_bytes("w13_stream", cand, ref)
+
+    # Mismatch in the first chunk.
+    cand[123] ^= 0x01
+    with pytest.raises(TrellisMxP8IncompatibleError, match="w13_stream differs"):
+        trellismx_p8._same_bytes("w13_stream", cand, ref)
+    cand[123] ^= 0x01
+
+    # Mismatch in the trailing chunk past 16 MiB.
+    cand[-1] ^= 0x01
+    with pytest.raises(TrellisMxP8IncompatibleError, match="w13_stream differs"):
+        trellismx_p8._same_bytes("w13_stream", cand, ref)
+    cand[-1] ^= 0x01
+
+    # Size mismatch fails immediately.
+    with pytest.raises(TrellisMxP8IncompatibleError, match="w13_stream differs"):
+        trellismx_p8._same_bytes("w13_stream", cand[:-1], ref)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_same_bytes_chunked_comparison_cuda_bounds_peak_vram() -> None:
+    """Chunked _same_bytes on CUDA detects mismatches, rejects cross-device inputs, and bounds peak temp VRAM."""
+    size = 64 * 1024 * 1024 + 13
+    gen = torch.Generator().manual_seed(1)
+    ref_cpu = torch.randint(0, 256, (size,), dtype=torch.uint8, generator=gen)
+    ref_cuda = ref_cpu.to(device="cuda")
+    cand_cuda = ref_cuda.clone()
+
+    # Cross-device comparison is explicitly rejected with a clear device mismatch error.
+    with pytest.raises(TrellisMxP8IncompatibleError, match="lives on"):
+        trellismx_p8._same_bytes("w13_stream", cand_cuda, ref_cpu)
+
+    # Warm up torch.equal once so allocator caching is settled, then verify bounded peak delta (<< 64 MiB).
+    trellismx_p8._same_bytes("w13_stream", cand_cuda, ref_cuda)
+    torch.cuda.synchronize()
+    base_alloc = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    trellismx_p8._same_bytes("w13_stream", cand_cuda, ref_cuda)
+    torch.cuda.synchronize()
+    peak_delta = torch.cuda.max_memory_allocated() - base_alloc
+    assert peak_delta <= 20 * 1024 * 1024, (
+        f"expected <= 20 MiB peak temp delta, got {peak_delta}"
+    )
+
+    # Mismatch in the final trailing chunk past 64 MiB is caught.
+    cand_cuda[-1] ^= 0x01
+    with pytest.raises(TrellisMxP8IncompatibleError, match="w13_stream differs"):
+        trellismx_p8._same_bytes("w13_stream", cand_cuda, ref_cuda)

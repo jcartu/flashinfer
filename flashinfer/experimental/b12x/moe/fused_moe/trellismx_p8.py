@@ -971,12 +971,22 @@ def _same_bytes(
     name: str, runtime_tensor: torch.Tensor, expected: torch.Tensor
 ) -> None:
     # The runtime tensor is contiguous (``_launch_tensor``), so its linear bytes
-    # are exactly what its kernels read.
+    # are exactly what its kernels read. Compare in 16 MiB chunks so CUDA
+    # torch.equal() does not allocate a full-size temporary boolean tensor when
+    # verifying multi-hundred-MiB expert banks under tight VRAM budgets.
+    msg = f"the P8 runtime's {name} differs from the prepared bundle's bytes"
+    _require(_nbytes(runtime_tensor) == _nbytes(expected), msg)
+    a = _bytes(runtime_tensor)
+    b = _bytes(expected)
     _require(
-        _nbytes(runtime_tensor) == _nbytes(expected)
-        and torch.equal(_bytes(runtime_tensor), _bytes(expected)),
-        f"the P8 runtime's {name} differs from the prepared bundle's bytes",
+        a.device == b.device,
+        f"the P8 runtime's {name} lives on {a.device}, the bundle on {b.device}",
     )
+    chunk = 16 * 1024 * 1024
+    total = int(a.numel())
+    for start in range(0, total, chunk):
+        stop = min(total, start + chunk)
+        _require(torch.equal(a[start:stop], b[start:stop]), msg)
 
 
 def _tensor_bytes_sha256(
