@@ -38,7 +38,6 @@ from b12x._lib.utils.device import (
     current_cuda_stream,
     effective_cooperative_sms,
     get_active_sm_count,
-    get_max_active_clusters,
     get_num_sm,
 )
 from b12x._lib.utils.pointers import make_ptr
@@ -4066,7 +4065,7 @@ _MICRO_KERNEL_CACHE: Dict[Tuple, object] = {}
 _DYNAMIC_KERNEL_CACHE: Dict[Tuple, object] = {}
 register_program_cache(_MICRO_KERNEL_CACHE)
 register_program_cache(_DYNAMIC_KERNEL_CACHE)
-_MAC_CACHE: Dict[Tuple[int, str], int] = {}  # (device_idx, impl) → max_active_clusters
+_MAC_CACHE: Dict[Tuple[int | None, str, int], int] = {}  # (ordinal, impl, active_sms)
 # Micro owns the tiny tail below this routed-row cutover; dynamic owns the rest.
 # The measured GLM crossover under CUDA graph replay is 64 routed rows.
 _MICRO_DYNAMIC_CUTOVER_PAIRS_DEFAULT = 64
@@ -5170,7 +5169,7 @@ def _packed_input_binding_views(
     packed_input_scale: torch.Tensor,
 ) -> _PackedInputBindingViews:
     sf_dtype = cutlass.Float8E4M3FN
-    # Keep as uint8 — the float4 element type is conveyed to CUTLASS via
+    # Keep as uint8: the float4 element type is conveyed to CUTLASS via
     # _gptr / compile-time dtype, and dlpack does not support float4.
     return _PackedInputBindingViews(
         packed_a_view=packed_input.permute(1, 2, 0),
@@ -8618,7 +8617,7 @@ def _ensure_w13_kernel_order_inplace(
 
     The gated micro/dynamic kernels consume fused FC1 weights as [up; gate]
     ("w13"). vLLM fuses [gate; up], so flip the caller's weight and block-scale
-    storage once at first use — the load-time mirror of the W4A16 prepare-path
+    storage once at first use, the load-time mirror of the W4A16 prepare-path
     row rotation. Mutates caller storage in place.
     """
     reg_key = (w1_fp4.data_ptr(), w1_blockscale.data_ptr())
@@ -8642,7 +8641,7 @@ def _ensure_w13_kernel_order_inplace(
         sl[:, :n] = sl[:, n:]
         sl[:, n:] = tmp
     if quant_mode in ("w4a8_mx", "w8a8_mx"):
-        # MXFP4 and MXFP8 sources carry plain [E, 2n, K//32] grids — swap rows
+        # MXFP4 and MXFP8 sources carry plain [E, 2n, K//32] grids. Swap rows
         # directly (the byte width of the payload differs, the grid does not).
         grid = _as_e8m0_k32_grid(w1_blockscale, 2 * n, k, name="w1_blockscale")
         tmp = grid[:, :n].clone()
@@ -9009,7 +9008,7 @@ def _get_weight_views(
         w2_storage=w2_fp4,
         w2_scale_storage=w2_scale_storage,
     )
-    # Keep as uint8 for dlpack compatibility — torch float4 types are not
+    # Keep as uint8 for dlpack compatibility: torch float4 types are not
     # supported by dlpack, and sglang may load weights as native float4.
     # The CUTLASS kernel receives the element type via _gptr / compile-time
     # dtype, not from the torch tensor dtype.
@@ -9055,7 +9054,7 @@ def _get_weight_views(
             )
         else:
             # w4a8_mx: the checkpoint E8M0 K/32 grids feed the kernel
-            # directly. Residuals stay None — the w4a8_mx kernel neither
+            # directly. Residuals stay None: the w4a8_mx kernel neither
             # stages nor reads them (const_expr-gated) and the launch
             # substitutes dummy pointers.
             views.sfb_w13_mx = w13_sf
@@ -9484,7 +9483,7 @@ def _prepare_w8a8_from_mxfp8_source(
 ):
     """Prepare MXFP8 experts and resolve their dynamic-launch views.
 
-    Weight codes stay source-native and byte-exact ([E, N, K] uint8 — no
+    Weight codes stay source-native and byte-exact ([E, N, K] uint8, no
     requantization and no re-packing); UE8M0 grids are validated and swizzled
     to the MMA layout by the canonical helpers, and per-expert alphas come
     from the ``*_weight_scale_2`` globals divided by the reciprocal activation
@@ -14971,33 +14970,26 @@ def _get_impl_mac(
     device: torch.device | None = None,
     stream: object | None = None,
 ) -> int:
-    target_device = device if device is not None else torch.device("cuda")
-    dev_idx = (
-        target_device.index
-        if target_device.type == "cuda" and target_device.index is not None
-        else torch.cuda.current_device()
-    )
-    sm_count = get_active_sm_count(target_device, stream=stream)
-    key = (dev_idx, impl, sm_count)
+    if device is None or (device.type == "cuda" and device.index is None):
+        device = torch.device("cuda", torch.cuda.current_device())
+    sm_count = get_active_sm_count(device, stream=stream)
+    key = (device.index, impl, sm_count)
     mac = _MAC_CACHE.get(key)
-    mac_limit = min(get_max_active_clusters(1), sm_count)
-    override_name = f"B12X_{impl.upper()}_MAX_ACTIVE_CLUSTERS"
-    if impl.startswith("dynamic"):
-        mac_override = _first_env(
-            override_name,
-            "B12X_DYNAMIC_MAX_ACTIVE_CLUSTERS",
-            "B12X_LEVEL10_MAX_ACTIVE_CLUSTERS",
-        )
-    else:
-        mac_override = _first_env(override_name)
     if mac is None:
-        if mac_override is not None:
-            mac = max(1, min(int(mac_override), mac_limit))
+        override_name = f"B12X_{impl.upper()}_MAX_ACTIVE_CLUSTERS"
+        if impl.startswith("dynamic"):
+            mac_override = _first_env(
+                override_name,
+                "B12X_DYNAMIC_MAX_ACTIVE_CLUSTERS",
+                "B12X_LEVEL10_MAX_ACTIVE_CLUSTERS",
+            )
         else:
-            mac = mac_limit
+            mac_override = _first_env(override_name)
+        # One CTA per cluster: the launch stream's active SM count is the limit.
+        mac = sm_count
+        if mac_override is not None:
+            mac = max(1, min(int(mac_override), sm_count))
         _MAC_CACHE[key] = mac
-    if mac_override is not None:
-        return mac
     return mac
 
 
@@ -16499,7 +16491,7 @@ def _get_dynamic_kernel(
     )
     topk_ids_align = 4 if topk_ids_dtype == torch.int32 else 8
 
-    # a_input, topk_ids, topk_weights, scatter_output are pointers — shapes
+    # a_input, topk_ids, topk_weights, scatter_output are pointers. Shapes
     # are constructed at runtime from num_tokens Int32.
     a_input_fake = make_ptr(
         cutlass.Float8E4M3FN if prequantized_input else a_dtype,
