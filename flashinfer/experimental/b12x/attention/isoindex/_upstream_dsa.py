@@ -277,6 +277,7 @@ class DSAPrepKernel:
         sh_qtmp = alloc.allocate_tensor(Float32, cute.make_layout((128,)), byte_alignment=16)
         sh_qtmp_addr = smem_ptr_to_u32(sh_qtmp.iterator)
         sh_wred = alloc.allocate_tensor(Float32, cute.make_layout((4,)), byte_alignment=16)
+        sh_amax = alloc.allocate_tensor(Float32, cute.make_layout((4,)), byte_alignment=16)
 
         # CTA h==0 zeroes histograms and counters for batch b
         if h == Int32(0):
@@ -349,12 +350,12 @@ class DSAPrepKernel:
             am = fmax_f32(am, cute.arch.shuffle_sync_bfly(am, offset=16 >> sh))
         if lane == Int32(0):
             sh_wred[warp] = sq
-            sh_qtmp[warp] = am
+            sh_amax[warp] = am
         cute.arch.sync_threads()
         norm2 = Float32(sh_wred[0]) + Float32(sh_wred[1]) + Float32(sh_wred[2]) + Float32(sh_wred[3])
         amax_h = fmax_f32(
-            fmax_f32(Float32(sh_qtmp[0]), Float32(sh_qtmp[1])),
-            fmax_f32(Float32(sh_qtmp[2]), Float32(sh_qtmp[3])),
+            fmax_f32(Float32(sh_amax[0]), Float32(sh_amax[1])),
+            fmax_f32(Float32(sh_amax[2]), Float32(sh_amax[3])),
         )
         q_sc = fmax_f32(amax_h * Float32(1.0 / 64.0), Float32(1e-8))
         inv_qsc = rcp_approx_ftz(q_sc)
@@ -426,11 +427,9 @@ class DSAPrepFinalizeKernel:
             g_base = m_base + Int64(4 * H + 4)
             for hi in cutlass.range(H):
                 qi = Float32(q_folded[(b.to(Int64) * Int64(H) + hi.to(Int64)) * Int64(128) + tid.to(Int64)])
-                si = Float32(q_meta[m_base + Int64(3 * H) + hi.to(Int64)])
                 for hj in cutlass.range(H):
                     if hj >= hi:
                         qj = Float32(q_folded[(b.to(Int64) * Int64(H) + hj.to(Int64)) * Int64(128) + tid.to(Int64)])
-                        sj = Float32(q_meta[m_base + Int64(3 * H) + hj.to(Int64)])
                         prod = qi * qj
                         for sh in cutlass.range_constexpr(5):
                             prod = prod + cute.arch.shuffle_sync_bfly(prod, offset=16 >> sh)
@@ -438,7 +437,8 @@ class DSAPrepFinalizeKernel:
                             sh_wred[warp] = prod
                         cute.arch.sync_threads()
                         if tid == Int32(0):
-                            gval = (Float32(sh_wred[0]) + Float32(sh_wred[1]) + Float32(sh_wred[2]) + Float32(sh_wred[3])) * si * sj
+                            # sh_phi_f32 in DSAPass1Kernel already carries s_h = sgn(w_h), so G[i,j] must be unsigned <q_folded_i, q_folded_j>.
+                            gval = Float32(sh_wred[0]) + Float32(sh_wred[1]) + Float32(sh_wred[2]) + Float32(sh_wred[3])
                             q_meta[g_base + hi.to(Int64) * Int64(H) + hj.to(Int64)] = gval
                             q_meta[g_base + hj.to(Int64) * Int64(H) + hi.to(Int64)] = gval
                         cute.arch.sync_threads()

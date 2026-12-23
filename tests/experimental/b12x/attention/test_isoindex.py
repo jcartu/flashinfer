@@ -639,3 +639,114 @@ def test_sm120_qsa_bridge_prefill_and_inactive_rows():
     g.replay()
     torch.cuda.synchronize()
     assert torch.allclose(output[:T_active].float(), eager_out.float(), atol=5e-2, rtol=5e-2)
+
+
+def test_dsa_prep_uses_dedicated_sh_amax_buffer():
+    """Verify DSAPrepKernel isolates warp amax reductions in sh_amax rather than aliasing sh_qtmp."""
+    import ast
+    from pathlib import Path
+    from flashinfer.experimental.b12x.attention.isoindex import _upstream_dsa as dsa
+
+    tree = ast.parse(Path(dsa.__file__).read_text(encoding="utf-8"))
+    prep = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "DSAPrepKernel")
+    kernel = next(n for n in prep.body if isinstance(n, ast.FunctionDef) and n.name == "kernel")
+    assigns = [ast.unparse(n) for n in ast.walk(kernel) if isinstance(n, ast.Assign)]
+    assert any("sh_amax = " in s for s in assigns)
+    assert "sh_amax[warp] = am" in assigns
+    assert "sh_qtmp[warp] = am" not in assigns
+
+
+@pytest.mark.skipif(not isoindex.is_supported(), reason="SM120/SM121 + CuTeDSL required")
+def test_dsa_signed_gram_h_le_16_additive_vs_cancelling():
+    """Verify DSAPrepFinalizeKernel stores unsigned Gram G[i,j] for H<=16 signed weights."""
+    import math
+    from flashinfer.experimental.b12x.attention.isoindex import _upstream_dsa as dsa
+    from flashinfer.experimental.b12x.attention.isoindex import _upstream_qsa as qsa
+
+    device = torch.device("cuda:0")
+    H, L = 4, 1024
+    n_pages = L // 32
+    g = torch.Generator(device=device).manual_seed(2026)
+    gauge = isoindex.build_identity_gauge(device=device)
+    cfg = isoindex.resolve_isoindex_config(preset="fast", page_size_groups=32)
+    pool = isoindex.allocate_pool(n_pages, cfg, device)
+    qsa_ws = isoindex.allocate_workspace(1, L, cfg, device)
+
+    q_vec = torch.randn((128,), generator=g, device=device)
+    q_vec = (q_vec / q_vec.norm() * 8.0).to(torch.bfloat16)
+    q_f = q_vec.float()
+    k_raw = torch.randn((L, 128), generator=g, device=device)
+    k_raw = k_raw - (k_raw @ q_f)[:, None] * q_f[None, :] / (q_f @ q_f)
+    k_bf16 = k_raw.to(torch.bfloat16).contiguous()
+    slots = torch.arange(L, device=device, dtype=torch.int32)
+    isoindex.pack_groups(pool=pool, ws=qsa_ws, gauge=gauge, k_in=k_bf16, slot_mapping=slots, from_raw=False)
+
+    q = torch.zeros(3, H, 128, device=device, dtype=torch.bfloat16)
+    q[0, 0], q[0, 1] = q_vec, -q_vec  # Case A: additive signed variance (matches Case C)
+    q[1, 0], q[1, 1] = q_vec, q_vec   # Case B: cancelling signed variance (smallest)
+    q[2, 0], q[2, 1] = q_vec, q_vec   # Case C: all-positive additive control
+    w = torch.tensor(
+        [[1.0, -1.0, 0.0, 0.0], [1.0, -1.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0]],
+        device=device,
+        dtype=torch.float32,
+    )
+
+    ws = dsa.IsoIndexDSAWorkspace(3, L, H, 1, 512, 2, device)
+    pt = torch.arange(n_pages, device=device, dtype=torch.int32).unsqueeze(0).expand(3, -1).contiguous()
+    qpos = torch.full((3,), L - 1, device=device, dtype=torch.int64)
+    seq_lens = torch.full((3,), L, device=device, dtype=torch.int32)
+    dsa.select_positions_dsa_cutedsl(
+        pool=pool, ws=ws, gauge=gauge, index_query=q, head_weights=w,
+        comp_block_table=pt, query_positions=qpos, sequence_lengths=seq_lens,
+        z_param=1.0, signed_weights=True,
+    )
+    torch.cuda.synchronize(device)
+
+    g_off = 4 * H + 4
+    G_mat = ws.q_meta[:, g_off : g_off + H * H].view(3, H, H)
+    lu_f16 = ws.lu_scratch[:, :L].contiguous().view(torch.float16).view(3, L, 2).float()
+    msig = (0.5 * (lu_f16[:, :, 1] - lu_f16[:, :, 0])).mean(dim=1)
+    # Unsigned <q_folded_0, q_folded_1>: Case A negative, Case B positive, Case C positive
+    assert G_mat[0, 0, 1].item() < 0 and G_mat[1, 0, 1].item() > 0 and G_mat[2, 0, 1].item() > 0
+    # Additive Case A must match additive control Case C; cancelling Case B must be much smaller
+    assert abs(msig[0].item() - msig[2].item()) / msig[2].item() < 0.05
+    assert msig[0].item() > 1.7 * msig[1].item()
+
+    # Exact analytical FP32 Stein variance parity on random signed weights
+    q_r = torch.randn((2, H, 128), generator=g, device=device, dtype=torch.bfloat16)
+    w_r = torch.randn((2, H), generator=g, device=device, dtype=torch.float32)
+    ws_r = dsa.IsoIndexDSAWorkspace(2, L, H, 1, 512, 2, device)
+    dsa.select_positions_dsa_cutedsl(
+        pool=pool, ws=ws_r, gauge=gauge, index_query=q_r, head_weights=w_r,
+        comp_block_table=pt[:2], query_positions=qpos[:2], sequence_lengths=seq_lens[:2],
+        z_param=1.0, signed_weights=True,
+    )
+    torch.cuda.synchronize(device)
+    lu_r = ws_r.lu_scratch[:2, :L].contiguous().view(torch.float16).view(2, L, 2).float()
+    sig_r = 0.5 * (lu_r[:, :, 1] - lu_r[:, :, 0])
+    # Exact Hadamard-128 transform on k_bf16 * rad128
+    h128 = torch.tensor([[1.0]], device=device)
+    for _ in range(7):
+        h128 = torch.cat([torch.cat([h128, h128], 1), torch.cat([h128, -h128], 1)], 0)
+    h128 = h128 * (128.0 ** -0.5)
+    kt = (k_bf16.float() * gauge.rad128[None, :]) @ h128
+    s2 = kt.pow(2).mean(dim=-1).sqrt().clamp(min=1e-6)
+    kn = kt / s2[:, None]
+    cb = (kn >= -qsa.COARSE_EDGE).long() + (kn >= 0.0).long() + (kn >= qsa.COARSE_EDGE).long()
+    c2 = torch.tensor([-2.5 / qsa.ALPHA_2B, -0.75 / qsa.ALPHA_2B, 0.75 / qsa.ALPHA_2B, 2.5 / qsa.ALPHA_2B], device=device)
+    k2b = c2[cb] * s2[:, None]
+    e2 = qsa.DERIVED_E2_RATIO * s2
+    qf, bh = ws_r.q_folded[:2], ws_r.q_meta[:2, :H]
+    qn, sg = ws_r.q_meta[:2, 2 * H : 3 * H], ws_r.q_meta[:2, 3 * H : 4 * H]
+    mu_hat = torch.einsum("bhd,gd->bhg", qf, k2b) + bh[:, :, None]
+    sig_h = qn[:, :, None] * e2[None, None, :]
+    t_h = (mu_hat / sig_h.clamp(min=1e-12)).clamp(-8.0, 8.0)
+    Phi_h = torch.special.ndtr(t_h)
+    phi_h = torch.exp(-0.5 * t_h * t_h) / math.sqrt(2.0 * math.pi)
+    m_h = mu_hat * Phi_h + sig_h * phi_h
+    v_h = ((mu_hat**2 + sig_h**2) * Phi_h + mu_hat * sig_h * phi_h - m_h**2).clamp(min=0.0)
+    beta_sq = (v_h - (sig_h * Phi_h) ** 2).clamp(min=0.0)
+    v_st = torch.einsum("bhg,bhd->bgd", sg[:, :, None] * Phi_h, qf)
+    sig_ref = (v_st.pow(2).sum(dim=-1) * (e2[None, :] ** 2) + beta_sq.sum(dim=1)).clamp(min=0.0).sqrt()
+    rel_l2 = (sig_r - sig_ref).norm().item() / sig_ref.norm().item()
+    assert rel_l2 < 0.025, f"H={H} signed Stein rel_l2={rel_l2:.5f}"
