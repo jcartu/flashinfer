@@ -92,6 +92,29 @@ def test_cache_requirements_page64_and_page128():
     assert req128_acc.total_page_nbytes == 3136
 
 
+@pytest.mark.parametrize("entry", ["commit_and_pack", "select_positions", "sparse_attention_e2e", "runner"])
+def test_single_axis_paths_reject_mrope_without_writing(entry):
+    import inspect
+
+    raw = torch.tensor([[[120, 17, 29]]], dtype=torch.int64)
+    before = raw.view(torch.uint8).clone()
+    if entry == "runner":
+        fn = isoindex.PreparedIsoIndexRunner(
+            config=isoindex.resolve_isoindex_config("balanced"), ws=None, gauge=None, softmax_scale=1.0
+        )
+    else:
+        fn = getattr(isoindex, entry)
+    # The guard must precede any workspace access or kernel launch.
+    args = {name: None for name, p in inspect.signature(fn).parameters.items() if p.default is p.empty}
+    args.update(raw_rope_positions=raw, raw_index_key=torch.zeros(1, 128, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="MRoPE.*bridge"):
+        fn(**args)
+    if entry == "runner":
+        with pytest.raises(ValueError, match="QSA bridge inputs"):
+            fn(**args, rope_positions=raw[0])
+    assert torch.equal(raw.view(torch.uint8), before)
+
+
 def test_custom_op_torch_export_symint_cpu():
     """Verify b12x::isoindex_select_and_attend traces cleanly under torch.export with dynamic batch."""
     cfg = isoindex.resolve_isoindex_config("balanced", page_size_groups=16)
@@ -192,7 +215,7 @@ def test_custom_op_torch_export_symint_cpu():
         torch.zeros((pages, 16, 64), dtype=torch.uint8),
         torch.zeros((B, 8, 128), dtype=torch.bfloat16),
         torch.full((B, 8), -1, dtype=torch.int64),
-        torch.full((B, 8, 3), -1, dtype=torch.int64),
+        torch.full((B, 8), -1, dtype=torch.int64),
         torch.zeros((B, 8, 256), dtype=torch.bfloat16),
         torch.full((B, 2051), -1, dtype=torch.int32),
         torch.zeros((B, 8, 8, 256), dtype=torch.float32),
@@ -477,6 +500,10 @@ def test_sm120_prepared_runner_e2e_and_cudagraph():
         selected_positions=selected_positions,
         partial_output=partial_output,
         partial_lse=partial_lse,
+        rope_positions=torch.tensor([[120, 17, 29], [121, 18, 30]], device=dev),
+        query_start_loc=torch.arange(B + 1, device=dev, dtype=torch.int64),
+        is_prefilling=torch.zeros(B, device=dev, dtype=torch.bool),
+        raw_interval_start_positions=torch.full((max_slots,), -1, device=dev, dtype=torch.int64),
     )
     runner(**kwargs)
     torch.cuda.synchronize()
@@ -484,7 +511,7 @@ def test_sm120_prepared_runner_e2e_and_cudagraph():
     assert output.abs().max().item() > 0.0
     # Verify 3-axis MRoPE raw_rope_positions updated in place!
     slot0 = int(q_pos[0].item()) % ring_cap
-    assert (raw_rope_pos[0, slot0] == q_pos[0].item()).all()
+    assert torch.equal(raw_rope_pos[:B, slot0], kwargs["rope_positions"])
 
     eager_out = output.clone()
     output.zero_()

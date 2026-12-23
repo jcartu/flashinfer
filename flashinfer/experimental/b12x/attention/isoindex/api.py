@@ -318,6 +318,14 @@ def pack_groups(
     )
 
 
+def _require_single_axis(raw_rope_positions: torch.Tensor | None) -> None:
+    if raw_rope_positions is not None and raw_rope_positions.ndim == 3 and raw_rope_positions.shape[2] == 3:
+        raise ValueError(
+            "Three-axis MRoPE requires the preserving QSA bridge: use PreparedIsoIndexRunner "
+            "with all bridge inputs (prepare_qsa_runner / commit_and_pack_qsa_bridge path)."
+        )
+
+
 def commit_and_pack(
     *,
     pool,
@@ -337,8 +345,7 @@ def commit_and_pack(
     rms_eps: float = 1e-6,
 ) -> None:
     """Commit incoming raw index keys into ``raw_k_ring`` and pack closing 4-token groups into ``pool``."""
-    is_mrope_3d = raw_rope_positions.ndim == 3 and raw_rope_positions.shape[2] == 3
-    rope_pos = raw_rope_positions[..., 0].contiguous() if is_mrope_3d else raw_rope_positions
+    _require_single_axis(raw_rope_positions)
     _qsa_mod().commit_and_pack_cutedsl(
         pool=pool,
         ws=ws,
@@ -349,15 +356,13 @@ def commit_and_pack(
         raw_state_slot_ids=raw_state_slot_ids,
         raw_k_ring=raw_k_ring,
         raw_logical_positions=raw_logical_positions,
-        raw_rope_positions=rope_pos,
+        raw_rope_positions=raw_rope_positions,
         comp_block_table=comp_block_table,
         k_norm_w=k_norm_w,
         rope_cos=rope_cos,
         rope_sin=rope_sin,
         rms_eps=rms_eps,
     )
-    if is_mrope_3d:
-        raw_rope_positions.copy_(rope_pos.unsqueeze(-1).expand_as(raw_rope_positions))
 
 
 def select_positions(
@@ -389,13 +394,8 @@ def select_positions(
 ) -> torch.Tensor:
     """Run IsoIndex Stage-1 Top-512 group selection (decode / verification)."""
     z = float(z_param) if z_param is not None else (config.z_param if config is not None else 1.0)
-    is_mrope_3d = (
-        raw_rope_positions is not None
-        and raw_rope_positions.ndim == 3
-        and raw_rope_positions.shape[2] == 3
-    )
-    rope_pos = raw_rope_positions[..., 0].contiguous() if is_mrope_3d else raw_rope_positions
-    out = _qsa_mod().select_positions_cutedsl(
+    _require_single_axis(raw_rope_positions)
+    return _qsa_mod().select_positions_cutedsl(
         pool=pool,
         ws=ws,
         gauge=gauge,
@@ -408,7 +408,7 @@ def select_positions(
         raw_state_slot_ids=raw_state_slot_ids,
         raw_k_ring=raw_k_ring,
         raw_logical_positions=raw_logical_positions,
-        raw_rope_positions=rope_pos,
+        raw_rope_positions=raw_rope_positions,
         k_norm_w=k_norm_w,
         z_param=z,
         apply_norm_rope=apply_norm_rope,
@@ -420,9 +420,6 @@ def select_positions(
         ctas_flt=ctas_flt,
         ctas_ref=ctas_ref,
     )
-    if is_mrope_3d and raw_index_key is not None:
-        raw_rope_positions.copy_(rope_pos.unsqueeze(-1).expand_as(raw_rope_positions))
-    return out
 
 
 def select_positions_prefill(
@@ -512,13 +509,8 @@ def sparse_attention_e2e(
 ) -> torch.Tensor:
     """Run IsoIndex Stage-1 selection + b12x Stage-2 sparse paged GQA end-to-end."""
     z = float(z_param) if z_param is not None else (config.z_param if config is not None else 1.0)
-    is_mrope_3d = (
-        raw_rope_positions is not None
-        and raw_rope_positions.ndim == 3
-        and raw_rope_positions.shape[2] == 3
-    )
-    rope_pos = raw_rope_positions[..., 0].contiguous() if is_mrope_3d else raw_rope_positions
-    out = _qsa_mod().run_isoindex_qsa_e2e(
+    _require_single_axis(raw_rope_positions)
+    return _qsa_mod().run_isoindex_qsa_e2e(
         pool=pool,
         ws=ws,
         gauge=gauge,
@@ -542,7 +534,7 @@ def sparse_attention_e2e(
         raw_state_slot_ids=raw_state_slot_ids,
         raw_k_ring=raw_k_ring,
         raw_logical_positions=raw_logical_positions,
-        raw_rope_positions=rope_pos,
+        raw_rope_positions=raw_rope_positions,
         k_norm_w=k_norm_w,
         softmax_scale=softmax_scale,
         attention_splits=attention_splits,
@@ -557,9 +549,6 @@ def sparse_attention_e2e(
         ctas_flt=ctas_flt,
         ctas_ref=ctas_ref,
     )
-    if is_mrope_3d and raw_index_key is not None:
-        raw_rope_positions.copy_(rope_pos.unsqueeze(-1).expand_as(raw_rope_positions))
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -714,6 +703,13 @@ class PreparedIsoIndexRunner:
         ):
             reads.extend((rope_positions, query_start_loc, is_prefilling))
             writes.append(raw_interval_start_positions)
+        elif any(x is not None for x in (rope_positions, query_start_loc, is_prefilling, raw_interval_start_positions)):
+            raise ValueError(
+                "Supply all QSA bridge inputs together: rope_positions, query_start_loc, "
+                "is_prefilling, raw_interval_start_positions"
+            )
+        else:
+            _require_single_axis(raw_rope_positions)
         _isoindex_select_and_attend(reads, writes, self.handle)
 
     def _run(self, reads: list[torch.Tensor], writes: list[torch.Tensor]) -> None:
