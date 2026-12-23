@@ -822,3 +822,47 @@ def test_sm120_strided_continuation_rows_and_device_normalization():
             state_rows=state_rows, starts=starts, query_start_loc=qsl, end_positions=endp,
             signs=signs, d_rot=3,
         )
+
+
+@pytest.mark.skipif(not isocast.is_supported(), reason="SM120/SM121 + CuTeDSL required")
+def test_pruned_tier0_preserves_denominator_mass_and_lse():
+    """Verify Tier-0 pruned cells retain Pass-1 denominator mass in ws_l_acc and return_lse."""
+    import math
+
+    device = torch.device("cuda:0")
+    d = 128
+    q = torch.zeros(1, 8, 1, d, device=device, dtype=torch.bfloat16)
+    k = torch.zeros(256, 1, d, device=device, dtype=torch.bfloat16)
+    v = torch.ones_like(k)
+    v[:32].zero_()
+    dense = v.float().mean(0).expand(1, 8, d)
+    pool = isocast.make_paged_pool(1, 1, d, device, page_cells=4)
+    signs = isocast.get_rademacher(d, device)
+    sq = torch.ones(1, 1, d, device=device)
+    sk = torch.ones_like(sq)
+    ring = torch.empty(1, 1, 256, d, device=device, dtype=k.dtype)
+    zero = torch.zeros(1, device=device, dtype=torch.int32)
+    pt = zero.view(1, 1)
+    pos = torch.arange(128, device=device, dtype=torch.int32)
+    isocast.commit_and_pack_pages_128(
+        k_new=k[:128], v_new=v[:128], k_raw_ring=ring, v_raw_ring=torch.empty_like(ring),
+        lam_d_state=torch.ones_like(sq), signs_q_state=sq, signs_k_state=sk,
+        pool=pool, page_table=pt, positions=pos, req_ids=torch.zeros_like(pos),
+        accept_mask=torch.ones_like(pos), state_rows=zero, starts=zero,
+        query_start_loc=torch.tensor([0, 128], device=device, dtype=torch.int32),
+        end_positions=zero + 128, signs=signs, append_ring=False,
+    )
+    local = v[128:].float().mean(0).expand_as(dense)
+    local_lse = torch.full((1, 8), math.log(128), device=device)
+    empty = ring[:, :, :0]
+    for eps in (0.0, 0.10):
+        far, lse = isocast.paged_decode(
+            q, empty, empty, pool, pt, zero + 4, 4, signs=signs, signs_q=sq, signs_k=sk,
+            preset="balanced", epsilon=eps, t_ex_per_req=zero, return_lse=True, record_tiers=True,
+        )
+        tiers = isocast.get_last_tier_fractions()
+        merged, total = isocast.merge_attention_lse(far[:, 0].float(), lse, local, local_lse)
+        error = ((merged - dense).norm() / dense.norm()).item()
+        assert tiers[0] == (25.0 if eps else 0.0)
+        torch.testing.assert_close(total.exp(), torch.full_like(total, 256.0), rtol=1e-4, atol=0.0)
+        assert error < 1e-4, f"eps={eps} relative_error={error:.6%}"

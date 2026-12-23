@@ -4081,29 +4081,33 @@ class Pass2V3Kernel:
                         if (record_tiers != Int32(0)) & (lane == Int32(0)):
                             _ = atomic_add_global_u64(ws_tier_cnt.toint() + tier.to(Int64) * Int64(8), Int64(1))
 
-                        if tier == Int32(1):
-                            # ---- TIER 1: Monopole -> unit-stride coalesced REDG v_bar reduction ----
+                        if tier <= Int32(1):
+                            # ---- TIER 0 (Pruned) & TIER 1 (Monopole): preserve Pass-1 coarse denominator mass ----
+                            # Tier 0 skips all V-plane loads and ws_o_acc atomics while retaining softmax denominator
+                            # normalization (critical for high-mass / low-V cells such as V ~= 0 and return_lse parity).
                             w_lane = exp_fast_f32(fmin_f32(ell_lane - m_ref_lane, Float32(75.0))) if (lane < G) else Float32(0.0)
-                            if lane < G:
+                            if (lane < G) & (w_lane > Float32(0.0)):
                                 l_idx = (bh.to(Int64) * Int64(S_ACC) + stripe.to(Int64)) * G.to(Int64) + lane.to(Int64)
                                 red_add_global_f32(ws_l_acc.toint() + l_idx * Int64(4), w_lane)
-                            vb16_addr = plane_mo.toint() + phys_cf * Int64(D * 2)
-                            my_vb_off_t1 = warp_id * Int32(D)
-                            for k_i in cutlass.range_constexpr(CH):
-                                sm_vb[my_vb_off_t1 + Int32(k_i * 32) + lane] = bf16_bits_to_f32(
-                                    ld_global_cs_u16_zext(vb16_addr + (Int32(k_i * 32) + lane).to(Int64) * Int64(2))
-                                )
-                            g_it = Int32(0)
-                            while g_it < G:
-                                wg = cute.arch.shuffle_sync(w_lane, g_it)
-                                o_idx = (bh.to(Int64) * Int64(S_ACC) + stripe.to(Int64)) * G.to(Int64) + g_it.to(Int64)
-                                odst_addr = ws_o_acc.toint() + o_idx * Int64(D * 4)
+                            if tier == Int32(1):
+                                # ---- TIER 1: Monopole -> unit-stride coalesced REDG v_bar reduction ----
+                                vb16_addr = plane_mo.toint() + phys_cf * Int64(D * 2)
+                                my_vb_off_t1 = warp_id * Int32(D)
                                 for k_i in cutlass.range_constexpr(CH):
-                                    red_add_global_f32(
-                                        odst_addr + (Int32(k_i * 32) + lane).to(Int64) * Int64(4),
-                                        wg * Float32(sm_vb[my_vb_off_t1 + Int32(k_i * 32) + lane]),
+                                    sm_vb[my_vb_off_t1 + Int32(k_i * 32) + lane] = bf16_bits_to_f32(
+                                        ld_global_cs_u16_zext(vb16_addr + (Int32(k_i * 32) + lane).to(Int64) * Int64(2))
                                     )
-                                g_it = g_it + Int32(1)
+                                g_it = Int32(0)
+                                while g_it < G:
+                                    wg = cute.arch.shuffle_sync(w_lane, g_it)
+                                    o_idx = (bh.to(Int64) * Int64(S_ACC) + stripe.to(Int64)) * G.to(Int64) + g_it.to(Int64)
+                                    odst_addr = ws_o_acc.toint() + o_idx * Int64(D * 4)
+                                    for k_i in cutlass.range_constexpr(CH):
+                                        red_add_global_f32(
+                                            odst_addr + (Int32(k_i * 32) + lane).to(Int64) * Int64(4),
+                                            wg * Float32(sm_vb[my_vb_off_t1 + Int32(k_i * 32) + lane]),
+                                        )
+                                    g_it = g_it + Int32(1)
                         else:
                             if tier >= Int32(2):
                                 # ---- UNIFIED TIER-1 (tier==2) & TIER-2 (tier==3) -> Exact FP16 K-Permuted V^T @ P^T ----
