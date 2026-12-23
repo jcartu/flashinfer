@@ -1,5 +1,8 @@
 """Attention ops for b12x.
 
+- ``isocast``: pure-CuTeDSL SM120/SM121 IsoCast v3 (Martingale Posterior
+  Attention) progressive 4-tier compressed paged KV attention (Antonio Fiumano /
+  repne_00603_12051).
 - ``paged``: paged-KV self-attention (decode + extend, FP8 KV, MSA
   block-sparse variant) with on-device graph-replay metadata staging.
 - ``paged_decode``: warp-specialized split-KV paged decode/verify (256/256,
@@ -27,6 +30,7 @@ import importlib
 from typing import Any
 
 _OP_MODULES = (
+    "isocast",
     "paged",
     "paged_decode",
     "paged_kv_write",
