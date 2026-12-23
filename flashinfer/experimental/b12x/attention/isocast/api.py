@@ -4,6 +4,11 @@
 
 """Public API and torch.export / CUDAGraph custom-op wrappers for b12x IsoCast v3.
 
+``commit_and_pack_pages_128`` implements IsoCast v3 page-local: four contiguous
+32-token cells per 128-token page, a Page-0 key-only gauge and page-local ``v_ref``.
+``bisect_and_pack_paged`` retains upstream 512-token PCA bisection and cumulative
+``v_ref`` even when its output spans four physical pages.
+
 Pure-CuTeDSL SM120/SM121 Martingale Posterior Attention engine integrated from
 Antonio Fiumano (repne_00603_12051): https://github.com/repne/isocast
 (Apache-2.0, commit b04d727).

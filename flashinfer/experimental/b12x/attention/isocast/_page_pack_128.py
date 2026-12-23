@@ -2,7 +2,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure-CuTeDSL zero-host-sync 128-token Helios page commit and IsoCast v3 packer.
+"""Pure-CuTeDSL zero-host-sync Helios commit and IsoCast v3 page-local packer.
+
+Unlike upstream 512-token PCA bisection, this path keeps four contiguous 32-token
+cells per 128-token page, derives the key-only gauge from Page-0, and computes
+``v_ref`` per page rather than cumulatively across super-blocks.
 
 Packs each completed 128-token Helios page (4 cells of 32 tokens) exactly once on page
 completion (``(pos + 1) % 128 == 0``) into the target physical page ``page_table[req, pos // 128]``

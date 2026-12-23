@@ -65,6 +65,70 @@ def _dense_attention_ref(
 # ----------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("page_cells", [4, 16])
+def test_append_uses_physical_pages_across_growth_cpu(page_cells):
+    from b12x.attention.isocast._host_support import append_paged_cells_v3_cuda
+
+    n = 16 // page_cells
+    pool = isocast.make_paged_pool(1 + 2 * n, 1, 128, "cpu", page_cells=page_cells, allow_grow=True)
+    pool.alloc_pages(1)  # Page zero belongs to a different request.
+    old = torch.tensor(pool.alloc_pages(2 * n), dtype=torch.int32).view(2, n)
+    store = dict(pool=pool, page_table=old, num_sb=1, used_pages=2 * n,
+                 num_cells_dev=torch.full((2,), 16, dtype=torch.int32), B=2)
+    cells = dict(is_v3_cuda=True, v_ref_state=(torch.ones(2, 1, 1), 2))
+    planes = ("plane_p1", "cell_stats", "plane_mo", "plane_v", "s_V", "plane_k_lsb")
+    for name in planes:
+        plane = getattr(pool, name)
+        plane.fill_(7)
+        cells[name] = torch.empty((2, 1, 16, *plane.shape[3:]), dtype=plane.dtype)
+        cells[name][0].fill_(11)
+        cells[name][1].fill_(13)
+    append_paged_cells_v3_cuda(store, cells)
+    pt = store["page_table"]
+    assert store["used_pages"] == 4 * n and store["num_sb"] == 2
+    assert store["num_cells_dev"].tolist() == [32, 32]
+    assert torch.equal(pt[:, :n], old)
+    assert pt.unique().numel() == 4 * n and pt.min() > 0
+    for name in planes:
+        plane = getattr(pool, name)
+        assert (plane[:1 + 2 * n] == 7).all()
+        assert (plane[pt[0, n:]] == 11).all()
+        assert (plane[pt[1, n:]] == 13).all()
+
+
+def test_sm120_bisect_and_append_four_pages_per_superblock():
+    _require_sm120_isocast()
+    from b12x.attention.isocast import _upstream_cutedsl as kernels
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    b, num_sb, d = 2, 2, 128
+    pool = isocast.make_paged_pool(1 + b * (num_sb + 1) * 4, 1, d, dev, page_cells=4)
+    pool.alloc_pages(1)
+    planes = (pool.plane_p1, pool.cell_stats, pool.plane_mo, pool.plane_v, pool.s_V, pool.plane_k_lsb)
+    for plane in planes:
+        plane[0].view(torch.uint8).fill_(0x5A)
+    signs = isocast.get_rademacher(d, dev)
+    k = torch.randn(b, 1, 512 * num_sb, d, dtype=torch.bfloat16, device=dev)
+    v = torch.randn_like(k)
+    store = kernels.bisect_and_pack_paged_v3_cutedsl(
+        k, v, signs, pool=pool, extra_pages_per_req=1, phase_cluster=False,
+    )
+    pt = store["page_table"]
+    assert pt.shape == (b, 4 * (num_sb + 1))
+    assert store["used_pages"] == b * 4 * num_sb
+    expected = torch.arange(1, 1 + b * 4 * num_sb, device=dev, dtype=torch.int32).view(b, -1)
+    assert torch.equal(pt[:, :4 * num_sb], expected)
+    assert all((plane[0].view(torch.uint8) == 0x5A).all() for plane in planes)
+    new = kernels.bisect_and_pack_v3_cutedsl(
+        k[:, :, :512], v[:, :, :512], signs, phase_cluster=False, v_ref_state=store["v_ref_state"],
+    )
+    kernels.append_paged_cells_v3_cutedsl(store, new)
+    assert store["used_pages"] == b * 4 * (num_sb + 1)
+    assert torch.equal(pt[:, :4 * num_sb], expected)
+    assert pt.unique().numel() == pt.numel() and pt.min() > 0
+    assert all((plane[0].view(torch.uint8) == 0x5A).all() for plane in planes)
+
+
 def test_meta_and_attribution():
     assert isocast.META.name == "isocast"
     assert isocast.META.group == "attention"

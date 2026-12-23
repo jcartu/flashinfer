@@ -695,34 +695,40 @@ def append_paged_cells_v3_cuda(store: dict, new_cells: dict) -> dict:
     """Append newly closed super-blocks into PagedIsoCastPool in amortized O(1)."""
     p1 = new_cells["plane_p1"]
     B, _, C_new = int(p1.shape[0]), int(p1.shape[1]), int(p1.shape[2])
+    if B != store["B"] or C_new % 16:
+        raise ValueError("append requires a whole number of 16-cell super-blocks for every request")
     add_sb = C_new // 16
     if add_sb == 0:
         return store
     pool: PagedIsoCastPool = store["pool"]
     old_sb = int(store["num_sb"])
     new_sb = old_sb + add_sb
-    need_pages = int(store["used_pages"]) + B * add_sb
-    if B * add_sb > len(pool._free):
-        pool.grow(max(pool.num_pages * 2, pool.num_pages + B * add_sb))
+    pages_per_sb = 16 // pool.page_cells
+    old_pages = old_sb * pages_per_sb
+    add_pages = add_sb * pages_per_sb
+    new_pages = new_sb * pages_per_sb
+    if B * add_pages > len(pool._free):
+        pool.grow(max(pool.num_pages * 2, pool.num_pages + B * add_pages))
     pt = store["page_table"]
-    if new_sb > pt.shape[1]:
-        new_cap = max(pt.shape[1] * 2, new_sb)
+    if new_pages > pt.shape[1]:
+        new_cap = max(pt.shape[1] * 2, new_pages)
         new_pt = torch.zeros((B, new_cap), device=pool.device, dtype=torch.int32)
-        new_pt[:, :old_sb].copy_(pt[:, :old_sb])
+        new_pt[:, :old_pages].copy_(pt[:, :old_pages])
         pt = new_pt
         store["page_table"] = pt
     for b in range(B):
-        pids = pool.alloc_pages(add_sb)
+        pids = pool.alloc_pages(add_pages)
         pool.write_packed_cells(new_cells, pids, batch_idx=b)
+        dst = pt[b, old_pages:new_pages]
         p0 = pids[0]
-        if add_sb == 1:
-            pt[b, old_sb : old_sb + 1].fill_(p0)
-        elif all(pids[i] == p0 + i for i in range(add_sb)):
-            pt[b, old_sb:new_sb] = torch.arange(p0, p0 + add_sb, device=pool.device, dtype=torch.int32)
+        if add_pages == 1:
+            dst.fill_(p0)
+        elif all(pid == p0 + i for i, pid in enumerate(pids)):
+            torch.arange(p0, p0 + add_pages, out=dst)
         else:
-            pt[b, old_sb:new_sb] = torch.tensor(pids, device=pool.device, dtype=torch.int32)
+            dst.copy_(torch.tensor(pids, device=pool.device, dtype=torch.int32))
     store["num_sb"] = new_sb
-    store["used_pages"] = need_pages
+    store["used_pages"] = B * new_pages
     store["num_cells_dev"].fill_(new_sb * 16)
     store["v_ref_state"] = new_cells["v_ref_state"]
     return store

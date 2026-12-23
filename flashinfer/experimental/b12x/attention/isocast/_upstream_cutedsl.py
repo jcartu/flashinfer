@@ -5320,23 +5320,24 @@ def bisect_and_pack_paged_v3_cutedsl(
     num_sb = far_span // 512
     C = num_sb * 16
     extra = max(1, int(extra_pages_per_req))
-    cap_per_req = num_sb + extra
+    pages_per_sb = 16 // (pool.page_cells if pool is not None else PagedIsoCastPool.PAGE_CELLS)
+    pages_per_req = num_sb * pages_per_sb
+    cap_per_req = (num_sb + extra) * pages_per_sb
     device = k_far_raw.device
     caller_pool = pool is not None
     if pool is None:
         pool = PagedIsoCastPool(num_pages=B * cap_per_req, H_kv=H_kv, D=D, device=device)
     else:
         assert pool.device == device and pool.H_kv == H_kv and pool.D == D
-    all_pids = pool.alloc_pages(B * num_sb)
+    all_pids = pool.alloc_pages(B * pages_per_req)
     try:
         page_table = torch.zeros((B, cap_per_req), device=device, dtype=torch.int32)
-        for b in range(B):
-            pids = all_pids[b * num_sb : (b + 1) * num_sb]
-            p0 = pids[0]
-            if all(pids[i] == p0 + i for i in range(num_sb)):
-                page_table[b, :num_sb] = torch.arange(p0, p0 + num_sb, device=device, dtype=torch.int32)
-            else:
-                page_table[b, :num_sb] = torch.tensor(pids, device=device, dtype=torch.int32)
+        p0 = all_pids[0]
+        if all(pid == p0 + i for i, pid in enumerate(all_pids)):
+            ids = torch.arange(p0, p0 + len(all_pids), device=device, dtype=torch.int32)
+        else:
+            ids = torch.tensor(all_pids, device=device, dtype=torch.int32)
+        page_table[:, :pages_per_req] = ids.view(B, pages_per_req)
         res = bisect_and_pack_v3_cutedsl(
             k_far_raw, v_far_raw, signs,
             lam_d=lam_d, signs_k=signs_k, w_d=w_d,
@@ -5355,7 +5356,7 @@ def bisect_and_pack_paged_v3_cutedsl(
         "num_cells_dev": torch.full((B,), C, device=device, dtype=torch.int32),
         "B": B,
         "num_sb": num_sb,
-        "used_pages": B * num_sb,
+        "used_pages": len(all_pids),
         "v_ref_state": res["v_ref_state"],
     }
 
