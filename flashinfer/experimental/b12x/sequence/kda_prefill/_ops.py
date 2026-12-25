@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-import math
-
 import torch
 
 from b12x.preparation import Plan
 from b12x.preparation.types import plan_from_handle, require_prepared
 from .._shared.kda_math import KDA_HEAD_DIM
-from ._impl import _check_live_bounds, _check_run_scalars, _reject_bool_scalars
+from ._impl import (
+    _check_eps,
+    _check_live_bounds,
+    _check_lower_bound,
+    _check_scale,
+    _reject_bool_scalars,
+)
 
 _INPUTS = (
     "q",
@@ -101,16 +105,50 @@ def _check_row_contiguous_fake(
         torch._check(outer >= min_outer)
 
 
+def _check_fake_tensor(
+    name: str,
+    tensor: torch.Tensor,
+    *,
+    ndim: int | None = None,
+    dtypes: tuple[torch.dtype, ...],
+    shape: tuple[int | torch.SymInt, ...] | None = None,
+    contiguous: bool = False,
+) -> None:
+    if ndim is not None and tensor.ndim != ndim:
+        raise ValueError(f"{name} must be {ndim}D, got {tensor.ndim}D")
+    if tensor.dtype not in dtypes:
+        expected = " or ".join(str(dtype) for dtype in dtypes)
+        raise TypeError(f"{name} must have dtype {expected}, got {tensor.dtype}")
+    if shape is not None:
+        for axis, (actual, expected_dim) in enumerate(
+            zip(tensor.shape, shape, strict=True)
+        ):
+            _check_dim_eq(f"{name}.shape[{axis}]", actual, expected_dim)
+    if contiguous:
+        _check_contiguous_fake(name, tensor)
+
+
 def _fake_byte_interval(tensor: torch.Tensor):
-    """Bounding byte interval matching ``b12x.sequence._shared.tensors.overlaps``."""
+    """Bounding byte interval matching ``b12x.sequence._shared.tensors.byte_interval``.
+
+    Concrete zero-sized and negative-stride dimensions match ``byte_interval``
+    directly; symbolic extents assume validated KDA operands with positive
+    dimensions and strides.
+    """
     storage_id = tensor.untyped_storage()._cdata
     elem_size = tensor.element_size()
-    start = tensor.storage_offset() * elem_size
-    max_offset = 0
+    min_elem = max_elem = tensor.storage_offset()
     for size, stride in zip(tensor.shape, tensor.stride(), strict=True):
-        max_offset = max_offset + (size - 1) * stride
-    end = start + (max_offset + 1) * elem_size
-    return storage_id, start, end
+        if type(size) is int and size == 0:
+            start = min_elem * elem_size
+            return storage_id, start, start
+        extent = (size - 1) * stride
+        if type(extent) is int:
+            min_elem = min_elem + min(0, extent)
+            max_elem = max_elem + max(0, extent)
+        else:
+            max_elem = max_elem + extent
+    return storage_id, min_elem * elem_size, (max_elem + 1) * elem_size
 
 
 def _check_fake_interval_disjoint(
@@ -146,25 +184,12 @@ def _check_fake_interval_disjoint(
 
 def _check_fake_scalars(lower_bound: object, scale: object, eps: object) -> None:
     _reject_bool_scalars(lower_bound, scale, eps)
-    if (
-        not isinstance(lower_bound, (torch.SymFloat, torch.SymInt))
-        and not isinstance(scale, (torch.SymFloat, torch.SymInt))
-        and not isinstance(eps, (torch.SymFloat, torch.SymInt))
-    ):
-        _check_run_scalars(lower_bound, scale, eps)
-        return
     if not isinstance(lower_bound, (torch.SymFloat, torch.SymInt)):
-        lb = float(lower_bound)
-        if not math.isfinite(lb) or not -5.0 <= lb < 0.0:
-            raise ValueError(f"lower_bound must be in [-5, 0), got {lb}")
+        _check_lower_bound(lower_bound)
     if scale is not None and not isinstance(scale, (torch.SymFloat, torch.SymInt)):
-        sv = float(scale)
-        if not math.isfinite(sv) or sv <= 0.0:
-            raise ValueError(f"scale must be finite and positive, got {sv}")
+        _check_scale(scale)
     if not isinstance(eps, (torch.SymFloat, torch.SymInt)):
-        ev = float(eps)
-        if not math.isfinite(ev) or ev <= 0.0:
-            raise ValueError(f"eps must be finite and positive, got {ev}")
+        _check_eps(eps)
 
 
 def _validate_fake_kda_operands(
@@ -231,43 +256,46 @@ def _validate_fake_kda_operands(
 
     for name in ("q", "k", "v", "raw_g", "output"):
         t = all_named[name]
-        if t.ndim != 3 or t.dtype != torch.bfloat16:
-            raise ValueError(f"invalid {name} rank or dtype")
-        _check_dim_eq(f"{name}.shape[0]", t.shape[0], tok)
-        _check_dim_eq(f"{name}.shape[1]", t.shape[1], heads)
-        _check_dim_eq(f"{name}.shape[2]", t.shape[2], KDA_HEAD_DIM)
+        _check_fake_tensor(
+            name, t, ndim=3, dtypes=(torch.bfloat16,), shape=(tok, heads, KDA_HEAD_DIM)
+        )
         _check_row_contiguous_fake(
             name, t, expected_inner=(KDA_HEAD_DIM, 1), min_outer=heads * KDA_HEAD_DIM
         )
 
     raw_beta = input_map["raw_beta"]
-    if raw_beta.ndim != 2 or raw_beta.dtype != torch.bfloat16:
-        raise ValueError("invalid raw_beta rank or dtype")
-    _check_dim_eq("raw_beta.shape[0]", raw_beta.shape[0], tok)
-    _check_dim_eq("raw_beta.shape[1]", raw_beta.shape[1], heads)
+    _check_fake_tensor(
+        "raw_beta", raw_beta, ndim=2, dtypes=(torch.bfloat16,), shape=(tok, heads)
+    )
     for s in raw_beta.stride():
         _check_dim_range("raw_beta stride", s, lo=1, hi=None)
 
     a_log = input_map["A_log"]
     dt_bias = input_map["dt_bias"]
     valid_param_dtypes = (torch.bfloat16, torch.float32)
-    if a_log.ndim != 1 or a_log.dtype not in valid_param_dtypes:
-        raise ValueError("invalid A_log rank or dtype")
-    _check_dim_eq("A_log.shape[0]", a_log.shape[0], heads)
-    _check_contiguous_fake("A_log", a_log)
-    if dt_bias.ndim != 2 or dt_bias.dtype not in valid_param_dtypes:
-        raise ValueError("invalid dt_bias rank or dtype")
-    _check_dim_eq("dt_bias.shape[0]", dt_bias.shape[0], heads)
-    _check_dim_eq("dt_bias.shape[1]", dt_bias.shape[1], KDA_HEAD_DIM)
-    _check_contiguous_fake("dt_bias", dt_bias)
+    _check_fake_tensor(
+        "A_log",
+        a_log,
+        ndim=1,
+        dtypes=valid_param_dtypes,
+        shape=(heads,),
+        contiguous=True,
+    )
+    _check_fake_tensor(
+        "dt_bias",
+        dt_bias,
+        ndim=2,
+        dtypes=valid_param_dtypes,
+        shape=(heads, KDA_HEAD_DIM),
+        contiguous=True,
+    )
     if plan is not None:
         if a_log.dtype != getattr(torch, plan.query.a_log_dtype):
             raise ValueError("A_log dtype differs from preparation")
         if dt_bias.dtype != getattr(torch, plan.query.dt_bias_dtype):
             raise ValueError("dt_bias dtype differs from preparation")
 
-    if recurrent_state.ndim != 4 or recurrent_state.dtype != torch.float32:
-        raise ValueError(f"invalid {state_name} rank or dtype")
+    _check_fake_tensor(state_name, recurrent_state, ndim=4, dtypes=(torch.float32,))
     if max_slots is not None:
         _check_dim_eq(f"{state_name}.shape[0]", recurrent_state.shape[0], max_slots)
     else:
@@ -290,9 +318,9 @@ def _validate_fake_kda_operands(
         min_outer=heads * KDA_HEAD_DIM * KDA_HEAD_DIM,
     )
 
-    if cu_seqlens.dtype != torch.int32:
-        raise TypeError("cu_seqlens must have dtype torch.int32")
-    _check_contiguous_fake("cu_seqlens", cu_seqlens)
+    _check_fake_tensor(
+        "cu_seqlens", cu_seqlens, ndim=1, dtypes=(torch.int32,), contiguous=True
+    )
 
     idx_dtypes = (torch.int32, torch.int64)
     idx_names = (
@@ -306,13 +334,16 @@ def _validate_fake_kda_operands(
     seen_idx_dtype = None
     for name in idx_names:
         t = input_map[name]
-        if t.ndim != 1 or t.dtype not in idx_dtypes:
-            raise ValueError(f"invalid {name} rank or dtype")
-        _check_dim_eq(f"{name}.shape[0]", t.shape[0], seq)
+        _check_fake_tensor(
+            name,
+            t,
+            ndim=1,
+            dtypes=idx_dtypes,
+            shape=(seq,),
+            contiguous=(name != "final_state_indices"),
+        )
         if name == "final_state_indices":
             _check_dim_range("final_state_indices stride", t.stride(0), lo=1, hi=None)
-        else:
-            _check_contiguous_fake(name, t)
         if seen_idx_dtype is None:
             seen_idx_dtype = t.dtype
         elif t.dtype != seen_idx_dtype:
@@ -321,20 +352,26 @@ def _validate_fake_kda_operands(
             raise ValueError(f"{name} dtype differs from preparation")
 
     ckpt_off = input_map["checkpoint_offsets"]
-    if ckpt_off.ndim != 1 or ckpt_off.dtype != torch.int32:
-        raise ValueError("invalid checkpoint_offsets rank or dtype")
-    _check_dim_eq("checkpoint_offsets.shape[0]", ckpt_off.shape[0], seq)
-    _check_contiguous_fake("checkpoint_offsets", ckpt_off)
+    _check_fake_tensor(
+        "checkpoint_offsets",
+        ckpt_off,
+        ndim=1,
+        dtypes=(torch.int32,),
+        shape=(seq,),
+        contiguous=True,
+    )
 
     for name in ("num_seqs", "num_tokens"):
-        t = input_map[name]
-        if t.ndim != 1 or t.dtype != torch.int32:
-            raise ValueError(f"invalid {name} rank or dtype")
-        _check_dim_eq(f"{name}.shape[0]", t.shape[0], 1)
-        _check_contiguous_fake(name, t)
+        _check_fake_tensor(
+            name,
+            input_map[name],
+            ndim=1,
+            dtypes=(torch.int32,),
+            shape=(1,),
+            contiguous=True,
+        )
 
-    if scratch.ndim != 1 or scratch.dtype != torch.uint8:
-        raise ValueError("scratch must be a 1D uint8 tensor")
+    _check_fake_tensor("scratch", scratch, dtypes=(torch.uint8,), contiguous=True)
     min_scratch = 1
     if plan is not None and plan._prepared is not None and not plan._prepared.closed:
         layout = getattr(plan._prepared.state, "layout", None)
@@ -342,8 +379,10 @@ def _validate_fake_kda_operands(
             specs = layout.scratch_specs()
             if specs:
                 min_scratch = max(1, int(specs[0].nbytes))
-    _check_dim_range("scratch.shape[0]", scratch.shape[0], lo=min_scratch, hi=None)
-    _check_contiguous_fake("scratch", scratch)
+    scratch_bytes: int | torch.SymInt = 1
+    for dim in scratch.shape:
+        scratch_bytes = scratch_bytes * dim
+    _check_dim_range("scratch bytes", scratch_bytes, lo=min_scratch, hi=None)
 
     mutable = (
         ("scratch", _fake_byte_interval(scratch)),

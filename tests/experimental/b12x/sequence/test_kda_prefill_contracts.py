@@ -598,7 +598,7 @@ def test_kda_prefill_and_segment_fake_ops_validate_contracts():
         )
         is None
     )
-    with pytest.raises(ValueError, match="scratch.shape\\[0\\]"):
+    with pytest.raises(ValueError, match="scratch bytes"):
         torch.ops.b12x.kda_prefill(
             seq_inputs,
             short_sc,
@@ -670,13 +670,165 @@ def test_kda_prefill_and_segment_fake_ops_validate_contracts():
         torch.ops.b12x.kda_segment_finalize(
             seg_inputs, seg_sc, seg_pool, seg_inputs[2], plan_seg.handle
         )
-    # Wrong checkpoint index dtype vs preparation fails.
+    # Wrong checkpoint index dtype vs preparation fails with ValueError.
     bad_idx = list(seg_inputs)
     bad_idx[8] = torch.empty((2,), dtype=torch.int64, device="meta")
     with pytest.raises(ValueError, match="differs from preparation"):
         torch.ops.b12x.kda_segment_summarize(
             bad_idx, seg_sc, seg_pool, seg_out, plan_seg.handle, -5.0, None, 1e-6
         )
+    # Base operand dtype mismatches raise TypeError (matching eager bind_tensors /
+    # scratch_tensor), while rank mismatches raise ValueError.
+    dtype_cases = [
+        ("q", 0, torch.empty((32, 4, 128), dtype=torch.float32, device="meta")),
+        ("raw_beta", 4, torch.empty((32, 4), dtype=torch.float32, device="meta")),
+        ("A_log", 5, torch.empty((4,), dtype=torch.float16, device="meta")),
+        ("dt_bias", 6, torch.empty((4, 128), dtype=torch.float16, device="meta")),
+        ("cu_seqlens", 7, torch.empty((3,), dtype=torch.int64, device="meta")),
+        (
+            "initial_state_indices",
+            8,
+            torch.empty((2,), dtype=torch.int16, device="meta"),
+        ),
+        (
+            "checkpoint_offsets",
+            11,
+            torch.empty((2,), dtype=torch.int64, device="meta"),
+        ),
+        ("num_seqs", 12, torch.empty((1,), dtype=torch.int64, device="meta")),
+        ("num_tokens", 13, torch.empty((1,), dtype=torch.int64, device="meta")),
+    ]
+    for label, idx, bad_tensor in dtype_cases:
+        mut_inputs = list(seq_inputs)
+        mut_inputs[idx] = bad_tensor
+        with pytest.raises(TypeError, match=f"{label} must have dtype"):
+            torch.ops.b12x.kda_prefill(
+                mut_inputs,
+                seq_sc,
+                seq_st,
+                seq_out,
+                plan_seq.handle,
+                -5.0,
+                None,
+                1e-6,
+                None,
+                None,
+            )
+    with pytest.raises(TypeError, match="output must have dtype"):
+        torch.ops.b12x.kda_prefill(
+            seq_inputs,
+            seq_sc,
+            seq_st,
+            torch.empty((32, 4, 128), dtype=torch.float32, device="meta"),
+            plan_seq.handle,
+            -5.0,
+            None,
+            1e-6,
+            None,
+            None,
+        )
+    with pytest.raises(TypeError, match="recurrent_state must have dtype"):
+        torch.ops.b12x.kda_prefill(
+            seq_inputs,
+            seq_sc,
+            torch.empty((18, 4, 128, 128), dtype=torch.bfloat16, device="meta"),
+            seq_out,
+            plan_seq.handle,
+            -5.0,
+            None,
+            1e-6,
+            None,
+            None,
+        )
+    with pytest.raises(TypeError, match="scratch must have dtype"):
+        torch.ops.b12x.kda_prefill(
+            seq_inputs,
+            torch.empty((4096,), dtype=torch.int8, device="meta"),
+            seq_st,
+            seq_out,
+            plan_seq.handle,
+            -5.0,
+            None,
+            1e-6,
+            None,
+            None,
+        )
+    with pytest.raises(ValueError, match="raw_beta must be 2D"):
+        bad_rank = list(seq_inputs)
+        bad_rank[4] = torch.empty((32, 4, 1), dtype=torch.bfloat16, device="meta")
+        torch.ops.b12x.kda_prefill(
+            bad_rank,
+            seq_sc,
+            seq_st,
+            seq_out,
+            plan_seq.handle,
+            -5.0,
+            None,
+            1e-6,
+            None,
+            None,
+        )
+    # Multi-dimensional contiguous uint8 scratch matches eager scratch_tensor, while
+    # empty or non-contiguous scratch fails with ValueError.
+    scratch_2d = torch.empty((2, 2048), dtype=torch.uint8, device="meta")
+    assert (
+        torch.ops.b12x.kda_prefill(
+            seq_inputs,
+            scratch_2d,
+            seq_st,
+            seq_out,
+            plan_seq.handle,
+            -5.0,
+            None,
+            1e-6,
+            None,
+            None,
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="scratch bytes"):
+        torch.ops.b12x.kda_prefill(
+            seq_inputs,
+            torch.empty((0, 16), dtype=torch.uint8, device="meta"),
+            seq_st,
+            seq_out,
+            plan_seq.handle,
+            -5.0,
+            None,
+            1e-6,
+            None,
+            None,
+        )
+    with pytest.raises(ValueError, match="scratch must be contiguous"):
+        torch.ops.b12x.kda_prefill(
+            seq_inputs,
+            torch.empty((4, 2048), dtype=torch.uint8, device="meta")[::2],
+            seq_st,
+            seq_out,
+            plan_seq.handle,
+            -5.0,
+            None,
+            1e-6,
+            None,
+            None,
+        )
+    # _fake_byte_interval matches tensors.byte_interval on empty and negative-stride views.
+    from b12x.sequence._shared import tensors as shared_tensors
+
+    base_buf = torch.empty((8,), dtype=torch.float32)
+    empty_view = base_buf[2:2]
+    neg_view = SimpleNamespace(
+        untyped_storage=base_buf.untyped_storage,
+        element_size=lambda: 4,
+        storage_offset=lambda: 5,
+        shape=(4,),
+        stride=lambda: (-1,),
+    )
+    for view in (empty_view, neg_view):
+        _, f_start, f_end = _ops._fake_byte_interval(view)
+        t_start, t_end = shared_tensors.byte_interval(view)
+        base_ptr = int(view.untyped_storage().data_ptr())
+        assert (f_start, f_end) == (t_start - base_ptr, t_end - base_ptr)
 
     # 4. CUDA FakeTensor + symbolic plan_handle + symbolic token/seq dims + symbolic stride checks.
     with FakeTensorMode():

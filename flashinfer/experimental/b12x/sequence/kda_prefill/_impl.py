@@ -238,20 +238,36 @@ def _check_live_bounds(max_live_tokens: object, max_live_seqs: object) -> None:
                 raise TypeError(f"{name} must be an integer or None")
 
 
+def _check_lower_bound(lower_bound: float) -> float:
+    lower_bound_value = float(lower_bound)
+    if not math.isfinite(lower_bound_value) or not -5.0 <= lower_bound_value < 0.0:
+        raise ValueError(f"lower_bound must be in [-5, 0), got {lower_bound_value}")
+    return lower_bound_value
+
+
+def _check_scale(scale: float | None) -> float:
+    scale_value = KDA_HEAD_DIM**-0.5 if scale is None else float(scale)
+    if not math.isfinite(scale_value) or scale_value <= 0.0:
+        raise ValueError(f"scale must be finite and positive, got {scale_value}")
+    return scale_value
+
+
+def _check_eps(eps: float) -> float:
+    eps_value = float(eps)
+    if not math.isfinite(eps_value) or eps_value <= 0.0:
+        raise ValueError(f"eps must be finite and positive, got {eps_value}")
+    return eps_value
+
+
 def _check_run_scalars(
     lower_bound: float, scale: float | None, eps: float
 ) -> tuple[float, float, float]:
     _reject_bool_scalars(lower_bound, scale, eps)
-    lower_bound_value = float(lower_bound)
-    if not math.isfinite(lower_bound_value) or not -5.0 <= lower_bound_value < 0.0:
-        raise ValueError(f"lower_bound must be in [-5, 0), got {lower_bound_value}")
-    scale_value = KDA_HEAD_DIM**-0.5 if scale is None else float(scale)
-    if not math.isfinite(scale_value) or scale_value <= 0.0:
-        raise ValueError(f"scale must be finite and positive, got {scale_value}")
-    eps_value = float(eps)
-    if not math.isfinite(eps_value) or eps_value <= 0.0:
-        raise ValueError(f"eps must be finite and positive, got {eps_value}")
-    return lower_bound_value, scale_value, eps_value
+    return (
+        _check_lower_bound(lower_bound),
+        _check_scale(scale),
+        _check_eps(eps),
+    )
 
 
 def run(
