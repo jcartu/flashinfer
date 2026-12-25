@@ -258,6 +258,7 @@ class SpeculativeDecodeShortConvKernel:
         block_c: int = 32,
     ):
         assert block_c % 32 == 0
+        assert int(state_capacity) >= int(state_length) + int(max_speculative)
         self.channels = int(channels)
         self.kernel_size = int(kernel_size)
         self.dilation = int(dilation)
@@ -498,17 +499,7 @@ class SpeculativeDecodeShortConvKernel:
                     slot * Int64(self.stride_state_slot)
                     + Int64(ch) * Int64(self.state_capacity)
                 ) * Int64(2)
-                hist_fast = (
-                    live
-                    and (not fresh)
-                    and rollback >= Int32(0)
-                    and (
-                        rollback + Int32(self.state_length)
-                        <= Int32(self.state_capacity)
-                    )
-                )
-                hval = Uint32(0)
-                if hist_fast:
+                if live and (not fresh):
                     h_base = (
                         state_base_addr + ch_state_base + Int64(rollback) * Int64(2)
                     )
@@ -519,23 +510,7 @@ class SpeculativeDecodeShortConvKernel:
                         hist[pos] = hval
                 else:
                     for pos in cutlass.range_constexpr(self.state_length):
-                        hval = Uint32(0)
-                        src_pos = Int32(pos) + rollback
-                        if (
-                            live
-                            and (not fresh)
-                            and (const_expr(self.exact_channels) or c_ok)
-                            and src_pos >= Int32(0)
-                            and src_pos < Int32(self.state_capacity)
-                        ):
-                            hval = Uint32(
-                                ld_global_u16(
-                                    state_base_addr
-                                    + ch_state_base
-                                    + Int64(src_pos) * Int64(2)
-                                )
-                            )
-                        hist[pos] = hval
+                        hist[pos] = Uint32(0)
 
             if const_expr(self.spec_prefetch_x):
                 if query_start != Int32(0):
@@ -548,7 +523,7 @@ class SpeculativeDecodeShortConvKernel:
                         if (
                             Int64(rel) < query_length
                             and tok_i >= Int64(0)
-                            and tok_i < Int64(self.max_tokens)
+                            and tok_i < Int64(eff_tokens)
                             and (const_expr(self.exact_channels) or c_ok)
                         ):
                             qx = _ld_global_nc_b16(
@@ -559,7 +534,9 @@ class SpeculativeDecodeShortConvKernel:
                         query[rel] = qx
                 elif not full_q:
                     for rel in cutlass.range_constexpr(self.max_q_len):
-                        if Int64(rel) >= query_length:
+                        if Int64(rel) >= query_length or Int64(rel) >= Int64(
+                            eff_tokens
+                        ):
                             query[rel] = Uint32(0)
             else:
                 q_row_base = (
@@ -583,7 +560,7 @@ class SpeculativeDecodeShortConvKernel:
                         if (
                             Int64(rel) < query_length
                             and tok_i >= Int64(0)
-                            and tok_i < Int64(self.max_tokens)
+                            and tok_i < Int64(eff_tokens)
                             and (const_expr(self.exact_channels) or c_ok)
                         ):
                             qval = _ld_global_nc_b16(

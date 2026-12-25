@@ -2,6 +2,8 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import functools
+import math
 
 import cutlass
 import cutlass.cute as cute
@@ -517,6 +519,61 @@ def _interval_overlaps_periodic(
     return first < p_count and p_base + first * p_step < hi
 
 
+@functools.lru_cache(maxsize=2048)
+def _unequal_periodic_spans_overlap(
+    rel_offset: int,
+    left_count: int,
+    left_step: int,
+    left_block: int,
+    right_count: int,
+    right_step: int,
+    right_block: int,
+) -> bool:
+    left_end = (left_count - 1) * left_step + left_block
+    right_base = rel_offset
+    right_end = right_base + (right_count - 1) * right_step + right_block
+    win_lo = max(0, right_base)
+    win_hi = min(left_end, right_end)
+    if win_lo >= win_hi:
+        return False
+    g = math.gcd(left_step, right_step)
+    lo_num = 1 - left_block + right_base
+    hi_num = right_block - 1 + right_base
+    if -((-lo_num) // g) > hi_num // g:
+        return False
+    i_lo = max(0, (win_lo - left_block) // left_step + 1)
+    i_hi = min(left_count, (win_hi - 1) // left_step + 1)
+    j_lo = max(0, (win_lo - right_base - right_block) // right_step + 1)
+    j_hi = min(right_count, (win_hi - 1 - right_base) // right_step + 1)
+    if i_lo >= i_hi or j_lo >= j_hi:
+        return False
+    if (i_hi - i_lo) <= (j_hi - j_lo):
+        for idx in range(i_lo, i_hi):
+            lo = idx * left_step
+            if _interval_overlaps_periodic(
+                lo,
+                lo + left_block,
+                right_base,
+                right_count,
+                right_step,
+                right_block,
+            ):
+                return True
+        return False
+    for idx in range(j_lo, j_hi):
+        lo = right_base + idx * right_step
+        if _interval_overlaps_periodic(
+            lo,
+            lo + right_block,
+            0,
+            left_count,
+            left_step,
+            left_block,
+        ):
+            return True
+    return False
+
+
 def _spans_overlap(left: _OperandSpan, right: _OperandSpan) -> bool:
     if left.count == 0 or right.count == 0:
         return False
@@ -542,31 +599,21 @@ def _spans_overlap(left: _OperandSpan, right: _OperandSpan) -> bool:
             right.step_bytes,
             right.block_bytes,
         )
-    win_lo = max(left.base, right.base)
-    win_hi = min(left.end, right.end)
-    if win_lo >= win_hi:
-        return False
-    i_lo = max(0, (win_lo - left.base - left.block_bytes) // left.step_bytes + 1)
-    i_hi = min(left.count, (win_hi - 1 - left.base) // left.step_bytes + 1)
-    j_lo = max(0, (win_lo - right.base - right.block_bytes) // right.step_bytes + 1)
-    j_hi = min(right.count, (win_hi - 1 - right.base) // right.step_bytes + 1)
-    if i_lo >= i_hi or j_lo >= j_hi:
-        return False
-    if (i_hi - i_lo) > (j_hi - j_lo):
-        left, right = right, left
-        i_lo, i_hi = j_lo, j_hi
-    for idx in range(i_lo, i_hi):
-        lo = left.base + idx * left.step_bytes
-        if _interval_overlaps_periodic(
-            lo,
-            lo + left.block_bytes,
-            right.base,
-            right.count,
-            right.step_bytes,
-            right.block_bytes,
-        ):
-            return True
-    return False
+    if left.step_bytes == right.step_bytes:
+        step = left.step_bytes
+        diff = left.base - right.base
+        d_lo = max(-(right.count - 1), -((-(1 - left.block_bytes - diff)) // step))
+        d_hi = min(left.count - 1, (right.block_bytes - 1 - diff) // step)
+        return d_lo <= d_hi
+    return _unequal_periodic_spans_overlap(
+        right.base - left.base,
+        left.count,
+        left.step_bytes,
+        left.block_bytes,
+        right.count,
+        right.step_bytes,
+        right.block_bytes,
+    )
 
 
 def _require_disjoint_operands(

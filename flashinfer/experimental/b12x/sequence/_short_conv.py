@@ -211,7 +211,7 @@ def _speculative_decode_short_conv_kernel(
                 request_live
                 & (relative < query_length)
                 & (token_index >= 0)
-                & (token_index < MAX_TOKENS)
+                & (token_index < eff_tokens.to(tl.int64))
             )
             query += (
                 tl.load(

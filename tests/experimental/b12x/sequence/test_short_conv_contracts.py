@@ -396,7 +396,7 @@ def test_pipeline_fake_validates_static_metadata_under_fake_tensor_mode():
         )
 
 
-def test_disjoint_operands_allows_padded_gap_and_rejects_element_overlap():
+def test_disjoint_operands_allows_padded_gap_and_rejects_element_overlap(monkeypatch):
     # Padded 2D BF16 input (2, 32) stride (128, 1) occupies [0, 32) and [128, 160).
     backing = torch.zeros((256,), dtype=torch.bfloat16)
     x_padded = backing.as_strided((2, 32), (128, 1))
@@ -439,6 +439,72 @@ def test_disjoint_operands_allows_padded_gap_and_rejects_element_overlap():
             mutable=(("conv_state", state_padded),),
             read_only=(("x", x_hits_later),),
         )
+
+    # Large 4,096-period equal-stride interleaved views must resolve in O(1) without calling
+    # _interval_overlaps_periodic or populating the unequal-stride cache.
+    big_pool = torch.empty((4096 * 256,), dtype=torch.bfloat16)
+    big_state = big_pool.as_strided((4096, 32, 3), (256, 3, 1))
+    big_x_disjoint = big_pool[96:].as_strided((4096, 32), (256, 1))
+    big_x_overlap = big_pool[80:].as_strided((4096, 32), (256, 1))
+    prep._unequal_periodic_spans_overlap.cache_clear()
+    orig_probe = prep._interval_overlaps_periodic
+    probe_calls = 0
+
+    def _counting_probe(*args, **kwargs):
+        nonlocal probe_calls
+        probe_calls += 1
+        return orig_probe(*args, **kwargs)
+
+    monkeypatch.setattr(prep, "_interval_overlaps_periodic", _counting_probe)
+    prep._require_disjoint_operands(
+        mutable=(("conv_state", big_state),),
+        read_only=(("x", big_x_disjoint),),
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        prep._require_disjoint_operands(
+            mutable=(("conv_state", big_state),),
+            read_only=(("x", big_x_overlap),),
+        )
+    assert probe_calls == 0
+    assert prep._unequal_periodic_spans_overlap.cache_info().currsize == 0
+    assert prep._unequal_periodic_spans_overlap.cache_info().maxsize == 2048
+
+    # Unequal-stride views with coprime element strides (256 vs 257 -> GCD=2 bytes cannot filter)
+    # exercise the exact scan once and reuse the bounded cache on repeat calls (both disjoint and colliding).
+    state_3 = big_pool.as_strided((3, 32, 3), (256, 3, 1))
+    x_coprime_disjoint = big_pool[100:].as_strided((3, 32), (257, 1))
+    prep._require_disjoint_operands(
+        mutable=(("conv_state", state_3),),
+        read_only=(("x", x_coprime_disjoint),),
+    )
+    assert probe_calls > 0
+    probes_after_first = probe_calls
+    hits_before = prep._unequal_periodic_spans_overlap.cache_info().hits
+    prep._require_disjoint_operands(
+        mutable=(("conv_state", state_3),),
+        read_only=(("x", x_coprime_disjoint),),
+    )
+    assert probe_calls == probes_after_first
+    assert prep._unequal_periodic_spans_overlap.cache_info().hits == hits_before + 1
+
+    # Colliding unequal-stride view also scans once and reuses the cached True result.
+    prep._unequal_periodic_spans_overlap.cache_clear()
+    probe_calls = 0
+    with pytest.raises(ValueError, match="overlap"):
+        prep._require_disjoint_operands(
+            mutable=(("conv_state", state_padded),),
+            read_only=(("x", x_hits_later),),
+        )
+    assert probe_calls > 0
+    probes_after_collide = probe_calls
+    hits_before = prep._unequal_periodic_spans_overlap.cache_info().hits
+    with pytest.raises(ValueError, match="overlap"):
+        prep._require_disjoint_operands(
+            mutable=(("conv_state", state_padded),),
+            read_only=(("x", x_hits_later),),
+        )
+    assert probe_calls == probes_after_collide
+    assert prep._unequal_periodic_spans_overlap.cache_info().hits == hits_before + 1
 
     # Zero-numel operands sharing the same base address must not report overlap.
     empty_view = backing[:0].view(0, 32)
@@ -827,14 +893,92 @@ def test_speculative_negative_num_tokens_and_oob_qsl_preserve_out_canaries_on_cu
             assert torch.equal(out_view, torch.full_like(out_view, 5.0))
 
         # 3. Padded rows past num_tokens must remain deterministically zero even if
-        # query_start_loc[num_seqs] exceeds num_tokens.
+        # query_start_loc[num_seqs] exceeds num_tokens, and speculative history must
+        # exclude padded candidate rows past num_tokens.
+        b.x.fill_(9.0)
+        b.x[0].fill_(1.0)
         b.out.fill_(5.0)
+        b.conv_state.fill_(7.0)
         b.query_start_loc.copy_(torch.tensor([0, 3], dtype=torch.int32))
+        b.state_is_fresh.fill_(True)
         b.num_seqs.fill_(1)
         b.num_tokens.fill_(1)
         short_conv.run(b)
         torch.cuda.synchronize()
         assert torch.equal(out_view[1:], torch.zeros_like(out_view[1:]))
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        ShortConvConfig(backend="cute", block_c=32, token_block=1, num_warps=0),
+        ShortConvConfig(backend="triton", block_c=64, token_block=1, num_warps=2),
+    ],
+)
+@pytest.mark.parametrize(
+    (
+        "max_seqs",
+        "max_spec",
+        "max_tokens",
+        "num_tokens",
+        "qsl",
+        "target_req",
+        "live_row",
+        "pad_row",
+    ),
+    [
+        # direct_cap4 (state_capacity=4), spec_prefetch_x=True, query_start == 0
+        (1, 1, 2, 1, [0, 2], 0, 0, 1),
+        # state_vec16_ok (state_capacity=5), spec_prefetch_x=True, query_start == 0
+        (1, 2, 3, 1, [0, 3], 0, 0, 1),
+        # spec_prefetch_x=True, query_start != 0 (reload path)
+        (1, 1, 3, 2, [1, 3], 0, 1, 2),
+        # spec_prefetch_x=False (max_seqs=2), request 1 crosses eff_tokens boundary
+        (2, 1, 3, 2, [0, 1, 3], 1, 1, 2),
+    ],
+)
+def test_speculative_crossing_span_excludes_padded_candidates_from_history_on_cuda(
+    override,
+    max_seqs,
+    max_spec,
+    max_tokens,
+    num_tokens,
+    qsl,
+    target_req,
+    live_row,
+    pad_row,
+):
+    with _prepare_cuda_case(
+        mode="decode",
+        channels=64,
+        kernel_size=4,
+        dilation=1,
+        max_tokens=max_tokens,
+        max_seqs=max_seqs,
+        max_state_slots=max_seqs,
+        max_speculative_tokens=max_spec,
+        override=override,
+    ) as b:
+        b.x.fill_(9.0)
+        b.x[live_row].fill_(1.0)
+        b.x[pad_row].fill_(9.0)
+        b.out.fill_(5.0)
+        b.conv_state.fill_(7.0)
+        b.query_start_loc.copy_(torch.tensor(qsl, dtype=torch.int32))
+        b.state_slot_ids.copy_(torch.arange(max_seqs, dtype=torch.int64))
+        b.state_is_fresh.fill_(True)
+        b.num_accepted_tokens.fill_(1)
+        b.num_seqs.fill_(max_seqs)
+        b.num_tokens.fill_(num_tokens)
+        short_conv.run(b)
+        torch.cuda.synchronize()
+        assert torch.equal(b.out[num_tokens:], torch.zeros_like(b.out[num_tokens:]))
+        # Fresh slot with 4 taps (state_length=3): committed history is [0, 0, 1] and
+        # every speculative tail slot (positions 3..) must be zero, never padded row 9.0.
+        slot_state = b.conv_state[target_req]
+        assert torch.equal(slot_state[:, :2], torch.zeros_like(slot_state[:, :2]))
+        assert torch.equal(slot_state[:, 2], torch.ones_like(slot_state[:, 2]))
+        assert torch.equal(slot_state[:, 3:], torch.zeros_like(slot_state[:, 3:]))
 
 
 @pytest.mark.parametrize(
