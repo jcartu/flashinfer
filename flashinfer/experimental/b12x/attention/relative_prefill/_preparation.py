@@ -321,8 +321,8 @@ def _strided_regions_may_overlap(
         inner_a = sum((sz - 1) * st for sz, st in rest_a) + elem_a
         inner_b = sum((sz - 1) * st for sz, st in rest_b) + elem_b
         delta = base_b - base_a
-        k_lo = max(-(n_a - 1), math.floor((-delta - inner_b) / outer_stride) + 1)
-        k_hi = min(n_b - 1, math.ceil((inner_a - delta) / outer_stride) - 1)
+        k_lo = max(-(n_a - 1), (-delta - inner_b) // outer_stride + 1)
+        k_hi = min(n_b - 1, (inner_a - delta - 1) // outer_stride)
         if k_lo > k_hi:
             return False
         if k_hi - k_lo + 1 <= 4:
@@ -553,6 +553,7 @@ class Binding:
     _raw_scratch: tuple[torch.Tensor, ...] = field(
         default=(), repr=False, compare=False
     )
+    _raw_sink: torch.Tensor | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -562,7 +563,7 @@ class PreparedRelativePrefill:
     device: torch.device
     programs: dict
     dummy_part: tuple[torch.Tensor, torch.Tensor]
-    _owner_plan: Plan | None = None
+    _owner_plan_ref: weakref.ReferenceType[Plan] | None = None
     _published_record: list[object] = field(
         default_factory=list, repr=False, compare=False
     )
@@ -579,7 +580,8 @@ class PreparedRelativePrefill:
             raise ValueError(
                 f"{label} does not match this prepared relative_prefill state"
             )
-        if self._owner_plan is not None and plan is not self._owner_plan:
+        owner_plan = None if self._owner_plan_ref is None else self._owner_plan_ref()
+        if self._owner_plan_ref is not None and plan is not owner_plan:
             raise ValueError(
                 f"{label} does not match this prepared relative_prefill state"
             )
@@ -609,12 +611,12 @@ class PreparedRelativePrefill:
             and binding._retained_ref() is None
         ):
             raise ValueError(f"{label} binding retained preparation scope has expired")
-        in_plan_scope = self._owner_plan is plan and _current_plan_or_none() is plan
+        in_plan_scope = owner_plan is plan and _current_plan_or_none() is plan
         if in_plan_scope:
             return False, True
         if (
             binding is not None
-            and self._owner_plan is plan
+            and owner_plan is plan
             and binding._bound_state is self
             and binding._retained_ref is not None
             and binding._retained_ref() is not None
@@ -695,6 +697,7 @@ class PreparedRelativePrefill:
         allow_none_scale: bool,
         check_inference_mutation: bool,
         raw_scratch: tuple[torch.Tensor, ...] = (),
+        raw_sink: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, float]:
         query, cfg = self.query, self.config
         scale = _validate_softmax_scale(
@@ -855,6 +858,11 @@ class PreparedRelativePrefill:
             ("gate", gate),
             ("sink", sink),
         )
+        autograd_inputs = (
+            inputs + (("sink", raw_sink),)
+            if raw_sink is not None and raw_sink is not sink
+            else inputs
+        )
         outputs = (
             (("gated", gated), ("o_part", o_part), ("lse_part", lse_part))
             if cfg.split_kv
@@ -866,7 +874,9 @@ class PreparedRelativePrefill:
                 zip(("o_part", "lse_part"), raw_scratch, strict=True)
             )
         _check_autograd_contract(
-            autograd_outputs, inputs, check_inference_mutation=check_inference_mutation
+            autograd_outputs,
+            autograd_inputs,
+            check_inference_mutation=check_inference_mutation,
         )
         _check_no_overlap(outputs, inputs)
         return sink, scale
@@ -908,6 +918,7 @@ class PreparedRelativePrefill:
             allow_none_scale=True,
             check_inference_mutation=False,
             raw_scratch=raw_scratch,
+            raw_sink=sink,
         )
         retained = (
             _RETAINED_PROGRAMS.get() if (in_plan_scope and not is_installed) else None
@@ -930,6 +941,7 @@ class PreparedRelativePrefill:
             _bound_state=self,
             _retained_ref=None if retained is None else weakref.ref(retained),
             _raw_scratch=raw_scratch,
+            _raw_sink=sink if sink is not norm_sink else None,
         )
 
     def run(self, binding: Binding) -> torch.Tensor:
@@ -954,6 +966,7 @@ class PreparedRelativePrefill:
             allow_none_scale=False,
             check_inference_mutation=True,
             raw_scratch=binding._raw_scratch,
+            raw_sink=binding._raw_sink,
         )
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
@@ -1026,12 +1039,13 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
             ),
         )
 
-    owner_plan_ref: list[Plan] = []
+    owner_plan_ref: list[weakref.ReferenceType[Plan]] = []
 
     def memory(config, detected):
         TUNING.validate_config(query, config, None)
         if owner_plan_ref:
-            cur_prepared = owner_plan_ref[0]._prepared
+            owner_plan = owner_plan_ref[0]()
+            cur_prepared = None if owner_plan is None else owner_plan._prepared
             if (
                 cur_prepared is not None
                 and not cur_prepared.closed
@@ -1061,7 +1075,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
                 device=dev,
                 programs=programs,
                 dummy_part=make_dummy_part(query.num_q_heads, query.head_dim, dev),
-                _owner_plan=owner_plan_ref[0] if owner_plan_ref else None,
+                _owner_plan_ref=owner_plan_ref[0] if owner_plan_ref else None,
             )
             return attach_programs(state, *programs.values())
 
@@ -1075,7 +1089,7 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         _materialize=materialize,
         _device=device,
     )
-    owner_plan_ref.append(plan)
+    owner_plan_ref.append(weakref.ref(plan))
     return plan
 
 

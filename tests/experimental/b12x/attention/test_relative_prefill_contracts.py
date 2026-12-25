@@ -249,7 +249,10 @@ def test_query_config_caps_and_int32_grid_overflow_cpu(monkeypatch):
     )
     from b12x.preparation import DeviceIdentity
 
-    # Bool fields rejected in RelativePrefillQuery.
+    # Bool and custom int-subclass fields rejected in RelativePrefillQuery.
+    class _IntSubclass(int):
+        pass
+
     base_kwargs = dict(
         num_q_heads=4,
         num_kv_heads=2,
@@ -275,6 +278,35 @@ def test_query_config_caps_and_int32_grid_overflow_cpu(monkeypatch):
         bad = dict(base_kwargs, **{field_name: True})
         with pytest.raises(TypeError, match=field_name):
             validate_query(RelativePrefillQuery(**bad))
+        bad_sub = dict(
+            base_kwargs, **{field_name: _IntSubclass(base_kwargs[field_name])}
+        )
+        with pytest.raises(TypeError, match=field_name):
+            validate_query(RelativePrefillQuery(**bad_sub))
+
+    # Subclasses of RelativePrefillQuery / RelativePrefillConfig and non-str autotune_effort rejected.
+    class _AdversarialQuery(RelativePrefillQuery):
+        @property
+        def group_size(self):
+            return _IntSubclass(super().group_size)
+
+    class _AdversarialConfig(RelativePrefillConfig):
+        pass
+
+    class _MatchStr(type):
+        def __eq__(cls, other):
+            return other is str
+
+    class _FakeEffort(int, metaclass=_MatchStr):
+        def __eq__(self, other):
+            return other == "default"
+
+    with pytest.raises(TypeError, match="RelativePrefillQuery"):
+        validate_query(_AdversarialQuery(**base_kwargs))
+    with pytest.raises(ValueError, match="autotune_effort"):
+        validate_query(
+            RelativePrefillQuery(**dict(base_kwargs, autotune_effort=_FakeEffort(1)))
+        )
 
     # Signed int32 bounds on max_total_q and staged window extent.
     with pytest.raises(ValueError, match="signed int32"):
@@ -305,10 +337,40 @@ def test_query_config_caps_and_int32_grid_overflow_cpu(monkeypatch):
             valid_q,
             RelativePrefillConfig(**{**valid_cfg.to_dict(), "num_stages": True}),
         )
+    with pytest.raises(TypeError, match="num_stages"):
+        _validate_config(
+            valid_q,
+            RelativePrefillConfig(
+                **{**valid_cfg.to_dict(), "num_stages": _IntSubclass(2)}
+            ),
+        )
+    with pytest.raises(TypeError, match="RelativePrefillConfig"):
+        _validate_config(valid_q, _AdversarialConfig(**valid_cfg.to_dict()))
     with pytest.raises(TypeError, match="grouped"):
         _validate_config(
             valid_q,
             RelativePrefillConfig(**{**valid_cfg.to_dict(), "grouped": 1}),
+        )
+    with pytest.raises(ValueError, match="q_tile_tokens"):
+        _validate_config(
+            valid_q,
+            RelativePrefillConfig(
+                **{**valid_cfg.to_dict(), "grouped": False, "q_tile_tokens": 128}
+            ),
+        )
+    with pytest.raises(ValueError, match="flattened launch grid"):
+        validate_query(
+            RelativePrefillQuery(
+                num_q_heads=32768,
+                num_kv_heads=2048,
+                head_dim=128,
+                page_size=64,
+                rel_extent=16,
+                max_batch=1,
+                max_total_q=4_194_304,
+                sm_count=188,
+                window_left=-1,
+            )
         )
 
     # Unsatisfiable flattened SM121 grid overflow (65535 * 32769 > 2^31 - 1) rejected by validate_query.
@@ -353,9 +415,144 @@ def test_query_config_caps_and_int32_grid_overflow_cpu(monkeypatch):
             RelativePrefillConfig(**{**valid_cfg.to_dict(), "q_tile_tokens": 32}),
         )
     sm121 = DeviceIdentity("nvidia", (12, 1), 48, "nvidia gb10")
+    sm120 = DeviceIdentity("nvidia", (12, 0), 188, "nvidia rtx pro 6000")
     borderline_cfgs = [cfg for _, cfg in TUNING.choices(borderline_q, sm121)]
     assert borderline_cfgs
     assert all(cfg.q_tile_tokens >= 64 for cfg in borderline_cfgs)
+
+    # Unsatisfiable group_size=4 query (grouped q_tile=64 exceeds ncw=12; grouped q_tile=32
+    # and ungrouped q_tile=64 both exceed int32 flattened grid) must be rejected by validate_query.
+    with pytest.raises(ValueError, match="flattened launch grid"):
+        validate_query(
+            RelativePrefillQuery(
+                num_q_heads=65532,
+                num_kv_heads=16383,
+                head_dim=128,
+                page_size=64,
+                rel_extent=1024,
+                max_batch=1,
+                max_total_q=8_388_608,
+                sm_count=188,
+                window_left=-1,
+            )
+        )
+
+    # Windowed staged capacity exact alignment boundary (2**31 - 64 = 2_147_483_584):
+    # window_left + 1 + max_total_q == 2_147_483_584 is accepted, while 2_147_483_585
+    # (still <= INT32_MAX, but rounds up to 2**31 when aligned to stage_rows=64) is rejected.
+    validate_query(
+        RelativePrefillQuery(
+            num_q_heads=4,
+            num_kv_heads=2,
+            head_dim=128,
+            page_size=64,
+            rel_extent=16,
+            max_batch=1,
+            max_total_q=16,
+            sm_count=48,
+            window_left=2_147_483_567,
+        )
+    )
+    with pytest.raises(ValueError, match="staged capacity"):
+        validate_query(
+            RelativePrefillQuery(
+                num_q_heads=4,
+                num_kv_heads=2,
+                head_dim=128,
+                page_size=64,
+                rel_extent=16,
+                max_batch=1,
+                max_total_q=16,
+                sm_count=48,
+                window_left=2_147_483_568,
+            )
+        )
+
+    # Satisfiable near-INT32_MAX queries across group_size in {2, 3, 4, 8, 16}, windowed/full,
+    # and SM120/SM121/None devices MUST produce a default_config that validates and belongs to choices().
+    near_limit_queries = (
+        # SM121 ungrouped-Q64 promotion counterexample (group_size=3)
+        RelativePrefillQuery(
+            num_q_heads=49152,
+            num_kv_heads=16384,
+            head_dim=128,
+            page_size=64,
+            rel_extent=16,
+            max_batch=1,
+            max_total_q=4_194_304,
+            sm_count=48,
+            window_left=-1,
+        ),
+        # Base-default high-batch short-Q counterexample (group_size=2)
+        RelativePrefillQuery(
+            num_q_heads=65520,
+            num_kv_heads=32760,
+            head_dim=128,
+            page_size=64,
+            rel_extent=16,
+            max_batch=65535,
+            max_total_q=16,
+            sm_count=188,
+            window_left=-1,
+        ),
+        # Base-default windowed high-batch counterexample (group_size=2)
+        RelativePrefillQuery(
+            num_q_heads=65520,
+            num_kv_heads=32760,
+            head_dim=128,
+            page_size=64,
+            rel_extent=16,
+            max_batch=65535,
+            max_total_q=1024,
+            sm_count=188,
+            window_left=1023,
+        ),
+        # group_size=4 near int32 limit (grouped q_tile=32 fits; grouped q_tile=64 illegal)
+        RelativePrefillQuery(
+            num_q_heads=65532,
+            num_kv_heads=16383,
+            head_dim=128,
+            page_size=64,
+            rel_extent=16,
+            max_batch=1,
+            max_total_q=4_194_304,
+            sm_count=188,
+            window_left=-1,
+        ),
+        # group_size=8 near int32 limit (grouped q_tile=16 fits)
+        RelativePrefillQuery(
+            num_q_heads=65528,
+            num_kv_heads=8191,
+            head_dim=128,
+            page_size=64,
+            rel_extent=16,
+            max_batch=1,
+            max_total_q=4_194_304,
+            sm_count=188,
+            window_left=-1,
+        ),
+        # group_size=16 (ungrouped only, q_tile=64) near int32 limit
+        RelativePrefillQuery(
+            num_q_heads=65520,
+            num_kv_heads=4095,
+            head_dim=128,
+            page_size=64,
+            rel_extent=16,
+            max_batch=1,
+            max_total_q=2_097_152,
+            sm_count=188,
+            window_left=-1,
+        ),
+    )
+    for nq in near_limit_queries:
+        validate_query(nq)
+        for dev_id in (None, sm120, sm121):
+            dcfg = TUNING.default_config(nq, dev_id)
+            _validate_config(nq, dcfg)
+            choices = [cfg for _, cfg in TUNING.choices(nq, dev_id)]
+            assert dcfg in choices, (
+                f"default {dcfg} not in choices for {nq} on {dev_id}"
+            )
 
     # Non-CUDA Caps.device and bool Caps fields rejected by make_plan.
     with pytest.raises(ValueError, match="CUDA device"):
@@ -1088,6 +1285,83 @@ def test_autograd_dual_neg_conj_fabricated_binding_and_version_bump_cpu(monkeypa
         state_ns.run(bd_stale)
     assert bd_stale.gated._version == v_stale0
 
+    # 1-D requires_grad=True sink bound under torch.no_grad() must still be rejected by run()
+    # when grad is re-enabled (preserving original 1-D sink autograd metadata).
+    inputs_sink1d = _make_fake_inputs(state_ns)
+    raw_sink_1d = _make_aligned_cpu((4,), dtype=torch.bfloat16, align=2).requires_grad_(
+        True
+    )
+    inputs_sink1d["sink"] = _wrap_cuda(raw_sink_1d)
+    with torch.no_grad():
+        bd_sink1d = state_ns.bind(plan=plan_ns, **inputs_sink1d)
+    assert bd_sink1d.sink.ndim == 2
+    assert bd_sink1d._raw_sink is inputs_sink1d["sink"]
+    with pytest.raises(RuntimeError, match="autograd"):
+        state_ns.run(bd_sink1d)
+
+    # Dropped Plan with no external references is collected immediately without gc.collect()
+    # both before materialization (closure ownership) and while a materialized
+    # PreparedRelativePrefill state is still strongly held (_owner_plan_ref weakref).
+    import weakref as _weakref
+    from b12x.attention.relative_prefill import api as _rp_api_rc
+
+    monkeypatch.setattr(prep, "get_active_sm_count", lambda _dev: 188)
+    plan_for_rc = _rp_api_rc.plan(
+        _rp_api_rc.Caps(
+            device="cuda:0",
+            num_q_heads=4,
+            num_kv_heads=2,
+            head_dim=128,
+            page_size=64,
+            rel_extent=16,
+            max_batch=1,
+            max_total_q=16,
+        )
+    )
+    plan_rc_ref = _weakref.ref(plan_for_rc)
+    del plan_for_rc
+    assert plan_rc_ref() is None
+
+    from b12x.attention.relative_prefill._tuning import TUNING as _RP_TUNING
+
+    with monkeypatch.context() as mp_rc:
+        mp_rc.setattr(
+            prep, "compile_relative_prefill", lambda *_a: {"forward": object()}
+        )
+        mp_rc.setattr(prep, "load_programs", lambda *_a: None)
+        mp_rc.setattr(
+            prep,
+            "make_dummy_part",
+            lambda hq, hd, _dev: (
+                _wrap_cuda(_make_aligned_cpu((1, hq, 1, hd), dtype=torch.float32)),
+                _wrap_cuda(_make_aligned_cpu((1, hq, 1), dtype=torch.float32)),
+            ),
+        )
+        mp_rc.setattr(prep, "attach_programs", lambda st, *_p: st)
+        plan_mat_rc = _rp_api_rc.plan(
+            _rp_api_rc.Caps(
+                device="cuda:0",
+                num_q_heads=4,
+                num_kv_heads=2,
+                head_dim=128,
+                page_size=64,
+                rel_extent=16,
+                max_batch=1,
+                max_total_q=16,
+            )
+        )
+        sel_rc = SimpleNamespace(
+            config=_RP_TUNING.default_config(plan_mat_rc.query, None)
+        )
+        retained_state = plan_mat_rc._materialize(sel_rc, SimpleNamespace(ordinal=0))
+        plan_mat_rc_ref = _weakref.ref(plan_mat_rc)
+        assert retained_state._owner_plan_ref is not None
+        assert retained_state._owner_plan_ref() is plan_mat_rc
+        del plan_mat_rc
+        assert plan_mat_rc_ref() is None
+        assert retained_state._owner_plan_ref() is None
+        del retained_state
+
     inputs_shrink = _make_fake_inputs(state_ns)
     bd_shrink = state_ns.bind(plan=plan_ns, **inputs_shrink)
     v_shrink0 = bd_shrink.gated._version
@@ -1669,3 +1943,89 @@ def test_sm120_version_bump_corrupted_cu_and_disjoint_storage(split_kv):
     else:
         # Forward exits immediately on invalid cu_seqlens_q without writing guarded_out.
         assert torch.equal(guarded_out, torch.full_like(guarded_out, 3.0))
+
+    # Multi-warp collaborative CTA scan boundary test (B=35 > 32 lanes, crossing lane-31 boundary):
+    # (a) valid monotonic 35-request batch matches FP32 reference; (b) corruption at lane-31
+    # boundary (31->32) and second-warp interior (33->34) rejects the batch cleanly and
+    # preserves split scratch without OOB writes.
+    B_big = 35
+    T_big = 64
+    plan_big = rp.plan(
+        rp.Caps(
+            device=device,
+            num_q_heads=hq,
+            num_kv_heads=hkv,
+            head_dim=D,
+            page_size=P,
+            rel_extent=rel_extent,
+            max_batch=B_big,
+            max_total_q=T_big,
+        ),
+        override=cfg,
+    )
+    scratch_big = [
+        torch.empty(s.shape, dtype=s.dtype, device=device)
+        for s in plan_big.scratch_specs()
+    ]
+    q_big = torch.randn((T_big, hq, D), dtype=torch.bfloat16, device=device) * 0.2
+    bias_big = torch.zeros((T_big, hq, rel_extent), dtype=torch.bfloat16, device=device)
+    gate_big = torch.zeros((T_big, hq, D), dtype=torch.bfloat16, device=device)
+    sink_big = torch.zeros((1, hq), dtype=torch.bfloat16, device=device)
+    out_big = torch.empty((T_big, hq, D), dtype=torch.bfloat16, device=device)
+    pt_big = (
+        torch.arange(n_pages, dtype=torch.int32, device=device)
+        .view(1, n_pages)
+        .repeat(B_big, 1)
+        .contiguous()
+    )
+    lengths_big = torch.full((B_big,), kv_len, dtype=torch.int32, device=device)
+    cu_vals = [0] + [min(i, T_big) for i in range(1, B_big)] + [T_big]
+    cu_big = torch.tensor(cu_vals, dtype=torch.int32, device=device)
+    bd_big = rp.bind(
+        plan_big,
+        scratch=scratch_big,
+        q=q_big,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=pt_big,
+        lengths=lengths_big,
+        cu_seqlens_q=cu_big,
+        bias=bias_big,
+        gate=gate_big,
+        sink=sink_big,
+        gated=out_big,
+    )
+    out_big.fill_(float("nan"))
+    rp.run(bd_big)
+    torch.cuda.synchronize()
+    ref_big = _batched_relative_prefill_fp32_ref(
+        q=q_big,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=pt_big,
+        lengths=lengths_big,
+        cu_seqlens_q=cu_big,
+        bias=bias_big,
+        gate=gate_big,
+        sink=sink_big,
+        scale=D**-0.5,
+    )
+    torch.testing.assert_close(out_big.float(), ref_big, rtol=2e-2, atol=2.5e-2)
+
+    # Corrupt cu_seqlens_q at both exact lane-31 boundary (31->32) and second warp (33->34)
+    for hi_idx, lo_val, hi_val in ((31, 35, 30), (33, 40, 35)):
+        bad_cu_vals = list(cu_vals)
+        bad_cu_vals[hi_idx] = lo_val
+        bad_cu_vals[hi_idx + 1] = hi_val
+        cu_big.copy_(torch.tensor(bad_cu_vals, dtype=torch.int32, device=device))
+        for buf in scratch_big:
+            buf.fill_(7.0)
+        out_big.fill_(3.0)
+        rp.run(bd_big)
+        torch.cuda.synchronize()
+        for buf in scratch_big:
+            assert torch.equal(buf, torch.full_like(buf, 7.0))
+        if split_kv:
+            assert torch.equal(out_big, torch.zeros_like(out_big))
+        else:
+            assert torch.equal(out_big, torch.full_like(out_big, 3.0))

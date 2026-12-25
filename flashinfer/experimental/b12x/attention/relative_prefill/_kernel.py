@@ -35,6 +35,11 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import BaseDSL, Int64, T, dsl_user_op
 from cutlass.cute.nvgpu import cpasync
 
+from b12x._lib.intrinsics.atomics import (
+    ld_shared_i32,
+    red_add_shared_i32,
+    st_shared_i32,
+)
 from b12x._lib.intrinsics.memory import (
     create_l2_evict_first_policy,
     create_l2_evict_normal_policy,
@@ -702,23 +707,60 @@ def _merge_path_slot(
 
 
 @cute.jit
-def _cu_seqlens_invalid(
-    cu: cute.Tensor, num_reqs: Int32, total_cap: Int32, lane: Int32
+def _cu_seqlens_invalid_cta(
+    cu: cute.Tensor,
+    num_reqs: Int32,
+    total_cap: Int32,
+    lane: Int32,
+    warp: Int32,
+    num_warps: cutlass.Constexpr,
+    flag_smem_addr: Int32,
 ) -> Int32:
-    """Return nonzero if cu_seqlens_q violates 0 == cu[0] <= ... <= cu[num_reqs] <= total_cap."""
+    """Return nonzero if cu_seqlens_q violates 0 == cu[0] <= ... <= cu[num_reqs] <= total_cap.
+
+    Scans cu_seqlens_q once collaboratively across all threads in the CTA with a
+    single load per element (plus warp-boundary lookahead on lane 31) so warps
+    inside a CTA never duplicate work or double-load interior elements.
+    """
+    tidx = lane + warp * Int32(32)
+    if tidx == Int32(0):
+        st_shared_i32(flag_smem_addr, Int32(0))
+    cute.arch.sync_threads()
+
     bad = Int32(0)
-    if lane == Int32(0):
+    if tidx == Int32(0) and num_reqs <= Int32(0):
         c0 = cu[Int32(0)]
         if c0 != Int32(0) or c0 > total_cap:
             bad = Int32(1)
-    idx = lane
-    while idx < num_reqs:
-        lo_v = cu[idx]
-        hi_v = cu[idx + Int32(1)]
-        if lo_v < Int32(0) or hi_v < lo_v or hi_v > total_cap:
-            bad = Int32(1)
-        idx += Int32(32)
-    return cute.arch.warp_reduction_sum(bad)
+
+    cta_stride = Int32(num_warps * 32)
+    base = warp * Int32(32)
+    while base < num_reqs:
+        idx = base + lane
+        active = idx < num_reqs
+        lo_v = Int32(0)
+        if active:
+            lo_v = cu[idx]
+        next_lane = (lane + Int32(1)) & Int32(31)
+        shfl_hi = cute.arch.shuffle_sync(lo_v, next_lane)
+        hi_v = shfl_hi
+        if active and (lane == Int32(31) or idx + Int32(1) == num_reqs):
+            hi_v = cu[idx + Int32(1)]
+        if active:
+            if (
+                (idx == Int32(0) and lo_v != Int32(0))
+                or lo_v < Int32(0)
+                or hi_v < lo_v
+                or hi_v > total_cap
+            ):
+                bad = Int32(1)
+        base += cta_stride
+
+    warp_bad = cute.arch.warp_reduction_sum(bad)
+    if lane == Int32(0) and warp_bad != Int32(0):
+        red_add_shared_i32(flag_smem_addr, Int32(1))
+    cute.arch.sync_threads()
+    return ld_shared_i32(flag_smem_addr)
 
 
 @cute.jit
@@ -828,6 +870,7 @@ class RelativePrefillKernel:
             "full_K": cute.struct.MemRange[cutlass.Int64, self.num_stages],
             "full_V": cute.struct.MemRange[cutlass.Int64, self.num_stages],
             "empty": cute.struct.MemRange[cutlass.Int64, self.num_stages],
+            "cu_invalid": cute.struct.MemRange[cutlass.Int32, 1],
             "payload": cute.struct.Align[
                 cute.struct.MemRange[cutlass.Uint8, int(self.shared_storage_bytes)],
                 1024,
@@ -996,8 +1039,20 @@ class RelativePrefillKernel:
         tidx = lane + warp * Int32(32)
         kv_head_idx = by if const_expr(self.grouped) else (by // Int32(self.group_size))
 
+        SharedStorage = self._get_shared_storage_cls()
+        smem = cutlass.utils.SmemAllocator()
+        storage = smem.allocate(SharedStorage)
+
         total_cap = mGated.shape[0]
-        if _cu_seqlens_invalid(mCuSeqlensQ, num_reqs, total_cap, lane) != Int32(0):
+        if _cu_seqlens_invalid_cta(
+            mCuSeqlensQ,
+            num_reqs,
+            total_cap,
+            lane,
+            warp,
+            self.num_warps,
+            shared_ptr_to_u32(storage.cu_invalid.data_ptr()),
+        ) != Int32(0):
             _exit_thread()
 
         # Zero padding before the owning block can exit on an unused cut.
@@ -1172,9 +1227,6 @@ class RelativePrefillKernel:
         if ntiles <= Int32(0):
             _exit_thread()
 
-        SharedStorage = self._get_shared_storage_cls()
-        smem = cutlass.utils.SmemAllocator()
-        storage = smem.allocate(SharedStorage)
         full_K = storage.full_K.data_ptr()
         full_V = storage.full_V.data_ptr()
         empty = storage.empty.data_ptr()
@@ -1920,6 +1972,15 @@ class RelativePrefillMergeKernel:
         self.min_stages_per_split = int(min_stages_per_split)
         self.warps_per_cta = int(warps_per_cta)
 
+    def _get_shared_storage_cls(self):
+        class MergeSharedStorage:
+            pass
+
+        MergeSharedStorage.__annotations__ = {
+            "cu_invalid": cute.struct.MemRange[cutlass.Int32, 1],
+        }
+        return cute.struct(MergeSharedStorage)
+
     @cute.jit
     def __call__(
         self,
@@ -1962,12 +2023,24 @@ class RelativePrefillMergeKernel:
         lane, warp_y, _ = cute.arch.thread_idx()
         bx, head, _ = cute.arch.block_idx()
         total_cap = mGated.shape[0]
+        num_reqs = mLengths.shape[0]
+        MergeSharedStorage = self._get_shared_storage_cls()
+        smem = cutlass.utils.SmemAllocator()
+        storage = smem.allocate(MergeSharedStorage)
+        cu_invalid = _cu_seqlens_invalid_cta(
+            mCuSeqlensQ,
+            num_reqs,
+            total_cap,
+            lane,
+            warp_y,
+            self.warps_per_cta,
+            shared_ptr_to_u32(storage.cu_invalid.data_ptr()),
+        )
         q_row64 = Int64(bx) * Int64(self.warps_per_cta) + Int64(warp_y)
         if q_row64 >= Int64(total_cap):
             _exit_thread()
         q_row = Int32(q_row64)
 
-        num_reqs = mLengths.shape[0]
         mGatedBytes = cute.flatten(cute.recast_tensor(mGated, cutlass.Uint8))
         gated_ptr = get_ptr_as_int64(
             mGatedBytes,
@@ -1978,7 +2051,7 @@ class RelativePrefillMergeKernel:
             * Int64(2)
             + Int64(lane * 8),
         )
-        if _cu_seqlens_invalid(mCuSeqlensQ, num_reqs, total_cap, lane) != Int32(0):
+        if cu_invalid != Int32(0):
             st_global_v2_u32(gated_ptr, Uint32(0), Uint32(0))
             _exit_thread()
         total_live = mCuSeqlensQ[num_reqs]
