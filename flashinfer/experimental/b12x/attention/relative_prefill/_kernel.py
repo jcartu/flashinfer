@@ -442,7 +442,7 @@ def _online_softmax_biased_interior(
                 o_frag[mma_d, r5] = o5
 
         p_sum = Float32(0.0)
-        if valid_row:
+        if valid_row and m_new != -Float32.inf:
             for sub in cutlass.range_constexpr(n_sub):
                 p0 = _exp2_approx_ftz_f32(s_frag[sub, r0] - m_new)
                 p1 = _exp2_approx_ftz_f32(s_frag[sub, r1] - m_new)
@@ -457,7 +457,7 @@ def _online_softmax_biased_interior(
                 p_frag[sub, row_slot + 2] = Uint32(0)
         p_sum += cute.arch.shuffle_sync_bfly(p_sum, offset=2)
         p_sum += cute.arch.shuffle_sync_bfly(p_sum, offset=1)
-        if valid_row:
+        if valid_row and m_new != -Float32.inf:
             d_frag[row_slot] += p_sum
             m_frag[row_slot] = Float32(m_new)
 
@@ -702,6 +702,26 @@ def _merge_path_slot(
 
 
 @cute.jit
+def _cu_seqlens_invalid(
+    cu: cute.Tensor, num_reqs: Int32, total_cap: Int32, lane: Int32
+) -> Int32:
+    """Return nonzero if cu_seqlens_q violates 0 == cu[0] <= ... <= cu[num_reqs] <= total_cap."""
+    bad = Int32(0)
+    if lane == Int32(0):
+        c0 = cu[Int32(0)]
+        if c0 != Int32(0) or c0 > total_cap:
+            bad = Int32(1)
+    idx = lane
+    while idx < num_reqs:
+        lo_v = cu[idx]
+        hi_v = cu[idx + Int32(1)]
+        if lo_v < Int32(0) or hi_v < lo_v or hi_v > total_cap:
+            bad = Int32(1)
+        idx += Int32(32)
+    return cute.arch.warp_reduction_sum(bad)
+
+
+@cute.jit
 def _request_for_row(cu: cute.Tensor, count: Int32, row: Int32) -> Int32:
     # Upper bound on request starts skips empty requests. A cut in graph
     # padding maps to the last request and fails its local length check.
@@ -740,11 +760,21 @@ class RelativePrefillKernel:
     ):
         if head_dim != 128:
             raise ValueError("RelativePrefillKernel requires head_dim == 128")
-        if num_q_heads % num_kv_heads != 0:
-            raise ValueError("num_q_heads must be a multiple of num_kv_heads")
+        if num_kv_heads <= 0 or num_q_heads <= 0 or num_q_heads % num_kv_heads != 0:
+            raise ValueError("num_q_heads must be a positive multiple of num_kv_heads")
+        if rel_extent <= 0:
+            raise ValueError("rel_extent must be positive")
+        if num_stages < 1:
+            raise ValueError("num_stages must be >= 1")
+        if min_stages_per_split < 1:
+            raise ValueError("min_stages_per_split must be >= 1")
         if q_tile_tokens < 16 or q_tile_tokens % 16 != 0:
             raise ValueError("q_tile_tokens must be a positive multiple of 16")
-        if stage_rows not in (32, 64, 128) or page_size % stage_rows != 0:
+        if (
+            page_size <= 0
+            or stage_rows not in (32, 64, 128)
+            or page_size % stage_rows != 0
+        ):
             raise ValueError(
                 f"unsupported stage_rows={stage_rows} for page_size={page_size}"
             )
@@ -966,26 +996,30 @@ class RelativePrefillKernel:
         tidx = lane + warp * Int32(32)
         kv_head_idx = by if const_expr(self.grouped) else (by // Int32(self.group_size))
 
+        total_cap = mGated.shape[0]
+        if _cu_seqlens_invalid(mCuSeqlensQ, num_reqs, total_cap, lane) != Int32(0):
+            _exit_thread()
+
         # Zero padding before the owning block can exit on an unused cut.
         if const_expr(not self.split_kv):
             if bx == Int32(0) and bz == Int32(0):
                 total_live = mCuSeqlensQ[num_reqs]
-                total_cap = mGated.shape[0]
-                if total_live < total_cap:
+                if total_live >= Int32(0) and total_live < total_cap:
                     mGatedBytes0 = cute.flatten(
                         cute.recast_tensor(mGated, cutlass.Uint8)
                     )
                     g_t_s = Int64(mGated.stride[0]) * Int64(2)
                     g_h_s = Int64(mGated.stride[1]) * Int64(2)
-                    rp = total_live + warp
-                    while rp < total_cap:
+                    rp = Int64(total_live) + Int64(warp)
+                    total_cap64 = Int64(total_cap)
+                    while rp < total_cap64:
                         if const_expr(self.grouped):
                             for hl in cutlass.range_constexpr(self.group_size):
                                 hd = kv_head_idx * Int32(self.group_size) + Int32(hl)
                                 st_global_v2_u32(
                                     get_ptr_as_int64(
                                         mGatedBytes0,
-                                        Int64(rp) * g_t_s
+                                        rp * g_t_s
                                         + Int64(hd) * g_h_s
                                         + Int64(lane * 8),
                                     ),
@@ -996,14 +1030,12 @@ class RelativePrefillKernel:
                             st_global_v2_u32(
                                 get_ptr_as_int64(
                                     mGatedBytes0,
-                                    Int64(rp) * g_t_s
-                                    + Int64(by) * g_h_s
-                                    + Int64(lane * 8),
+                                    rp * g_t_s + Int64(by) * g_h_s + Int64(lane * 8),
                                 ),
                                 Uint32(0),
                                 Uint32(0),
                             )
-                        rp += Int32(self.num_warps)
+                        rp += Int64(self.num_warps)
 
         slot = (num_q_tiles - Int32(1) - bx) if const_expr(self.reverse_q_tiles) else bx
         if const_expr(_use_ragged_grid()):
@@ -1063,18 +1095,25 @@ class RelativePrefillKernel:
             q_tile_idx = slot
 
         q_start = mCuSeqlensQ[request_idx]
-        qo_len = mCuSeqlensQ[request_idx + 1] - q_start
+        q_end = mCuSeqlensQ[request_idx + 1]
+        if q_start < Int32(0) or q_end <= q_start or q_end > mQ.shape[0]:
+            _exit_thread()
+        qo_len = q_end - q_start
         q_tile_lo = q_tile_idx * Int32(self.q_tile_tokens)
         if q_tile_lo >= qo_len:
             _exit_thread()
 
         length = mLengths[request_idx]
+        if length < qo_len:
+            _exit_thread()
         start = length - qo_len
-        q_tile_hi = cutlass.select_(
-            q_tile_lo + Int32(self.q_tile_tokens) < qo_len,
-            q_tile_lo + Int32(self.q_tile_tokens),
-            qo_len,
+        rem_q = qo_len - q_tile_lo
+        tile_span = cutlass.select_(
+            rem_q < Int32(self.q_tile_tokens),
+            rem_q,
+            Int32(self.q_tile_tokens),
         )
+        q_tile_hi = q_tile_lo + tile_span
         valid_lo = Int32(0)
         seq_hi = length
         base_offset = start
@@ -1083,6 +1122,8 @@ class RelativePrefillKernel:
             # Staged window layout: history at [window - min(start, window), window),
             # new rows at [window, window + qo_len), length = min(start, window) + qo_len.
             valid_lo = Int32(self.window_size) + qo_len - length
+            if valid_lo < Int32(0):
+                _exit_thread()
             seq_hi = Int32(self.window_size) + qo_len
             base_offset = Int32(self.window_size)
             min_key = base_offset + q_tile_lo - Int32(self.window_left)
@@ -1092,12 +1133,18 @@ class RelativePrefillKernel:
             max_key_excl = base_offset + q_tile_hi
             if max_key_excl > seq_hi:
                 max_key_excl = seq_hi
-            tile_end = (max_key_excl + Int32(STAGE - 1)) // Int32(STAGE)
+            tile_end = cutlass.select_(
+                max_key_excl > Int32(0),
+                (max_key_excl - Int32(1)) // Int32(STAGE) + Int32(1),
+                Int32(0),
+            )
         else:
-            max_key_excl = start + q_tile_hi
-            if max_key_excl > length:
-                max_key_excl = length
-            tile_end = (max_key_excl + Int32(STAGE - 1)) // Int32(STAGE)
+            max_key_excl = length - (qo_len - q_tile_hi)
+            tile_end = cutlass.select_(
+                max_key_excl > Int32(0),
+                (max_key_excl - Int32(1)) // Int32(STAGE) + Int32(1),
+                Int32(0),
+            )
         total_tiles_all = tile_end - tile_start_all
         if total_tiles_all <= Int32(0):
             _exit_thread()
@@ -1105,15 +1152,13 @@ class RelativePrefillKernel:
         my_tile_lo = tile_start_all
         my_tile_hi = tile_end
         if const_expr(self.split_kv):
-            tiles_per_split = (total_tiles_all + num_splits - Int32(1)) // num_splits
+            tiles_per_split = (total_tiles_all - Int32(1)) // num_splits + Int32(1)
             tiles_per_split = cutlass.select_(
                 tiles_per_split < Int32(self.min_stages_per_split),
                 Int32(self.min_stages_per_split),
                 tiles_per_split,
             )
-            active_splits = (
-                total_tiles_all + tiles_per_split - Int32(1)
-            ) // tiles_per_split
+            active_splits = (total_tiles_all - Int32(1)) // tiles_per_split + Int32(1)
             if split_idx >= active_splits:
                 _exit_thread()
             my_tile_lo = tile_start_all + split_idx * tiles_per_split
@@ -1476,24 +1521,29 @@ class RelativePrefillKernel:
         # Use the fixed 16-row warp upper bound for interior-tile predicates so
         # valid rows in a partial final warp take the same softmax reduction
         # schedule regardless of qo_len; invalid rows are guarded per row_slot.
-        warp_tok_hi = warp_tok_base + Int32(15)
+        rem_warp = qo_len - warp_tok_base
         warp_max_tok = cutlass.select_(
-            warp_tok_hi < qo_len,
-            warp_tok_hi,
+            rem_warp > Int32(15),
+            warp_tok_base + Int32(15),
             qo_len - Int32(1),
         )
-        causal_hi_min = base_offset + warp_tok_base
-        causal_hi_max = base_offset + warp_max_tok
-        causal_hi_warp_max = base_offset + warp_tok_hi
-        bias_min_key = causal_hi_min - Int32(self.rel_extent - 1)
-        bias_all_key = causal_hi_warp_max - Int32(self.rel_extent - 1)
-        warp_win_lo_min = Int32(0)
-        warp_win_lo_max = Int32(0)
+        causal_hi_min64 = Int64(base_offset) + Int64(warp_tok_base)
+        causal_hi_max64 = Int64(base_offset) + Int64(warp_max_tok)
+        causal_hi_warp_max64 = causal_hi_min64 + Int64(15)
+        bias_min_key64 = causal_hi_min64 - Int64(self.rel_extent - 1)
+        bias_all_key64 = causal_hi_warp_max64 - Int64(self.rel_extent - 1)
+        warp_win_lo_min64 = Int64(0)
+        warp_win_lo_max64 = Int64(0)
         if const_expr(self.is_window):
-            w_min = causal_hi_min - Int32(self.window_left)
-            warp_win_lo_min = cutlass.select_(w_min > valid_lo, w_min, valid_lo)
-            w_max = causal_hi_warp_max - Int32(self.window_left)
-            warp_win_lo_max = cutlass.select_(w_max > valid_lo, w_max, valid_lo)
+            valid_lo64 = Int64(valid_lo)
+            w_min64 = causal_hi_min64 - Int64(self.window_left)
+            warp_win_lo_min64 = cutlass.select_(
+                w_min64 > valid_lo64, w_min64, valid_lo64
+            )
+            w_max64 = causal_hi_warp_max64 - Int64(self.window_left)
+            warp_win_lo_max64 = cutlass.select_(
+                w_max64 > valid_lo64, w_max64, valid_lo64
+            )
 
         while t < ntiles:
             buf = t % Int32(S)
@@ -1502,17 +1552,17 @@ class RelativePrefillKernel:
             k_smem = shared_ptr_to_u32(sKStageBytes.iterator + stage_off)
             v_smem = shared_ptr_to_u32(sVStageBytes.iterator + stage_off)
             tile_base = (my_tile_lo + t) * Int32(STAGE)
-            tile_tokens = cutlass.select_(
-                tile_base + Int32(STAGE) <= seq_hi, Int32(STAGE), seq_hi - tile_base
-            )
+            tile_base64 = Int64(tile_base)
+            rem_k = seq_hi - tile_base
+            tile_tokens = cutlass.select_(rem_k >= Int32(STAGE), Int32(STAGE), rem_k)
             tile_interior_biased = (
                 (tile_tokens == Int32(STAGE))
-                and (tile_base + Int32(STAGE - 1) <= causal_hi_min)
-                and (tile_base >= bias_all_key)
+                and (causal_hi_min64 - tile_base64 >= Int64(STAGE - 1))
+                and (tile_base64 >= bias_all_key64)
             )
             if const_expr(self.is_window):
                 tile_interior_biased = tile_interior_biased and (
-                    tile_base >= warp_win_lo_max
+                    tile_base64 >= warp_win_lo_max64
                 )
 
             cute.arch.mbarrier_wait(full_K + buf, phase=use & Int32(1))
@@ -1578,18 +1628,29 @@ class RelativePrefillKernel:
                         _pv_fp8_unmasked_multi(o_frag, p_frag, v_smem, lane, kb, N_SUB)
             else:
                 cute.arch.mbarrier_wait(full_V + buf, phase=use & Int32(1))
-                win_lo_rel = (
-                    (warp_win_lo_min - tile_base)
-                    if const_expr(self.is_window)
-                    else Int32(0)
-                )
+                win_lo_rel = Int32(0)
+                if const_expr(self.is_window):
+                    win_lo_rel64 = warp_win_lo_min64 - tile_base64
+                    win_lo_rel = Int32(
+                        cutlass.select_(
+                            win_lo_rel64 <= Int64(0),
+                            Int64(0),
+                            cutlass.select_(
+                                win_lo_rel64 >= Int64(STAGE),
+                                Int64(STAGE),
+                                win_lo_rel64,
+                            ),
+                        )
+                    )
                 for sub in cutlass.range_constexpr(STAGE // 16):
                     sub_key = Int32(sub * 16)
-                    sub_base = tile_base + sub_key
-                    sub_live = (sub_key < tile_tokens) and (sub_base <= causal_hi_max)
+                    sub_base64 = tile_base64 + Int64(sub_key)
+                    sub_live = (sub_key < tile_tokens) and (
+                        sub_base64 <= causal_hi_max64
+                    )
                     if const_expr(self.is_window):
                         sub_live = sub_live and (
-                            sub_base + Int32(15) >= warp_win_lo_min
+                            sub_base64 + Int64(15) >= warp_win_lo_min64
                         )
                     if sub_live:
                         _qk_fp8_multi(
@@ -1603,12 +1664,12 @@ class RelativePrefillKernel:
                             self.q_in_smem,
                         )
                         interior = (tile_tokens >= sub_key + Int32(16)) and (
-                            sub_base + Int32(15) <= causal_hi_min
+                            causal_hi_min64 - sub_base64 >= Int64(15)
                         )
                         if const_expr(self.is_window):
-                            interior = interior and (sub_base >= warp_win_lo_max)
-                        any_biased = (sub_base + Int32(15)) >= bias_min_key
-                        all_biased = sub_base >= bias_all_key
+                            interior = interior and (sub_base64 >= warp_win_lo_max64)
+                        any_biased = (sub_base64 + Int64(15)) >= bias_min_key64
+                        all_biased = sub_base64 >= bias_all_key64
                         _tail_scale_bias_mask_softmax(
                             s_frag,
                             o_frag,
@@ -1872,8 +1933,12 @@ class RelativePrefillMergeKernel:
         stream: cuda.CUstream,
     ):
         total_cap = mGated.shape[0]
-        grid_x = (total_cap + Int32(self.warps_per_cta - 1)) // Int32(
-            self.warps_per_cta
+        grid_x = Int32(
+            cutlass.select_(
+                total_cap > Int32(0),
+                (total_cap - Int32(1)) // Int32(self.warps_per_cta) + Int32(1),
+                Int32(0),
+            )
         )
         self.kernel(
             mOPart, mLsePart, mLengths, mCuSeqlensQ, mGate, mSink, mGated
@@ -1896,13 +1961,13 @@ class RelativePrefillMergeKernel:
     ):
         lane, warp_y, _ = cute.arch.thread_idx()
         bx, head, _ = cute.arch.block_idx()
-        q_row = bx * Int32(self.warps_per_cta) + warp_y
         total_cap = mGated.shape[0]
-        if q_row >= total_cap:
+        q_row64 = Int64(bx) * Int64(self.warps_per_cta) + Int64(warp_y)
+        if q_row64 >= Int64(total_cap):
             _exit_thread()
+        q_row = Int32(q_row64)
 
         num_reqs = mLengths.shape[0]
-        total_live = mCuSeqlensQ[num_reqs]
         mGatedBytes = cute.flatten(cute.recast_tensor(mGated, cutlass.Uint8))
         gated_ptr = get_ptr_as_int64(
             mGatedBytes,
@@ -1913,6 +1978,14 @@ class RelativePrefillMergeKernel:
             * Int64(2)
             + Int64(lane * 8),
         )
+        if _cu_seqlens_invalid(mCuSeqlensQ, num_reqs, total_cap, lane) != Int32(0):
+            st_global_v2_u32(gated_ptr, Uint32(0), Uint32(0))
+            _exit_thread()
+        total_live = mCuSeqlensQ[num_reqs]
+        if total_live < Int32(0):
+            total_live = Int32(0)
+        if total_live > total_cap:
+            total_live = total_cap
         if q_row >= total_live:
             st_global_v2_u32(gated_ptr, Uint32(0), Uint32(0))
             _exit_thread()
@@ -1928,28 +2001,47 @@ class RelativePrefillMergeKernel:
                         req = r
                     r += Int32(1)
         q_start = mCuSeqlensQ[req]
-        qo_len = mCuSeqlensQ[req + 1] - q_start
+        q_end = mCuSeqlensQ[req + 1]
         length = mLengths[req]
-        start = length - qo_len
+        if (
+            q_start < Int32(0)
+            or q_end <= q_start
+            or q_end > total_cap
+            or q_row < q_start
+            or q_row >= q_end
+        ):
+            st_global_v2_u32(gated_ptr, Uint32(0), Uint32(0))
+            _exit_thread()
+        qo_len = q_end - q_start
+        if length < qo_len:
+            st_global_v2_u32(gated_ptr, Uint32(0), Uint32(0))
+            _exit_thread()
         tok_loc = q_row - q_start
         q_tile_idx = tok_loc // Int32(self.q_tile_tokens)
-        q_tile_hi = cutlass.select_(
-            (q_tile_idx + Int32(1)) * Int32(self.q_tile_tokens) < qo_len,
-            (q_tile_idx + Int32(1)) * Int32(self.q_tile_tokens),
-            qo_len,
+        q_tile_lo = q_tile_idx * Int32(self.q_tile_tokens)
+        rem_q = qo_len - q_tile_lo
+        tile_span = cutlass.select_(
+            rem_q < Int32(self.q_tile_tokens),
+            rem_q,
+            Int32(self.q_tile_tokens),
         )
-        max_key_excl = start + q_tile_hi
-        if max_key_excl > length:
-            max_key_excl = length
-        tile_end = (max_key_excl + Int32(self.stage_rows - 1)) // Int32(self.stage_rows)
+        q_tile_hi = q_tile_lo + tile_span
+        max_key_excl = length - (qo_len - q_tile_hi)
+        tile_end = cutlass.select_(
+            max_key_excl > Int32(0),
+            (max_key_excl - Int32(1)) // Int32(self.stage_rows) + Int32(1),
+            Int32(0),
+        )
         num_splits = mLsePart.shape[2]
-        tiles_per_split = (tile_end + num_splits - Int32(1)) // num_splits
-        tiles_per_split = cutlass.select_(
-            tiles_per_split < Int32(self.min_stages_per_split),
-            Int32(self.min_stages_per_split),
-            tiles_per_split,
-        )
-        active = (tile_end + tiles_per_split - Int32(1)) // tiles_per_split
+        active = Int32(0)
+        if tile_end > Int32(0):
+            tiles_per_split = (tile_end - Int32(1)) // num_splits + Int32(1)
+            tiles_per_split = cutlass.select_(
+                tiles_per_split < Int32(self.min_stages_per_split),
+                Int32(self.min_stages_per_split),
+                tiles_per_split,
+            )
+            active = (tile_end - Int32(1)) // tiles_per_split + Int32(1)
 
         log2_e = Float32(LOG2_E)
         lv_lane = Float32(-Float32.inf)
