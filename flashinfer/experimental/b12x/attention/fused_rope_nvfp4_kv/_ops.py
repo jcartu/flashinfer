@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import torch
 
-from b12x.preparation.types import plan_from_handle, require_prepared
+from b12x.preparation.types import Plan, plan_from_handle, require_prepared
 
 
 @torch.library.custom_op(
@@ -71,4 +71,34 @@ def _fused_rope_nvfp4_kv_write_fake(
     eps: float,
     mscale: float,
 ) -> None:
-    pass
+    from ._impl import _validate_fake_operands
+
+    plan = plan_from_handle(plan_handle)
+    if (
+        not isinstance(plan, Plan)
+        or plan.component_id != "attention.fused_rope_nvfp4_kv"
+    ):
+        raise ValueError(
+            "fused_rope_nvfp4_kv_write requires an attention.fused_rope_nvfp4_kv Plan"
+        )
+    if plan._prepared is not None and plan._prepared.closed:
+        raise RuntimeError("fused_rope_nvfp4_kv plan has been closed")
+
+    _validate_fake_operands(
+        query=query,
+        key=key,
+        value=value,
+        q_out=q_out,
+        k_cache=k_cache,
+        k_scales=k_scales,
+        v_cache=v_cache,
+        v_scales=v_scales,
+        slot_mapping=slot_mapping,
+        positions=positions,
+        inv_freq=inv_freq,
+        q_norm_weight=q_norm_weight,
+        k_norm_weight=k_norm_weight,
+        eps=eps,
+        mscale=mscale,
+        plan=plan,
+    )
