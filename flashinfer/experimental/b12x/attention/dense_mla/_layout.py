@@ -7,6 +7,8 @@ from dataclasses import dataclass
 import cutlass
 import cutlass.cute as cute
 
+from .planner import _require_exact_bool, _require_exact_int
+
 K3_QK_DIM = 576
 K3_VALUE_DIM = 512
 HEADS_PER_TILE = 8
@@ -36,7 +38,8 @@ class SmemLayout:
 def make_smem_layout(
     *, query_tile: int, fp8: bool, qk_dim: int = K3_QK_DIM
 ) -> SmemLayout:
-    query_tile = int(query_tile)
+    query_tile = _require_exact_int("query_tile", query_tile)
+    fp8 = _require_exact_bool("fp8", fp8)
     if query_tile not in (1, 2, 4):
         raise ValueError("dense MLA query_tile must be 1, 2, or 4")
     if query_tile == 4 and not fp8:
@@ -47,9 +50,11 @@ def make_smem_layout(
     # opt-in SMEM limit exposed by RTX PRO 6000 Blackwell.  BF16 retains the
     # same producer/consumer transaction protocol with one stage; the primary
     # E4M3 serving path keeps the latency-hiding double buffer.
-    qk_dim = int(qk_dim)
+    qk_dim = _require_exact_int("qk_dim", qk_dim)
     if qk_dim <= 0 or qk_dim % 32:
         raise ValueError("dense MLA qk_dim must be a positive multiple of 32")
+    if qk_dim == 1088 and not fp8:
+        raise ValueError("dense MLA BF16 with qk_dim=1088 exceeds SM120 shared memory")
     kv_stages = KV_STAGES if fp8 and qk_dim <= K3_QK_DIM else 1
     record_bytes = qk_dim * element_bytes
     # The extra 16 bytes rotate successive rows across banks while making
@@ -120,6 +125,13 @@ def get_shared_storage_cls(layout: SmemLayout):
         # full[kv_stages], empty[kv_stages].
         "mbar": cute.struct.Align[
             cute.struct.MemRange[cutlass.Uint64, 2 * layout.kv_stages],
+            16,
+        ],
+        "bad_warp": cute.struct.Align[
+            cute.struct.MemRange[
+                cutlass.Int32,
+                MATH_WARPS_PER_QUERY * layout.query_tile + 1,
+            ],
             16,
         ],
         "reduce": cute.struct.Align[

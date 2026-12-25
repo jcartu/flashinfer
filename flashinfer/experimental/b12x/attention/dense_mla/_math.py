@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import cutlass
 import cutlass.cute as cute
-from cutlass import Float32, Int32, Int64, Uint32
+from cutlass import Float32, Float64, Int32, Int64, Uint32
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 
@@ -45,7 +45,6 @@ from ._layout import (
 )
 
 _FP8_MAX = 448.0
-_MASK = -1.0e30
 
 
 @dsl_user_op
@@ -90,7 +89,7 @@ def _load_shared_u16(addr: Int32, *, loc=None, ip=None) -> Uint32:
             [Int32(addr).ir_value(loc=loc, ip=ip)],
             "ld.shared.u16 $0, [$1];",
             "=r,r",
-            has_side_effects=False,
+            has_side_effects=True,
             is_align_stack=False,
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
@@ -242,23 +241,36 @@ def mask_and_scale(
     chunk_begin: Int32,
     visible_begin: Int32,
     visible_end: Int32,
-    scale_log2: Float32,
+    score_scale: Float64,
     local_warp: Int32,
     lane: Int32,
+    *,
+    fp8: cutlass.Constexpr = False,
 ):
-    """Apply K3 causal bounds and convert scores to the base-2 domain."""
+    """Scale valid scores in the natural-log domain and apply scale-independent masks."""
     gid = lane >> Int32(2)
     candidate0 = chunk_begin + local_warp * Int32(16) + gid
     candidate1 = candidate0 + Int32(8)
+    if cutlass.const_expr(fp8):
+        for idx in cutlass.range_constexpr(4):
+            qk[idx] = Float32(Float64(qk[idx]) * score_scale)
+    else:
+        scale_f32 = Float32(score_scale)
+        for idx in cutlass.range_constexpr(4):
+            qk[idx] = qk[idx] * scale_f32
     if candidate0 < visible_begin or candidate0 >= visible_end:
-        qk[0] = Float32(_MASK)
-        qk[1] = Float32(_MASK)
+        qk[0] = Float32(-Float32.inf)
+        qk[1] = Float32(-Float32.inf)
     if candidate1 < visible_begin or candidate1 >= visible_end:
-        qk[2] = Float32(_MASK)
-        qk[3] = Float32(_MASK)
-    for idx in cutlass.range_constexpr(4):
-        qk[idx] = qk[idx] * scale_log2
+        qk[2] = Float32(-Float32.inf)
+        qk[3] = Float32(-Float32.inf)
     return qk
+
+
+@cute.jit
+def _fmax_nan(a: Float32, b: Float32) -> Float32:
+    raw = fmax_f32(a, b)
+    return cutlass.select_(a != a, a, cutlass.select_(b != b, b, raw))
 
 
 @cute.jit
@@ -283,22 +295,33 @@ def online_softmax(
     head0 = tid * Int32(2)
     head1 = head0 + Int32(1)
 
-    local_max0 = fmax_f32(qk[0], qk[2])
-    local_max1 = fmax_f32(qk[1], qk[3])
+    neg_inf = Float32(-Float32.inf)
+    log2_e = Float32(1.4426950408889634)
+
+    local_max0 = _fmax_nan(qk[0], qk[2])
+    local_max1 = _fmax_nan(qk[1], qk[3])
     for offset in (4, 8, 16):
-        local_max0 = fmax_f32(
+        local_max0 = _fmax_nan(
             local_max0,
             cute.arch.shuffle_sync_bfly(local_max0, offset=offset),
         )
-        local_max1 = fmax_f32(
+        local_max1 = _fmax_nan(
             local_max1,
             cute.arch.shuffle_sync_bfly(local_max1, offset=offset),
         )
 
-    p[0] = exp2_approx(qk[0] - local_max0)
-    p[1] = exp2_approx(qk[1] - local_max1)
-    p[2] = exp2_approx(qk[2] - local_max0)
-    p[3] = exp2_approx(qk[3] - local_max1)
+    p[0] = cutlass.select_(
+        qk[0] == neg_inf, Float32(0.0), exp2_approx((qk[0] - local_max0) * log2_e)
+    )
+    p[1] = cutlass.select_(
+        qk[1] == neg_inf, Float32(0.0), exp2_approx((qk[1] - local_max1) * log2_e)
+    )
+    p[2] = cutlass.select_(
+        qk[2] == neg_inf, Float32(0.0), exp2_approx((qk[2] - local_max0) * log2_e)
+    )
+    p[3] = cutlass.select_(
+        qk[3] == neg_inf, Float32(0.0), exp2_approx((qk[3] - local_max1) * log2_e)
+    )
     local_sum0 = p[0] + p[2]
     local_sum1 = p[1] + p[3]
     for offset in (4, 8, 16):
@@ -326,9 +349,9 @@ def online_softmax(
 
     if local_tid < Int32(HEADS_PER_TILE):
         head = local_tid
-        block_max = Float32(_MASK)
+        block_max = neg_inf
         for warp in cutlass.range_constexpr(MATH_WARPS_PER_QUERY):
-            block_max = fmax_f32(
+            block_max = _fmax_nan(
                 block_max,
                 ld_shared_f32(
                     reduce_max_addr + (Int32(warp * HEADS_PER_TILE) + head) * Int32(4)
@@ -342,7 +365,10 @@ def online_softmax(
             warp_sum = ld_shared_f32(
                 reduce_sum_addr + (Int32(warp * HEADS_PER_TILE) + head) * Int32(4)
             )
-            block_sum = block_sum + warp_sum * exp2_approx(warp_max - block_max)
+            if warp_max != neg_inf and warp_sum != Float32(0.0):
+                block_sum = block_sum + warp_sum * exp2_approx(
+                    (warp_max - block_max) * log2_e
+                )
         st_shared_f32(reduce_max_addr + head * Int32(4), block_max)
         st_shared_f32(reduce_sum_addr + head * Int32(4), block_sum)
     cute.arch.barrier(barrier_id=barrier_id, number_of_threads=128)
@@ -351,18 +377,26 @@ def online_softmax(
     block_max1 = ld_shared_f32(reduce_max_addr + head1 * Int32(4))
     block_sum0 = ld_shared_f32(reduce_sum_addr + head0 * Int32(4))
     block_sum1 = ld_shared_f32(reduce_sum_addr + head1 * Int32(4))
-    new_max0 = fmax_f32(global_max[0], block_max0)
-    new_max1 = fmax_f32(global_max[1], block_max1)
+    new_max0 = _fmax_nan(global_max[0], block_max0)
+    new_max1 = _fmax_nan(global_max[1], block_max1)
     alpha0 = Float32(0.0)
     alpha1 = Float32(0.0)
-    if global_sum[0] != Float32(0.0):
-        alpha0 = exp2_approx(global_max[0] - new_max0)
-    if global_sum[1] != Float32(0.0):
-        alpha1 = exp2_approx(global_max[1] - new_max1)
-    block_scale0 = exp2_approx(block_max0 - new_max0)
-    block_scale1 = exp2_approx(block_max1 - new_max1)
-    warp_scale0 = exp2_approx(local_max0 - new_max0)
-    warp_scale1 = exp2_approx(local_max1 - new_max1)
+    if global_sum[0] != Float32(0.0) and global_max[0] != neg_inf:
+        alpha0 = exp2_approx((global_max[0] - new_max0) * log2_e)
+    if global_sum[1] != Float32(0.0) and global_max[1] != neg_inf:
+        alpha1 = exp2_approx((global_max[1] - new_max1) * log2_e)
+    block_scale0 = Float32(0.0)
+    block_scale1 = Float32(0.0)
+    if block_sum0 != Float32(0.0) and block_max0 != neg_inf:
+        block_scale0 = exp2_approx((block_max0 - new_max0) * log2_e)
+    if block_sum1 != Float32(0.0) and block_max1 != neg_inf:
+        block_scale1 = exp2_approx((block_max1 - new_max1) * log2_e)
+    warp_scale0 = Float32(0.0)
+    warp_scale1 = Float32(0.0)
+    if local_max0 != neg_inf and new_max0 != neg_inf:
+        warp_scale0 = exp2_approx((local_max0 - new_max0) * log2_e)
+    if local_max1 != neg_inf and new_max1 != neg_inf:
+        warp_scale1 = exp2_approx((local_max1 - new_max1) * log2_e)
 
     pair_lane = gid >> Int32(1)
     row_alpha0 = cute.arch.shuffle_sync(alpha0, pair_lane)
@@ -861,9 +895,7 @@ def write_partial_or_final(
         if local_warp == Int32(0) and tid == Int32(0):
             lse = Float32(-Float32.inf)
             if row_sum != Float32(0.0):
-                lse = log2_approx(row_sum) + row_max
-                if cutlass.const_expr(not has_splits):
-                    lse = lse * Float32(ln2)
+                lse = log2_approx(row_sum) * Float32(ln2) + row_max
             if cutlass.const_expr(has_splits):
                 lse_offset = (
                     Int64(query_row) * Int64(num_heads) + Int64(head)

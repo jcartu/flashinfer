@@ -23,6 +23,7 @@ def issue_dense_page_gather(
     full_mbar_ptr,
     request: Int32,
     token_begin: Int32,
+    token_valid_begin: Int32,
     token_end: Int32,
     io_lane: Int32,
     page_stride_bytes: Int64,
@@ -35,10 +36,11 @@ def issue_dense_page_gather(
 ):
     """Stage one 64-record dense window with an mbarrier transaction.
 
-    Every pool-scaled product is promoted before multiplication. Invalid tail
-    rows copy physical record zero and are masked by the consumer; issuing a
-    fixed byte count keeps the full-barrier protocol independent of live
-    sequence length and therefore graph-replay stable.
+    Every pool-scaled product is promoted before multiplication. Out-of-window
+    prefix and tail rows redirect to ``token_valid_begin`` (always a validated
+    visible token) and are masked by the consumer; issuing a fixed byte count
+    keeps the full-barrier protocol independent of live sequence length and
+    therefore graph-replay stable.
     """
     full_mbar_addr = shared_ptr_to_u32(full_mbar_ptr)
     if io_lane == Int32(0):
@@ -52,8 +54,8 @@ def issue_dense_page_gather(
     for _ in cutlass.range_constexpr(CANDIDATES_PER_CHUNK // 32):
         logical_token = token_begin + entry
         safe_token = logical_token
-        if logical_token >= token_end:
-            safe_token = Int32(0)
+        if logical_token < token_valid_begin or logical_token >= token_end:
+            safe_token = token_valid_begin
         logical_page = safe_token // Int32(page_size)
         in_page = safe_token - logical_page * Int32(page_size)
         physical_page = Int32(

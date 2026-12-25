@@ -6,7 +6,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
-from cutlass import BFloat16, Float32, Int32, Int64
+from cutlass import BFloat16, Float32, Float64, Int32, Int64
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import dsl_user_op
 
@@ -25,6 +25,7 @@ from ._layout import (
     MATH_WARPS_PER_QUERY,
     SmemLayout,
     get_shared_storage_cls,
+    make_smem_layout,
 )
 from ._math import (
     mask_and_scale,
@@ -36,6 +37,7 @@ from ._math import (
     stage_absorbed_query,
     write_partial_or_final,
 )
+from .planner import _MAX_GRID_YZ, _MAX_INT32, _require_exact_bool, _require_exact_int
 
 
 @dsl_user_op
@@ -71,18 +73,56 @@ class DenseMlaForwardKernel:
         window_size: int | None,
         causal: bool = True,
     ):
+        if not isinstance(layout, SmemLayout):
+            raise TypeError("layout must be SmemLayout")
+        page_size = _require_exact_int("page_size", page_size)
+        num_heads = _require_exact_int("num_heads", num_heads)
+        num_splits = _require_exact_int("num_splits", num_splits)
+        chunks_per_split = _require_exact_int("chunks_per_split", chunks_per_split)
+        query_tile = _require_exact_int("query_tile", query_tile)
+        fp8 = _require_exact_bool("fp8", fp8)
+        qk_dim = _require_exact_int("qk_dim", qk_dim)
+        value_dim = _require_exact_int("value_dim", value_dim)
+        causal = _require_exact_bool("causal", causal)
+        if window_size is not None:
+            window_size = _require_exact_int("window_size", window_size)
+            if window_size <= 0 or window_size > _MAX_INT32:
+                raise ValueError("window_size must be positive or None")
+        if (
+            page_size <= 0
+            or page_size > _MAX_INT32
+            or (page_size != 1 and page_size % 16)
+        ):
+            raise ValueError("page_size must be 1 or a positive multiple of 16")
+        if not 1 <= num_heads <= _MAX_GRID_YZ:
+            raise ValueError(f"num_heads must be in [1, {_MAX_GRID_YZ}]")
+        if not 1 <= num_splits <= _MAX_GRID_YZ:
+            raise ValueError(f"num_splits must be in [1, {_MAX_GRID_YZ}]")
+        if chunks_per_split <= 0:
+            raise ValueError("chunks_per_split must be positive")
+        if query_tile not in (1, 2, 4):
+            raise ValueError("query_tile must be 1, 2, or 4")
+        if (qk_dim, value_dim) not in ((576, 512), (1088, 1024)):
+            raise ValueError("unsupported (qk_dim, value_dim) geometry")
+        expected_layout = make_smem_layout(
+            query_tile=query_tile, fp8=fp8, qk_dim=qk_dim
+        )
+        if layout != expected_layout:
+            raise ValueError(
+                "layout does not match (query_tile, fp8, qk_dim) specialization"
+            )
         self.layout = layout
-        self.page_size = int(page_size)
-        self.num_heads = int(num_heads)
+        self.page_size = page_size
+        self.num_heads = num_heads
         self.head_tiles = (self.num_heads + HEADS_PER_TILE - 1) // HEADS_PER_TILE
-        self.num_splits = int(num_splits)
-        self.chunks_per_split = int(chunks_per_split)
-        self.query_tile = int(query_tile)
-        self.fp8 = bool(fp8)
-        self.qk_dim = int(qk_dim)
-        self.value_dim = int(value_dim)
-        self.window_size = None if window_size is None else int(window_size)
-        self.causal = bool(causal)
+        self.num_splits = num_splits
+        self.chunks_per_split = chunks_per_split
+        self.query_tile = query_tile
+        self.fp8 = fp8
+        self.qk_dim = qk_dim
+        self.value_dim = value_dim
+        self.window_size = window_size
+        self.causal = causal
         self.kv_stages = int(layout.kv_stages)
         self.math_warps = MATH_WARPS_PER_QUERY * self.query_tile
         self.math_threads = self.math_warps * 32
@@ -111,6 +151,9 @@ class DenseMlaForwardKernel:
         total_q: Int32,
         batch: Int32,
         active_splits: Int32,
+        num_cache_pages: Int32,
+        page_table_width: Int32,
+        max_cache_tokens: Int32,
         stream: cuda.CUstream,
     ):
         query_tiles = (total_q + Int32(self.query_tile - 1)) // Int32(self.query_tile)
@@ -135,6 +178,9 @@ class DenseMlaForwardKernel:
             total_q,
             batch,
             active_splits,
+            num_cache_pages,
+            page_table_width,
+            max_cache_tokens,
         ).launch(
             grid=(query_tiles, self.head_tiles, active_splits),
             block=[self.block_threads, 1, 1],
@@ -164,7 +210,8 @@ class DenseMlaForwardKernel:
         lane: Int32,
         local_tid: Int32,
         query_valid: Int32,
-        score_scale_log2: Float32,
+        row_in_bounds: Int32,
+        score_scale: Float64,
         value_scale: Float32,
         output: cute.Tensor,
         final_lse: cute.Tensor,
@@ -178,8 +225,8 @@ class DenseMlaForwardKernel:
         global_sum_fragment = cute.make_rmem_tensor(2, Float32)
         for idx in cutlass.range_constexpr(self.value_dim // 16):
             accumulator_fragment[idx] = Float32(0.0)
-        global_max_fragment[0] = Float32(-1.0e30)
-        global_max_fragment[1] = Float32(-1.0e30)
+        global_max_fragment[0] = Float32(-Float32.inf)
+        global_max_fragment[1] = Float32(-Float32.inf)
         global_sum_fragment[0] = Float32(0.0)
         global_sum_fragment[1] = Float32(0.0)
 
@@ -250,9 +297,10 @@ class DenseMlaForwardKernel:
                     chunk_begin,
                     visible_begin,
                     visible_end,
-                    score_scale_log2,
+                    score_scale,
                     local_warp,
                     lane,
+                    fp8=self.fp8,
                 )
                 probability = [
                     Float32(0.0),
@@ -363,7 +411,7 @@ class DenseMlaForwardKernel:
                     local_warp,
                     lane,
                     value_scale,
-                    query_valid,
+                    row_in_bounds,
                     num_heads=self.num_heads,
                     has_splits=True,
                     fp8=self.fp8,
@@ -383,7 +431,7 @@ class DenseMlaForwardKernel:
                     local_warp,
                     lane,
                     value_scale,
-                    query_valid,
+                    row_in_bounds,
                     num_heads=self.num_heads,
                     has_splits=False,
                     fp8=self.fp8,
@@ -403,7 +451,7 @@ class DenseMlaForwardKernel:
                 local_warp,
                 lane,
                 value_scale,
-                query_valid,
+                row_in_bounds,
                 num_heads=self.num_heads,
                 has_splits=False,
                 fp8=self.fp8,
@@ -434,6 +482,9 @@ class DenseMlaForwardKernel:
         total_q: Int32,
         batch: Int32,
         active_splits: Int32,
+        num_cache_pages: Int32,
+        page_table_width: Int32,
+        max_cache_tokens: Int32,
     ):
         tid = Int32(cute.arch.thread_idx()[0])
         lane = cute.arch.lane_idx()
@@ -445,57 +496,168 @@ class DenseMlaForwardKernel:
         query_start = query_tile_index * Int32(self.query_tile)
         head_base = head_tile * Int32(HEADS_PER_TILE)
 
-        request = Int32(0)
-        if cutlass.const_expr(self.query_tile == 1):
-            lower = Int32(0)
-            upper = batch
-            while lower + Int32(1) < upper:
-                middle = (lower + upper) // Int32(2)
-                if query_start >= Int32(cu_seqlens_q[middle]):
-                    lower = middle
-                else:
-                    upper = middle
-            request = lower
-        query_begin = Int32(cu_seqlens_q[request])
-        query_end = Int32(cu_seqlens_q[request + Int32(1)])
-        query_length = query_end - query_begin
-        cache_length = Int32(cache_seqlens[request])
+        if (
+            active_splits < Int32(1)
+            or active_splits > Int32(self.num_splits)
+            or total_q < Int32(1)
+            or batch < Int32(1)
+            or num_cache_pages < Int32(1)
+            or page_table_width < Int32(1)
+            or max_cache_tokens < Int32(1)
+        ):
+            _exit_thread()
 
-        first_valid_chunk = Int32(0)
-        visible_chunks_end = cache_length
-        if cutlass.const_expr(self.window_size is not None):
-            tile_local_query = query_start - query_begin
-            visible_chunks_end = (
-                cache_length - query_length + tile_local_query + Int32(1)
-            )
-            if visible_chunks_end < Int32(0):
-                visible_chunks_end = Int32(0)
-            if visible_chunks_end > cache_length:
-                visible_chunks_end = cache_length
-            visible_chunks_begin = visible_chunks_end - Int32(self.window_size)
-            if visible_chunks_begin < Int32(0):
-                visible_chunks_begin = Int32(0)
-            first_valid_chunk = visible_chunks_begin // Int32(CANDIDATES_PER_CHUNK)
-        if cutlass.const_expr(not self.causal):
-            visible_chunks_end = cache_length
-        valid_chunks = (visible_chunks_end + Int32(CANDIDATES_PER_CHUNK - 1)) // Int32(
-            CANDIDATES_PER_CHUNK
+        smem = cutlass_utils.SmemAllocator()
+        storage = smem.allocate(get_shared_storage_cls(self.layout))
+        num_warps_total = self.math_warps + 1
+        sBadWarp = storage.bad_warp.get_tensor(
+            cute.make_layout((num_warps_total,), stride=(1,))
         )
-        # Spread each request's visible chunks over every launched split. The
-        # capture-static count is sized for the planned capacity, so fixed
-        # capacity-sized ranges would leave short contexts on a few CTAs.
-        chunks_per_split = (
-            valid_chunks - first_valid_chunk + active_splits - Int32(1)
-        ) // active_splits
-        if chunks_per_split < Int32(1):
-            chunks_per_split = Int32(1)
-        split_first_chunk = first_valid_chunk + split * chunks_per_split
-        split_last_chunk = split_first_chunk + chunks_per_split
-        if split_last_chunk > valid_chunks:
-            split_last_chunk = valid_chunks
-        active_chunks = split_last_chunk - split_first_chunk
-        if active_chunks < Int32(0):
-            active_chunks = Int32(0)
+
+        # Validate global cu_seqlens_q monotonicity and bounds across the CTA.
+        batch64 = Int64(batch)
+        total_q64 = Int64(total_q)
+        block_stride64 = Int64(self.block_threads)
+        bad_cu_local = Int32(0)
+        cu0_64 = Int64(cu_seqlens_q[Int32(0)])
+        cu_last64 = Int64(cu_seqlens_q[batch])
+        if tid == Int32(0):
+            if cu0_64 != Int64(0) or cu_last64 < Int64(0) or cu_last64 > total_q64:
+                bad_cu_local = Int32(1)
+        r_chk64 = Int64(tid)
+        while r_chk64 < batch64:
+            r_i32 = Int32(r_chk64)
+            c0_64 = Int64(cu_seqlens_q[r_i32])
+            c1_64 = Int64(cu_seqlens_q[r_i32 + Int32(1)])
+            if c0_64 < Int64(0) or c1_64 < c0_64 or c1_64 > total_q64:
+                bad_cu_local = Int32(1)
+            r_chk64 += block_stride64
+        warp_bad_cu = cute.arch.warp_reduction_sum(bad_cu_local)
+        if lane == Int32(0):
+            sBadWarp[warp] = warp_bad_cu
+        cute.arch.barrier()
+        cta_bad_cu = Int32(0)
+        for w_idx in cutlass.range_constexpr(num_warps_total):
+            cta_bad_cu = cta_bad_cu | sBadWarp[w_idx]
+        cute.arch.barrier()
+
+        active_chunks = Int32(0)
+        split_first_chunk = Int32(0)
+        request = Int32(0)
+        query_begin = Int32(0)
+        query_end = Int32(0)
+        query_length = Int32(0)
+        cache_length = Int32(0)
+        visible_valid_begin = Int32(0)
+        visible_valid_end = Int32(0)
+
+        if cta_bad_cu == Int32(0) and Int64(query_start) < cu_last64:
+            if cutlass.const_expr(self.query_tile == 1):
+                lower = Int32(0)
+                upper = batch
+                while lower + Int32(1) < upper:
+                    middle = (lower + upper) // Int32(2)
+                    if query_start >= Int32(cu_seqlens_q[middle]):
+                        lower = middle
+                    else:
+                        upper = middle
+                request = lower
+            query_begin = Int32(cu_seqlens_q[request])
+            query_end = Int32(cu_seqlens_q[request + Int32(1)])
+            query_length = query_end - query_begin
+            cache_length = Int32(cache_seqlens[request])
+
+            # Compute exact visible token interval first, then validate live
+            # cache_seqlens against max_cache_tokens / page_table_width and
+            # validate only physical pages intersecting [visible_valid_begin, visible_valid_end).
+            bad_page_local = Int32(0)
+            cache_len64 = Int64(cache_length)
+            first_valid_chunk = Int32(0)
+            valid_chunks = Int32(0)
+            if cache_len64 < Int64(0) or cache_len64 > Int64(max_cache_tokens):
+                bad_page_local = Int32(1)
+            elif cache_len64 > Int64(0):
+                needed_pages64 = (cache_len64 + Int64(self.page_size - 1)) // Int64(
+                    self.page_size
+                )
+                if needed_pages64 > Int64(page_table_width):
+                    bad_page_local = Int32(1)
+                else:
+                    visible_chunks_begin = Int32(0)
+                    visible_chunks_end = cache_length
+                    if cutlass.const_expr(self.window_size is not None):
+                        tile_local_query = query_start - query_begin
+                        visible_chunks_end = (
+                            cache_length - query_length + tile_local_query + Int32(1)
+                        )
+                        if visible_chunks_end < Int32(0):
+                            visible_chunks_end = Int32(0)
+                        if visible_chunks_end > cache_length:
+                            visible_chunks_end = cache_length
+                        visible_chunks_begin = visible_chunks_end - Int32(
+                            self.window_size
+                        )
+                        if visible_chunks_begin < Int32(0):
+                            visible_chunks_begin = Int32(0)
+                        first_valid_chunk = visible_chunks_begin // Int32(
+                            CANDIDATES_PER_CHUNK
+                        )
+                    if cutlass.const_expr(not self.causal):
+                        visible_chunks_end = cache_length
+                    visible_valid_begin = visible_chunks_begin
+                    visible_valid_end = visible_chunks_end
+                    valid_chunks64 = (
+                        Int64(visible_chunks_end) + Int64(CANDIDATES_PER_CHUNK - 1)
+                    ) // Int64(CANDIDATES_PER_CHUNK)
+                    valid_chunks = Int32(valid_chunks64)
+                    if visible_chunks_end > visible_chunks_begin:
+                        first_page64 = Int64(visible_chunks_begin) // Int64(
+                            self.page_size
+                        )
+                        last_page64 = (Int64(visible_chunks_end) - Int64(1)) // Int64(
+                            self.page_size
+                        )
+                        p_chk64 = first_page64 + Int64(tid)
+                        req_pt_base = Int64(request) * page_table_stride
+                        num_pages64 = Int64(num_cache_pages)
+                        while p_chk64 <= last_page64:
+                            pid64 = Int64(page_table[req_pt_base + p_chk64])
+                            if pid64 < Int64(0) or pid64 >= num_pages64:
+                                bad_page_local = Int32(1)
+                            p_chk64 += block_stride64
+            warp_bad_page = cute.arch.warp_reduction_sum(bad_page_local)
+            if lane == Int32(0):
+                sBadWarp[warp] = warp_bad_page
+            cute.arch.barrier()
+            cta_bad_page = Int32(0)
+            for w_idx in cutlass.range_constexpr(num_warps_total):
+                cta_bad_page = cta_bad_page | sBadWarp[w_idx]
+
+            if (
+                cta_bad_page == Int32(0)
+                and visible_valid_end > visible_valid_begin
+                and valid_chunks > first_valid_chunk
+            ):
+                # Spread each request's visible chunks over every launched split. The
+                # capture-static count is sized for the planned capacity, so fixed
+                # capacity-sized ranges would leave short contexts on a few CTAs.
+                chunks_per_split = Int32(
+                    (
+                        Int64(valid_chunks - first_valid_chunk)
+                        + Int64(active_splits)
+                        - Int64(1)
+                    )
+                    // Int64(active_splits)
+                )
+                if chunks_per_split < Int32(1):
+                    chunks_per_split = Int32(1)
+                split_first_chunk = first_valid_chunk + split * chunks_per_split
+                split_last_chunk = split_first_chunk + chunks_per_split
+                if split_last_chunk > valid_chunks:
+                    split_last_chunk = valid_chunks
+                active_chunks = split_last_chunk - split_first_chunk
+                if active_chunks < Int32(0):
+                    active_chunks = Int32(0)
 
         if active_chunks == Int32(0):
             # Without a split merge this CTA owns the final output, including an empty row.
@@ -554,8 +716,6 @@ class DenseMlaForwardKernel:
                 entry += Int32(self.block_threads)
             _exit_thread()
 
-        smem = cutlass_utils.SmemAllocator()
-        storage = smem.allocate(get_shared_storage_cls(self.layout))
         q_smem_addr = shared_ptr_to_u32(storage.q.data_ptr())
         kv_smem_addr = shared_ptr_to_u32(storage.kv.data_ptr())
         reduce_smem_addr = shared_ptr_to_u32(storage.reduce.data_ptr())
@@ -597,7 +757,8 @@ class DenseMlaForwardKernel:
                     mbar_base + buffer,
                     request,
                     token_begin,
-                    cache_length,
+                    visible_valid_begin,
+                    visible_valid_end,
                     io_lane,
                     page_stride_bytes,
                     cache_record_stride_bytes,
@@ -630,6 +791,7 @@ class DenseMlaForwardKernel:
             local_warp = warp - group * Int32(MATH_WARPS_PER_QUERY)
             local_tid = local_warp * Int32(32) + lane
             query_row = query_start + group
+            row_in_bounds = cutlass.select_(query_row < total_q, Int32(1), Int32(0))
             query_valid = Int32(1)
             if (
                 query_row >= total_q
@@ -652,11 +814,15 @@ class DenseMlaForwardKernel:
             if cutlass.const_expr(not self.causal):
                 visible_end = cache_length
 
-            score_scale = sm_scale_log2
+            score_scale = Float64(sm_scale_log2)
             value_scale = Float32(1.0)
             if cutlass.const_expr(self.fp8):
                 value_scale = Float32(kv_scale[Int32(0)])
-                score_scale = score_scale * value_scale * Float32(q_scale[Int32(0)])
+                score_scale = (
+                    Float64(sm_scale_log2)
+                    * Float64(value_scale)
+                    * Float64(q_scale[Int32(0)])
+                )
 
             group_q_addr = q_smem_addr + group * Int32(
                 HEADS_PER_TILE * self.layout.record_stride_bytes
@@ -695,6 +861,7 @@ class DenseMlaForwardKernel:
                     lane,
                     local_tid,
                     query_valid,
+                    row_in_bounds,
                     score_scale,
                     value_scale,
                     output,
@@ -724,6 +891,7 @@ class DenseMlaForwardKernel:
                     lane,
                     local_tid,
                     query_valid,
+                    row_in_bounds,
                     score_scale,
                     value_scale,
                     output,
@@ -753,6 +921,7 @@ class DenseMlaForwardKernel:
                     lane,
                     local_tid,
                     query_valid,
+                    row_in_bounds,
                     score_scale,
                     value_scale,
                     output,
@@ -782,6 +951,7 @@ class DenseMlaForwardKernel:
                     lane,
                     local_tid,
                     query_valid,
+                    row_in_bounds,
                     score_scale,
                     value_scale,
                     output,

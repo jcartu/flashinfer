@@ -11,6 +11,8 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Int64
+from cutlass._mlir.dialects import llvm
+from cutlass.cutlass_dsl import dsl_user_op
 
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled, pack_f32x2_to_bfloat2
 from b12x._lib.intrinsics.memory import (
@@ -24,15 +26,38 @@ from b12x._lib.intrinsics.memory import (
 )
 
 from ._math import exp2_approx, log2_approx
+from .planner import _MAX_GRID_YZ, _require_exact_bool, _require_exact_int
+
+
+@dsl_user_op
+def _exit_thread(*, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [],
+        "exit;",
+        "",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
 
 
 class DenseMlaMergeKernel:
     """Merge normalized split partials and emit natural-log LSE."""
 
     def __init__(self, num_splits: int, value_dim: int, *, partial_fp32: bool = False):
-        self.num_splits = int(num_splits)
-        self.value_dim = int(value_dim)
-        self.partial_fp32 = bool(partial_fp32)
+        num_splits = _require_exact_int("num_splits", num_splits)
+        value_dim = _require_exact_int("value_dim", value_dim)
+        partial_fp32 = _require_exact_bool("partial_fp32", partial_fp32)
+        if not 1 <= num_splits <= _MAX_GRID_YZ:
+            raise ValueError(f"num_splits must be in [1, {_MAX_GRID_YZ}]")
+        if value_dim not in (512, 1024):
+            raise ValueError("value_dim must be 512 or 1024")
+        self.num_splits = num_splits
+        self.value_dim = value_dim
+        self.partial_fp32 = partial_fp32
 
     def _get_shared_storage_cls(self):
         """Return the per-CTA split-weight storage.
@@ -48,10 +73,6 @@ class DenseMlaMergeKernel:
         SharedStorage.__annotations__ = {
             "weight": cute.struct.Align[
                 cute.struct.MemRange[Float32, self.num_splits],
-                16,
-            ],
-            "inverse": cute.struct.Align[
-                cute.struct.MemRange[Float32, 1],
                 16,
             ],
         }
@@ -97,14 +118,14 @@ class DenseMlaMergeKernel:
         warp = thread >> Int32(5)
         dimension = thread * Int32(4)
 
+        if active_splits < Int32(1) or active_splits > Int32(self.num_splits):
+            _exit_thread()
+
         smem = cutlass.utils.SmemAllocator()
         SharedStorage = self._get_shared_storage_cls()
         storage = smem.allocate(SharedStorage)
         split_weight = storage.weight.get_tensor(
             cute.make_layout((self.num_splits,), stride=(1,))
-        )
-        inverse_storage = storage.inverse.get_tensor(
-            cute.make_layout((1,), stride=(1,))
         )
 
         # Only one warp reads and normalizes the split LSEs.  The previous
@@ -124,7 +145,9 @@ class DenseMlaMergeKernel:
                         plse_base + Int64(split) * Int64(partial_lse.stride[2]),
                     )
                 )
-                if part_lse > merged_max:
+                if merged_max == merged_max and (
+                    (part_lse > merged_max) or (part_lse != part_lse)
+                ):
                     merged_max = part_lse
                 split += Int32(32)
 
@@ -133,10 +156,13 @@ class DenseMlaMergeKernel:
                     merged_max,
                     offset=offset,
                 )
-                if other_max > merged_max:
+                if merged_max == merged_max and (
+                    (other_max > merged_max) or (other_max != other_max)
+                ):
                     merged_max = other_max
 
             merged_sum = Float32(0.0)
+            log2_e = Float32(1.4426950408889634)
             split = lane
             while split < active_splits:
                 part_lse = ld_global_f32(
@@ -147,7 +173,7 @@ class DenseMlaMergeKernel:
                 )
                 weight = Float32(0.0)
                 if part_lse != Float32(-Float32.inf):
-                    weight = exp2_approx(part_lse - merged_max)
+                    weight = exp2_approx((part_lse - merged_max) * log2_e)
                 split_weight[split] = weight
                 merged_sum += weight
                 split += Int32(32)
@@ -158,15 +184,25 @@ class DenseMlaMergeKernel:
                     offset=offset,
                 )
 
+            inverse = Float32(0.0)
+            if merged_sum != Float32(0.0):
+                inverse = Float32(1.0) / merged_sum
+
+            # Normalize split weights before accumulation so convex combinations
+            # of large finite BF16/FP32 partials cannot overflow FP32 prior to scaling.
+            split = lane
+            while split < active_splits:
+                weight = Float32(split_weight[split])
+                if weight != Float32(0.0):
+                    split_weight[split] = weight * inverse
+                split += Int32(32)
+
             if lane == Int32(0):
-                inverse = Float32(0.0)
                 lse = Float32(-Float32.inf)
                 if merged_sum != Float32(0.0):
-                    inverse = Float32(1.0) / merged_sum
-                    lse = (merged_max + log2_approx(merged_sum)) * Float32(
+                    lse = merged_max + log2_approx(merged_sum) * Float32(
                         0.6931471805599453
                     )
-                inverse_storage[0] = inverse
                 flse_off = elem_offset_2d_i64(final_lse, query, head)
                 st_global_f32(get_ptr_as_int64(final_lse, flse_off), lse)
 
@@ -215,7 +251,6 @@ class DenseMlaMergeKernel:
                         accumulator[3] += value3
                 split += Int32(1)
 
-            inverse = Float32(inverse_storage[0])
             output_offset = (
                 Int64(query) * Int64(output.stride[0])
                 + Int64(head) * Int64(output.stride[1])
@@ -224,12 +259,12 @@ class DenseMlaMergeKernel:
             st_global_v2_u32(
                 get_ptr_as_int64(output, output_offset),
                 pack_f32x2_to_bfloat2(
-                    accumulator[0] * inverse,
-                    accumulator[1] * inverse,
+                    accumulator[0],
+                    accumulator[1],
                 ),
                 pack_f32x2_to_bfloat2(
-                    accumulator[2] * inverse,
-                    accumulator[3] * inverse,
+                    accumulator[2],
+                    accumulator[3],
                 ),
             )
             dimension += Int32(128 * 4)
