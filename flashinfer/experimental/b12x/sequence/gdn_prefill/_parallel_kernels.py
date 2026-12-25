@@ -56,13 +56,14 @@ class _PartitionKernel:
         original: tuple,
         segments: tuple,
         pool: cute.Pointer,
+        accepted_seqs: cute.Pointer,
         seq_capacity: Int32,
         token_capacity: Int32,
         stream: cuda.CUstream,
     ):
-        self.kernel(original, segments, pool, seq_capacity, token_capacity).launch(
-            grid=(self.heads * 16, 1, 1), block=(256, 1, 1), stream=stream
-        )
+        self.kernel(
+            original, segments, pool, accepted_seqs, seq_capacity, token_capacity
+        ).launch(grid=(self.heads * 16, 1, 1), block=(256, 1, 1), stream=stream)
 
     @cute.kernel
     def kernel(
@@ -70,6 +71,7 @@ class _PartitionKernel:
         original: tuple,
         segments: tuple,
         pool: cute.Pointer,
+        accepted_seqs: cute.Pointer,
         seq_capacity: Int32,
         token_capacity: Int32,
     ):
@@ -126,6 +128,7 @@ class _PartitionKernel:
                 cutlass.min(num_tokens[Int32(0)].to(Int32), token_capacity),
             )
             count = Int32(0)
+            accepted = Int32(0)
             last_end = Int32(0)
             valid_prefix = cutlass.Boolean(True)
             for seq in cutlass.range(self.max_seqs, unroll=1):
@@ -135,7 +138,7 @@ class _PartitionKernel:
                     end = cu[seq + Int32(1)].to(Int32)
                     checkpoint_offset = checkpoint_offsets[seq].to(Int32)
                     in_bounds = (start >= Int32(0)) & (end >= start) & (end <= tokens)
-                    contiguous = (count == Int32(0)) | (start == last_end)
+                    contiguous = (accepted == Int32(0)) | (start == last_end)
                     if in_bounds & contiguous:
                         if end > start:
                             relative = Int32(0)
@@ -163,6 +166,13 @@ class _PartitionKernel:
                                     if cutlass.const_expr(not self.reuse_outputs):
                                         local[count] = Int32(0)
                                 count += Int32(1)
+                            if start + relative == end:
+                                accepted = seq + Int32(1)
+                            else:
+                                valid_prefix = cutlass.Boolean(False)
+                        else:
+                            last_end = end
+                            accepted = seq + Int32(1)
                     else:
                         valid_prefix = cutlass.Boolean(False)
             seq_segments[Int32(self.max_seqs)] = count
@@ -172,6 +182,7 @@ class _PartitionKernel:
                 item += Int32(1)
             seg_count[Int32(0)] = count
             token_count[Int32(0)] = tokens
+            accepted_seqs[Int32(0)] = accepted
 
 
 class _PackTransferKernel:
@@ -665,6 +676,7 @@ class _CommitKernel:
         state_stride: Int64,
         final_stride: Int64,
         output_stride: Int64,
+        accepted_seqs: cute.Pointer,
         seq_capacity: Int32,
         stream: cuda.CUstream,
     ):
@@ -677,6 +689,7 @@ class _CommitKernel:
             state_stride,
             final_stride,
             output_stride,
+            accepted_seqs,
             seq_capacity,
         ).launch(grid=(self.heads, self.max_seqs, 16), block=(256, 1, 1), stream=stream)
 
@@ -691,6 +704,7 @@ class _CommitKernel:
         state_stride: Int64,
         final_stride: Int64,
         output_stride: Int64,
+        accepted_seqs: cute.Pointer,
         seq_capacity: Int32,
     ):
         head, seq, tile = cute.arch.block_idx()
@@ -704,7 +718,11 @@ class _CommitKernel:
                 cutlass.min(seq_capacity, Int32(self.max_seqs)),
             ),
         )
-        if seq < live:
+        accepted = cutlass.max(
+            Int32(0),
+            cutlass.min(accepted_seqs[Int32(0)].to(Int32), live),
+        )
+        if seq < accepted:
             seq_segments = segments[0]
             tokens = segments[11][Int32(0)].to(Int32)
             begin, end = (
@@ -857,7 +875,7 @@ def compile_auxiliary(binding) -> Auxiliary:
     original, segments = _metadata(binding, fake=True)
     common = (original, segments, _fake_pointer(Float32))
     arguments = (
-        (*common, Int32(1), Int32(1)),
+        (*common, _fake_pointer(Int32), Int32(1), Int32(1)),
         (*common, _fake_pointer(BFloat16), _fake_pointer(Int32)),
         (
             *common,
@@ -874,14 +892,15 @@ def compile_auxiliary(binding) -> Auxiliary:
             Int64(1),
             Int64(1),
             Int64(1),
+            _fake_pointer(Int32),
             Int32(1),
         ),
     )
     spec_versions = {
-        "partition": 4,
+        "partition": 5,
         "pack_transfer": 3,
         "boundaries": 5,
-        "commit": 4,
+        "commit": 5,
     }
     compiled = []
     with torch.cuda.device(binding.output.device):
@@ -912,6 +931,7 @@ def compile_auxiliary(binding) -> Auxiliary:
         with torch.cuda.device(active.output.device):
             compiled[0](
                 *args(active),
+                _pointer(active.parallel.accepted_seqs, Int32),
                 int(active.seq_capacity),
                 int(active.token_capacity),
                 current_cuda_stream(),
@@ -947,6 +967,7 @@ def compile_auxiliary(binding) -> Auxiliary:
                 int(active.recurrent_state.stride(0)),
                 int(active.final_state_indices.stride(0)),
                 int(active.output.stride(0)),
+                _pointer(active.parallel.accepted_seqs, Int32),
                 int(active.seq_capacity),
                 current_cuda_stream(),
             )

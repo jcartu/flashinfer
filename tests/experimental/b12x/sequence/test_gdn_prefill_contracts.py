@@ -175,6 +175,7 @@ def test_compile_and_launch_scope_cuda_device_and_key_checkpoint_export(monkeypa
                 reuse_outputs=True,
             ),
             seq_segments=i32,
+            accepted_seqs=i32,
             pool=fp32,
             packed_transfer=bf16,
             transfer_flags=i32,
@@ -247,10 +248,10 @@ def test_compile_and_launch_scope_cuda_device_and_key_checkpoint_export(monkeypa
         assert len(compile_events) == 8
 
         expected_versions = {
-            "sequence.gdn_prefill.partition": 4,
+            "sequence.gdn_prefill.partition": 5,
             "sequence.gdn_prefill.pack_transfer": 3,
             "sequence.gdn_prefill.boundaries": 5,
-            "sequence.gdn_prefill.commit": 4,
+            "sequence.gdn_prefill.commit": 5,
         }
         false_specs = {}
         true_specs = {}
@@ -336,7 +337,6 @@ def test_compile_and_launch_scope_cuda_device_and_key_checkpoint_export(monkeypa
         programs = par.compile_binding(b_true)
         assert [name for name, _ in stage_compile_devs] == [
             "prologue",
-            "prologue",
             "prepare",
             "recurrence:2",
             "recurrence:4",
@@ -347,7 +347,6 @@ def test_compile_and_launch_scope_cuda_device_and_key_checkpoint_export(monkeypa
         launch_events.clear()
         par.run(b_true, programs=programs, scale=0.125, eps=1e-6)
         assert [name for name, _ in stage_run_devs] == [
-            "prologue",
             "prologue",
             "prepare",
             "recurrence:2",
@@ -480,8 +479,9 @@ def test_chunk_parallel_checkpoint_disabled_and_oob_offset_preserve_state_on_cud
     )
     torch.testing.assert_close(state_disabled, ref_state_disabled, atol=5e-2, rtol=5e-2)
 
-    # 2. checkpoint_export=True with offset > seq_len or non-chunk-aligned offset must preserve cp_slot instead of copying NaN scratch.
-    for bad_offset in (700, 17):
+    # 2. checkpoint_export=True with aligned OOB offset (656), unaligned OOB (700), or unaligned in-range (17)
+    # must preserve cp_slot instead of copying NaN scratch.
+    for bad_offset in (656, 700, 17):
         out_bad, state_bad = _run_variant(
             checkpoint_export=True,
             checkpoint_offset=bad_offset,
@@ -597,12 +597,16 @@ def test_chunk_parallel_clamps_device_counts_to_bound_capacities_on_cuda():
         assert binding.token_capacity == 512
         gdn_prefill.run(binding)
         torch.cuda.synchronize()
-        return out, state
+        return out, state, binding
 
-    out_clean, state_clean = _run_bound(live_seqs=1, live_tokens=320)
-    out_clamped, state_clamped = _run_bound(live_seqs=2, live_tokens=900)
+    out_clean, state_clean, _ = _run_bound(live_seqs=1, live_tokens=320)
+    out_clamped, state_clamped, binding_clamped = _run_bound(
+        live_seqs=2, live_tokens=900
+    )
 
     # Oversized device counts must clamp to (seq_capacity=1, token_capacity=512) and never touch decoy slots or tail tokens.
+    assert int(binding_clamped.parallel.output.num_tokens.item()) == 512
+    assert int(binding_clamped.parallel.accepted_seqs.item()) == 1
     assert torch.all(state_clamped[3] == 99.0)
     assert torch.all(state_clamped[5] == -88.0)
     assert torch.equal(out_clamped[:320], out_clean[:320])
@@ -610,14 +614,14 @@ def test_chunk_parallel_clamps_device_counts_to_bound_capacities_on_cuda():
     assert torch.equal(state_clamped, state_clean)
 
     # Valid padded num_tokens > cu[live] must end segment 0 at cu[1]=320, not 512.
-    out_padded, state_padded = _run_bound(live_seqs=1, live_tokens=512)
+    out_padded, state_padded, _ = _run_bound(live_seqs=1, live_tokens=512)
     assert torch.equal(out_padded[:320], out_clean[:320])
     assert torch.isnan(out_padded[320:]).all()
     assert torch.equal(state_padded, state_clean)
 
     # Zero and negative live counts must be clean no-ops preserving all state and output.
     for bad_seqs, bad_tokens in ((0, 0), (-1, -5)):
-        out_noop, state_noop = _run_bound(live_seqs=bad_seqs, live_tokens=bad_tokens)
+        out_noop, state_noop, _ = _run_bound(live_seqs=bad_seqs, live_tokens=bad_tokens)
         assert torch.equal(state_noop, state_template)
         assert torch.isnan(out_noop).all()
 
@@ -646,8 +650,78 @@ def test_chunk_parallel_clamps_device_counts_to_bound_capacities_on_cuda():
     )
     gdn_prefill.run(binding_oob_seq)
     torch.cuda.synchronize()
+    assert int(binding_oob_seq.parallel.accepted_seqs.item()) == 1
     assert torch.all(state_oob_seq[3] == 99.0)
     assert torch.all(state_oob_seq[5] == -88.0)
     assert torch.equal(out_oob_seq[:320], out_clean[:320])
     assert torch.isnan(out_oob_seq[320:]).all()
     assert torch.equal(state_oob_seq, state_clean)
+
+    # A malformed middle interval [320, 128) must stop the accepted prefix before a later empty [128, 128) sequence,
+    # leaving that trailing empty sequence's final-state slot sentinel untouched.
+    state_bad_mid = state_template.clone()
+    state_bad_mid[5].fill_(-77.5)
+    out_bad_mid = torch.full_like(inp["output"], float("nan"))
+    binding_bad_mid = gdn_prefill.bind(
+        plan,
+        scratch=scratch,
+        q=inp["q"],
+        k=inp["k"],
+        v=inp["v"],
+        a=inp["raw_g"],
+        b=inp["raw_beta"],
+        A_log=inp["A_log"],
+        dt_bias=inp["dt_bias"],
+        recurrent_state=state_bad_mid,
+        cu_seqlens=torch.tensor([0, 320, 128, 128], dtype=torch.int32, device="cuda:0"),
+        initial_state_indices=torch.tensor(
+            [1, 2, 2], dtype=torch.int32, device="cuda:0"
+        ),
+        final_state_indices=torch.tensor([1, 3, 5], dtype=torch.int32, device="cuda:0"),
+        checkpoint_state_indices=torch.tensor(
+            [4, 0, 0], dtype=torch.int32, device="cuda:0"
+        ),
+        checkpoint_offsets=torch.tensor([32, 0, 0], dtype=torch.int32, device="cuda:0"),
+        num_seqs=torch.tensor([3], dtype=torch.int32, device="cuda:0"),
+        num_tokens=torch.tensor([320], dtype=torch.int32, device="cuda:0"),
+        output=out_bad_mid,
+    )
+    gdn_prefill.run(binding_bad_mid)
+    torch.cuda.synchronize()
+    assert int(binding_bad_mid.parallel.accepted_seqs.item()) == 1
+    assert torch.all(state_bad_mid[3] == 99.0)
+    assert torch.all(state_bad_mid[5] == -77.5)
+    assert torch.equal(out_bad_mid[:320], out_clean[:320])
+    assert torch.isnan(out_bad_mid[320:]).all()
+
+    # Control: an empty sequence INSIDE the accepted prefix [0, 320, 320] still copies its initial state into its final slot.
+    state_empty_ok = state_template.clone()
+    out_empty_ok = torch.full_like(inp["output"], float("nan"))
+    binding_empty_ok = gdn_prefill.bind(
+        plan,
+        scratch=scratch,
+        q=inp["q"],
+        k=inp["k"],
+        v=inp["v"],
+        a=inp["raw_g"],
+        b=inp["raw_beta"],
+        A_log=inp["A_log"],
+        dt_bias=inp["dt_bias"],
+        recurrent_state=state_empty_ok,
+        cu_seqlens=torch.tensor([0, 320, 320], dtype=torch.int32, device="cuda:0"),
+        initial_state_indices=init_backing,
+        final_state_indices=final_backing,
+        checkpoint_state_indices=torch.tensor(
+            [4, 0], dtype=torch.int32, device="cuda:0"
+        ),
+        checkpoint_offsets=torch.tensor([32, 0], dtype=torch.int32, device="cuda:0"),
+        num_seqs=torch.tensor([2], dtype=torch.int32, device="cuda:0"),
+        num_tokens=torch.tensor([320], dtype=torch.int32, device="cuda:0"),
+        output=out_empty_ok,
+    )
+    gdn_prefill.run(binding_empty_ok)
+    torch.cuda.synchronize()
+    assert int(binding_empty_ok.parallel.accepted_seqs.item()) == 2
+    assert torch.equal(state_empty_ok[3], state_template[2])
+    assert torch.equal(out_empty_ok[:320], out_clean[:320])
+    assert torch.isnan(out_empty_ok[320:]).all()

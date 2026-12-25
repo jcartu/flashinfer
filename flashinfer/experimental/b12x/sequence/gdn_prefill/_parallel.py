@@ -36,6 +36,7 @@ class ParallelBinding:
     local_state: Binding
     output: Binding
     seq_segments: torch.Tensor
+    accepted_seqs: torch.Tensor
     pool: torch.Tensor
     packed_transfer: torch.Tensor
     transfer_flags: torch.Tensor
@@ -69,6 +70,7 @@ def materialize(plan: _Layout, *, segment_tokens: int) -> _Layout:
         ("packed_transfer", (segments, caps.heads, 128, 128), torch.bfloat16),
         ("transfer_flags", (segments, caps.heads), torch.int32),
         ("seq_segments", (caps.max_seqs + 1,), torch.int32),
+        ("accepted_seqs", (1,), torch.int32),
         ("cu_seqlens", (segments + 1,), torch.int32),
         ("zero_indices", (segments,), torch.int32),
         ("identity_indices", (segments,), torch.int32),
@@ -153,6 +155,7 @@ def bind(binding: Binding) -> ParallelBinding:
         local,
         output,
         views["seq_segments"],
+        views["accepted_seqs"],
         views["pool"],
         views["packed_transfer"],
         views["transfer_flags"],
@@ -171,7 +174,6 @@ def compile_binding(binding: Binding) -> tuple:
     assert parallel is not None
     with torch.cuda.device(binding.output.device):
         return (
-            _compile_prologue(binding)[1],
             _compile_prologue(parallel.output)[1],
             _compile_prepare(parallel.output)[1],
             _compile_recurrence(parallel.transfer, 2)[1],
@@ -189,9 +191,8 @@ def run(binding: Binding, *, programs: tuple, scale: float, eps: float) -> None:
     parallel = binding.parallel
     if parallel is None:
         raise TypeError("parallel prefill requires a segment binding")
-    prologue, segment_prologue, prepare, transfer, local, output, auxiliary = programs
+    segment_prologue, prepare, transfer, local, output, auxiliary = programs
     with torch.cuda.device(binding.output.device):
-        prologue(binding)
         auxiliary.partition(binding)
         segment_prologue(parallel.output)
         prepare(parallel.output, scale, 0.0, eps, 0)

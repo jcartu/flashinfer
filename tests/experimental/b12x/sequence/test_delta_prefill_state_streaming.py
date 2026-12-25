@@ -142,10 +142,10 @@ def test_delta_prefill_streaming_state_ast_and_compile_spec():
     ]
     assert spec_version_dicts == [
         {
-            "partition": 4,
+            "partition": 5,
             "pack_transfer": 3,
             "boundaries": 5,
-            "commit": 4,
+            "commit": 5,
         }
     ]
     bound_specs = [
