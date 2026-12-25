@@ -36,7 +36,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 
 from b12x._lib.compile_plan import attach_programs
 from b12x._lib.compiler import KernelCompileSpec, compile as b12x_compile, run_compiled
-from b12x._lib.gating import is_b12x
+from b12x._lib.gating import default_is_supported
 from b12x._lib.intrinsics.conversion import (
     cvt_f32x4_to_e4m3x4,
     f16x2_to_f32x2,
@@ -564,9 +564,12 @@ class FusedRmsNormMxfp8Kernel:
             for it in cutlass.range_constexpr(self.iters):
                 col0 = Int32(it * _ELEMS_PER_ITER) + tid * Int32(4)
                 if col0 < Int32(self.k):
-                    xw0, xw1 = ld_global_nc_v2_u32(
-                        get_ptr_as_int64(x, row_elem_base + Int64(col0))
-                    )
+                    x_ptr = get_ptr_as_int64(x, row_elem_base + Int64(col0))
+                    # A PDL producer can write x while this grid is resident.
+                    if cutlass.const_expr(self.use_pdl):
+                        xw0, xw1 = ld_global_v2_u32(x_ptr)
+                    else:
+                        xw0, xw1 = ld_global_nc_v2_u32(x_ptr)
                     h0, h1, h2, h3 = _unpack_act4(xw0, xw1, self.is_act_bf16)
                     if cutlass.const_expr(self.fuse_residual):
                         # Coherent global load (not .nc) because residual may alias residual_out in-place.
@@ -1035,9 +1038,14 @@ def _forbid_cold_compile_during_capture(ordinal: int, target: str) -> None:
                 )
 
 
-def is_supported(device: torch.device | int | str | None = None) -> bool:
-    """Return True when ``device`` is a consumer Blackwell (SM120/SM121) GPU."""
-    return is_b12x(device)
+def is_supported(device: torch.device | str | int | None = None) -> bool:
+    """Return True for consumer Blackwell (SM120/SM121) with a supported CUTLASS DSL."""
+    if isinstance(device, bool):
+        raise ValueError(
+            f"device must be torch.device, str, int, or None, got {device!r}"
+        )
+    dev = torch.device("cuda", device) if type(device) is int else device
+    return bool(default_is_supported(device=dev))
 
 
 @program_cache

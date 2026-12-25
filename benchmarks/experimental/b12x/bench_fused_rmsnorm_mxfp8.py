@@ -285,6 +285,7 @@ def main() -> None:
                     .mean()
                     .item()
                 )
+                # At M=1, K=2048 (64 blocks), a single BF16-seam rounding boundary flip gives 63/64 = 0.9844.
                 if not (math.isfinite(cos) and cos >= 0.9995 and sf_m >= 0.95):
                     raise AssertionError(
                         f"parity gate failed for {label} M={m} K={k}: "
@@ -325,6 +326,7 @@ def main() -> None:
                     g_base.reset()
                     g_fused.reset()
 
+            # Count weight once as DRAM traffic; pass 2 rereads it per CTA from cache.
             bytes_io = float(
                 m * k * (2 + 2 + 2 + 1)
                 + k * 2

@@ -8,9 +8,15 @@ import math
 from pathlib import Path
 import struct
 
+import cuda.bindings.driver as cuda
+import cutlass
+import cutlass.cute as cute
 import pytest
 import torch
+from cutlass._mlir.dialects import nvvm
+from cutlass.cute.runtime import from_dlpack
 
+from b12x._lib.utils.device import current_cuda_stream
 from b12x.quantization.mxfp8._fused_rmsnorm_mxfp8 import (
     FUSED_RMSNORM_MXFP8_BLOCK_SIZE,
     FUSED_RMSNORM_MXFP8_MAX_K,
@@ -296,6 +302,31 @@ def test_ue8m0_exact_subnormal_and_swizzle_contracts_cpu() -> None:
     assert int((sw[0, 0, 0, :5, 0, 2:] == _UE8M0_ONE).all().item()) == 1
     assert int((sw[0, 0, 0, 5:, 0, :] == _UE8M0_ONE).all().item()) == 1
     assert int((sw[0, 0, 0, :, 1:, :] == _UE8M0_ONE).all().item()) == 1
+
+
+def test_ast_pdl_x_load_is_coherent_cpu() -> None:
+    tree = ast.parse(inspect.getsource(FusedRmsNormMxfp8Kernel))
+    (dispatch,) = (
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If)
+        and ast.unparse(node.test) == "cutlass.const_expr(self.use_pdl)"
+        and node.orelse
+    )
+    for branch, expected in (
+        (dispatch.body, "ld_global_v2_u32"),
+        (dispatch.orelse, "ld_global_nc_v2_u32"),
+    ):
+        loads = [
+            call.func.id
+            for stmt in branch
+            for call in ast.walk(stmt)
+            if isinstance(call, ast.Call)
+            and isinstance(call.func, ast.Name)
+            and call.args
+            and ast.unparse(call.args[0]) == "x_ptr"
+        ]
+        assert loads == [expected]
 
 
 def test_ast_pdl_smem_bounds_and_aliasing_cpu() -> None:
@@ -951,18 +982,68 @@ def test_gpu_pdl_and_sub_capacity_cuda_graph_5_replays() -> None:
         graph.reset()
 
 
-def test_fp64_inv_rms_precision_edge_cases_cuda() -> None:
-    """Regression tests for exact FP64 inv_rms division and single-rounding normalization."""
+@cute.kernel
+def _delayed_x_copy(src: cute.Tensor, x: cute.Tensor):
+    # Release before the stores so a consumer missing its wait can read poison.
+    cute.arch.griddepcontrol_launch_dependents()
+    for _ in cutlass.range_constexpr(4):
+        nvvm.nanosleep(cutlass.Int32(250_000).ir_value())
+    row = cute.arch.block_idx()[0]
+    col = cute.arch.thread_idx()[0]
+    x[row, col] = src[row, col]
+
+
+@cute.jit
+def _produce_x(src: cute.Tensor, x: cute.Tensor, stream: cuda.CUstream):
+    _delayed_x_copy(src, x).launch(
+        grid=(src.shape[0], 1, 1), block=(src.shape[1], 1, 1), stream=stream
+    )
+
+
+@torch.inference_mode()
+def test_gpu_pdl_producer_consumer_cuda_graph() -> None:
+    device = _require_sm120()
+    src = torch.ones((16, 256), dtype=torch.bfloat16, device=device)
+    x = torch.empty_like(src)
+    weight = torch.ones(256, dtype=src.dtype, device=device)
+    args = from_dlpack(src), from_dlpack(x)
+    produce = cute.compile(_produce_x, *args, current_cuda_stream())
+    produce(*args, current_cuda_stream())
+    out = fused_rmsnorm_mxfp8(x, weight, eps=0.0, use_pdl=True)
+
+    graph = torch.cuda.CUDAGraph()
+    try:
+        with torch.cuda.graph(graph):
+            produce(*args, current_cuda_stream())
+            fused_rmsnorm_mxfp8(x, weight, eps=0.0, outputs=out, use_pdl=True)
+
+        # Move the active blocks each replay, keeping RMS exactly 0.5.
+        for start in (0, 96, 192):
+            src.zero_()
+            src[:, start : start + 64].fill_(1.0)
+            x.fill_(float("nan"))
+            graph.replay()
+            ref = fused_rmsnorm_mxfp8_reference(src, weight, eps=0.0)
+            assert torch.equal(
+                out.q_out.cpu().view(torch.uint8), ref.q_out.view(torch.uint8)
+            )
+            assert torch.equal(out.scale_out.cpu(), ref.scale_out)
+    finally:
+        graph.reset()
+
+
+@pytest.mark.parametrize("fp64_norm", [False, True])
+def test_inv_rms_non_power_of_two_k_cuda(fp64_norm: bool) -> None:
     device = _require_sm120()
 
-    # 1. Non-power-of-two K=2624 normal-path exactness (prevents 1/K FP32 rounding
-    # from pushing normalized 1.0 -> 1.0 + 1 ULP and doubling every block scale).
+    # 2624 * 175**2 is exact in FP32. Division by K gives 30625 and eps
+    # rounds away. One ULP above 1.0 after normalization doubles every scale.
     x1 = torch.full((1, 2624), 175.0, dtype=torch.bfloat16, device=device)
     w1 = torch.empty((2624,), dtype=torch.float32, device=device)
     w1[0::2] = 448.0
     w1[1::2] = 3.0 * (2.0**-11)
     out1 = fused_rmsnorm_mxfp8(
-        x1, w1, eps=1e-6, scale_layout="linear", emit_normed=True, fp64_norm=True
+        x1, w1, eps=1e-6, scale_layout="linear", emit_normed=True, fp64_norm=fp64_norm
     )
     torch.cuda.synchronize(device)
     ref1 = fused_rmsnorm_mxfp8_reference(
@@ -975,7 +1056,12 @@ def test_fp64_inv_rms_precision_edge_cases_cuda() -> None:
     assert out1.normed_out is not None and ref1.normed_out is not None
     assert torch.equal(out1.normed_out.cpu(), ref1.normed_out)
 
-    # 2. Extreme-magnitude row (3*2^100, 4*2^100) with tiny entry (5*2^-53) and huge
+
+def test_fp64_inv_rms_precision_edge_cases_cuda() -> None:
+    """Regression tests for exact FP64 inv_rms division and single-rounding normalization."""
+    device = _require_sm120()
+
+    # Extreme-magnitude row (3*2^100, 4*2^100) with tiny entry (5*2^-53) and huge
     # weight (2^127): exact FP64 inv_rms rounds element 32 cleanly to 0 before weighting.
     x2 = torch.zeros((1, 64), dtype=torch.bfloat16, device=device)
     x2[0, 0] = 3.0 * (2.0**100)
@@ -997,7 +1083,7 @@ def test_fp64_inv_rms_precision_edge_cases_cuda() -> None:
     assert out2.normed_out is not None and ref2.normed_out is not None
     assert torch.equal(out2.normed_out.cpu(), ref2.normed_out)
 
-    # 3 & 4. FP64 row reduction precision (normal & 2^100-scaled): three 2^-12 terms
+    # FP64 row reduction precision (normal & 2^100-scaled): three 2^-12 terms
     # next to 1.0 must not be swallowed in sum-of-squares reduction (would otherwise
     # push weighted element 0 to +inf / scale 254 instead of finite / scale 247).
     for scale_pow in (1.0, 2.0**100):
@@ -1123,7 +1209,8 @@ def test_gpu_prepared_run_direct_dispatch_and_frozen_cache(
 def test_cpu_rejects_unaligned_weight_view(dtype: torch.dtype, offset: int) -> None:
     import b12x.quantization.mxfp8._fused_rmsnorm_mxfp8 as mod
 
-    w = torch.ones(64 + offset, dtype=dtype, device="cpu")[offset:]
+    buf = torch.zeros(64 // 4 + 1, dtype=torch.int64, device="cpu").view(dtype)
+    w = buf[offset : offset + 64]
     assert w.data_ptr() % 8 == 2 * offset
     with pytest.raises(ValueError, match="weight must be 8-byte aligned"):
         mod._require_tensor(w, "weight", (dtype,), w.device, min_align=8)
@@ -1137,7 +1224,8 @@ def test_cpu_accepts_four_byte_aligned_fp32_weight_view() -> None:
     import b12x.quantization.mxfp8._fused_rmsnorm_mxfp8 as mod
 
     x = torch.zeros((2, 64), dtype=torch.bfloat16, device="cpu")
-    w = torch.ones(65, dtype=torch.float32, device="cpu")[1:]
+    buf = torch.zeros(64 // 2 + 1, dtype=torch.int64, device="cpu").view(torch.float32)
+    w = buf[1:65]
     assert w.data_ptr() % 8 == 4
     mod._require_tensor(w, "weight", (torch.float32,), w.device, min_align=4)
     mod._pointer(w, align=4)
