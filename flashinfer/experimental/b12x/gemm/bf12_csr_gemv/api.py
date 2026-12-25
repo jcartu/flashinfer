@@ -5,7 +5,6 @@ from __future__ import annotations
 from contextlib import nullcontext
 
 import torch
-from torch._subclasses.fake_tensor import is_fake
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 
 from ..._lib.gating import default_is_supported
@@ -14,7 +13,6 @@ from ...preparation.types import require_prepared
 from . import META
 from ._kernel import (
     MAX_SINGLE_LAUNCH_M,
-    _check_autograd_contract,
     _validate_gemv_inputs_with_stream,
     compile_bf12_csr_gemv,
     normalize_output_dtype,
@@ -89,9 +87,6 @@ def mm(
         raise ValueError(
             f"plan is for component {plan.component_id!r}, expected 'gemm.bf12_csr_gemv'"
         )
-    _check_autograd_contract(x, out)
-    if not torch.compiler.is_compiling() and x.device.type != "meta" and not is_fake(x):
-        weight._validate_structure()
     normalized_dtype = (
         None if output_dtype is None else normalize_output_dtype(output_dtype)[1]
     )
@@ -206,22 +201,7 @@ def bf12_csr_gemv(
         device=x.device,
     )
     lut0, lut1, lut2, lut3 = weight.lut_u32
-    run_unchecked = getattr(launcher, "_run_unchecked", None)
-    if run_unchecked is not None:
-        return run_unchecked(
-            x,
-            weight.packed_dense,
-            weight.csr_row_ptr,
-            weight.csr_col_val,
-            out,
-            lut0,
-            lut1,
-            lut2,
-            lut3,
-            _stream_int=stream_int,
-            bump_version=caller_owned_out,
-        )
-    result = launcher(
+    return launcher._run_unchecked(
         x,
         weight.packed_dense,
         weight.csr_row_ptr,
@@ -231,11 +211,9 @@ def bf12_csr_gemv(
         lut1,
         lut2,
         lut3,
-        cuda_stream=stream_int,
+        _stream_int=stream_int,
+        bump_version=caller_owned_out,
     )
-    if caller_owned_out:
-        torch.autograd.graph.increment_version(out)
-    return result
 
 
 def is_supported(device=None) -> bool:

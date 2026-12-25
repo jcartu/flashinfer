@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
 import operator
+import sys
 import threading
 import weakref
 
@@ -393,6 +394,242 @@ def _extract_cuda_stream_handle(
         ) from exc
 
 
+_PRIMARY_CTX_CACHE: dict[int, int] = {}
+_PRIMARY_CTX_LOCK = threading.Lock()
+
+
+def _get_primary_ctx_handle(drv: object, ordinal: int) -> int | None:
+    """Return the retained primary CUcontext handle for ``ordinal`` once per ordinal.
+
+    Each ordinal retains the device primary context at most once for the lifetime
+    of the process (bounded per ordinal, never accumulating per call) so steady-state
+    stream verification runs on a lock-free cached handle comparison.
+    """
+    real_drv = sys.modules.get("cuda.bindings.driver")
+    if real_drv is None or drv is not real_drv:
+        return None
+    cached = _PRIMARY_CTX_CACHE.get(ordinal)
+    if cached is not None:
+        return cached
+    with _PRIMARY_CTX_LOCK:
+        cached = _PRIMARY_CTX_CACHE.get(ordinal)
+        if cached is not None:
+            return cached
+        cu_dev_get = getattr(drv, "cuDeviceGet", None)
+        cu_primary_retain = getattr(drv, "cuDevicePrimaryCtxRetain", None)
+        if cu_dev_get is None or cu_primary_retain is None:
+            return None
+        err, cu_dev = cu_dev_get(ordinal)
+        if err != drv.CUresult.CUDA_SUCCESS:
+            return None
+        err, primary_ctx = cu_primary_retain(cu_dev)
+        if err != drv.CUresult.CUDA_SUCCESS:
+            return None
+        ctx_int = int(primary_ctx)
+        if ctx_int == 0:
+            return None
+        _PRIMARY_CTX_CACHE[ordinal] = ctx_int
+        return ctx_int
+
+
+def _reject_mismatched_stream_context(
+    stream_ctx_int: int,
+    ordinal: int,
+    cuda_stream: object,
+    primary_ctx: int | None,
+) -> None:
+    """Fail closed without mutating caller CUDA context TLS."""
+    if primary_ctx is None:
+        raise ValueError(
+            f"invalid or unverifiable cuda_stream handle {cuda_stream!r}: "
+            f"unable to verify primary CUDA context on cuda:{ordinal}"
+        )
+    with _PRIMARY_CTX_LOCK:
+        for known_ordinal, known_ctx in _PRIMARY_CTX_CACHE.items():
+            if known_ctx == stream_ctx_int and known_ordinal != ordinal:
+                raise ValueError(
+                    f"cuda_stream belongs to cuda:{known_ordinal}, expected cuda:{ordinal}"
+                )
+    raise ValueError(
+        f"cuda_stream belongs to a foreign or non-primary CUDA context; "
+        f"expected cuda:{ordinal} primary context"
+    )
+
+
+def _verify_caller_context(
+    drv: object,
+    ordinal: int,
+    cuda_stream: object,
+    primary_ctx: int,
+    *,
+    green_ctx: object | None = None,
+) -> None:
+    """Verify the calling thread's current context is compatible without mutating TLS."""
+    if not hasattr(drv, "cuCtxGetCurrent"):
+        raise RuntimeError(
+            "cuda.bindings.driver.cuCtxGetCurrent is required to verify "
+            "CUDA stream context ownership"
+        )
+    success = drv.CUresult.CUDA_SUCCESS
+    cur_err, cur_ctx = drv.cuCtxGetCurrent()
+    if cur_err != success:
+        raise ValueError(
+            f"invalid or unverifiable cuda_stream handle {cuda_stream!r}: {cur_err}"
+        )
+    cur_int = 0 if cur_ctx is None else int(cur_ctx)
+    if cur_int == 0 or cur_int == primary_ctx:
+        return
+    if green_ctx is not None and int(green_ctx) != 0:
+        cu_ctx_from_green = getattr(drv, "cuCtxFromGreenCtx", None)
+        if cu_ctx_from_green is not None:
+            try:
+                err_g, ctx_g = cu_ctx_from_green(green_ctx)
+            except (AttributeError, RuntimeError):
+                err_g, ctx_g = None, None
+            if err_g == success and ctx_g is not None and int(ctx_g) == cur_int:
+                return
+    cu_ctx_get_dev = getattr(drv, "cuCtxGetDevice", None)
+    if cu_ctx_get_dev is not None:
+        dev_err, cur_dev = cu_ctx_get_dev()
+        if dev_err == success:
+            cur_ord = int(cur_dev)
+            if cur_ord != ordinal and 0 <= cur_ord <= 127:
+                cur_primary = _get_primary_ctx_handle(drv, cur_ord)
+                if cur_primary is not None and cur_int == cur_primary:
+                    return
+    _reject_mismatched_stream_context(cur_int, ordinal, cuda_stream, primary_ctx)
+
+
+def _verify_default_stream_context(
+    drv: object,
+    ordinal: int,
+    cuda_stream: object,
+) -> None:
+    """Verify the calling thread's current context for default stream 0 non-mutatingly."""
+    primary_ctx = _get_primary_ctx_handle(drv, ordinal)
+    if primary_ctx is None:
+        raise ValueError(
+            f"invalid or unverifiable cuda_stream handle {cuda_stream!r}: "
+            f"unable to verify primary CUDA context on cuda:{ordinal}"
+        )
+    _verify_caller_context(drv, ordinal, cuda_stream, primary_ctx)
+
+
+def _verify_stream_ownership(
+    drv: object,
+    cu_stream: object,
+    ordinal: int,
+    cuda_stream: object,
+) -> None:
+    """Verify ``cu_stream`` belongs to ``ordinal``'s primary or green context.
+
+    Uses strictly non-mutating, capture-safe CUDA 12.0+ driver queries and never
+    pushes or pops CUDA contexts on the calling thread.
+    """
+    success = drv.CUresult.CUDA_SUCCESS
+    not_supported = getattr(drv.CUresult, "CUDA_ERROR_NOT_SUPPORTED", None)
+    primary_ctx = _get_primary_ctx_handle(drv, ordinal)
+    if primary_ctx is None:
+        raise ValueError(
+            f"invalid or unverifiable cuda_stream handle {cuda_stream!r}: "
+            f"unable to verify primary CUDA context on cuda:{ordinal}"
+        )
+
+    # Preferred non-mutating CUDA 12.5+ / 13.x path: cuStreamGetCtx_v2 returns
+    # the owning device's primary context in ctx_v2 for green-context streams
+    # (and the regular context for normal streams) without touching thread TLS.
+    cu_stream_get_ctx_v2 = getattr(drv, "cuStreamGetCtx_v2", None)
+    if cu_stream_get_ctx_v2 is not None:
+        try:
+            err_v2, ctx_v2, green_ctx = cu_stream_get_ctx_v2(cu_stream)
+        except (AttributeError, RuntimeError):
+            err_v2, ctx_v2, green_ctx = None, None, None
+        if err_v2 == success:
+            if ctx_v2 is None or int(ctx_v2) == 0:
+                raise ValueError(
+                    f"invalid or unverifiable cuda_stream handle {cuda_stream!r}: {err_v2}"
+                )
+            ctx_v2_int = int(ctx_v2)
+            if ctx_v2_int == primary_ctx:
+                _verify_caller_context(
+                    drv, ordinal, cuda_stream, primary_ctx, green_ctx=green_ctx
+                )
+                return
+            _reject_mismatched_stream_context(
+                ctx_v2_int, ordinal, cuda_stream, primary_ctx
+            )
+        if err_v2 is not None and (not_supported is None or err_v2 != not_supported):
+            raise ValueError(
+                f"invalid or unverifiable cuda_stream handle {cuda_stream!r}: {err_v2}"
+            )
+
+    # CUDA 12.0-12.4 fallback via cuStreamGetCtx.
+    if not hasattr(drv, "cuStreamGetCtx"):
+        raise RuntimeError(
+            "cuda.bindings.driver.cuStreamGetCtx is required to verify "
+            "non-default CUDA stream device ownership"
+        )
+    err, stream_ctx = drv.cuStreamGetCtx(cu_stream)
+    if err == success:
+        if stream_ctx is None or int(stream_ctx) == 0:
+            raise ValueError(
+                f"invalid or unverifiable cuda_stream handle {cuda_stream!r}: {err}"
+            )
+        stream_ctx_int = int(stream_ctx)
+        if stream_ctx_int == primary_ctx:
+            _verify_caller_context(drv, ordinal, cuda_stream, primary_ctx)
+            return
+        _reject_mismatched_stream_context(
+            stream_ctx_int, ordinal, cuda_stream, primary_ctx
+        )
+
+    # CUDA 12.4 green-context fallback when cuStreamGetCtx_v2 is unavailable:
+    # verify non-mutatingly only when the green context is already current on
+    # the calling thread; never push a green context across threads.
+    if not_supported is not None and err == not_supported:
+        cu_stream_get_green_ctx = getattr(drv, "cuStreamGetGreenCtx", None)
+        cu_ctx_from_green = getattr(drv, "cuCtxFromGreenCtx", None)
+        if cu_stream_get_green_ctx is not None and cu_ctx_from_green is not None:
+            try:
+                err_gc, green_ctx = cu_stream_get_green_ctx(cu_stream)
+            except (AttributeError, RuntimeError):
+                err_gc, green_ctx = None, None
+            if err_gc == success and green_ctx is not None and int(green_ctx) != 0:
+                try:
+                    err_g, ctx_g = cu_ctx_from_green(green_ctx)
+                except (AttributeError, RuntimeError):
+                    err_g, ctx_g = None, None
+                if err_g == success and ctx_g is not None and int(ctx_g) != 0:
+                    if hasattr(drv, "cuCtxGetCurrent") and hasattr(
+                        drv, "cuCtxGetDevice"
+                    ):
+                        cur_err, cur_ctx = drv.cuCtxGetCurrent()
+                        if (
+                            cur_err == success
+                            and cur_ctx is not None
+                            and int(cur_ctx) == int(ctx_g)
+                        ):
+                            dev_err, cu_dev = drv.cuCtxGetDevice()
+                            if dev_err != success:
+                                raise ValueError(
+                                    f"invalid or unverifiable cuda_stream handle "
+                                    f"{cuda_stream!r}: {dev_err}"
+                                )
+                            if int(cu_dev) != ordinal:
+                                raise ValueError(
+                                    f"cuda_stream belongs to cuda:{int(cu_dev)}, "
+                                    f"expected cuda:{ordinal}"
+                                )
+                            return
+                    raise ValueError(
+                        f"invalid or unverifiable cuda_stream handle {cuda_stream!r}: "
+                        "cannot verify non-current green context without cuStreamGetCtx_v2"
+                    )
+    raise ValueError(
+        f"invalid or unverifiable cuda_stream handle {cuda_stream!r}: {err}"
+    )
+
+
 def _normalize_and_validate_cuda_stream(
     cuda_stream: object,
     ordinal: int,
@@ -426,30 +663,20 @@ def _normalize_and_validate_cuda_stream(
             "special CUDA stream handles 1 and 2 are not supported; "
             "pass None, 0, or a concrete CUDA stream"
         )
-    if raw_int != 0 and torch.cuda.is_initialized():
+    if torch.cuda.is_initialized():
         drv = cuda_driver
         if drv is None:
             try:
                 import cuda.bindings.driver as drv
             except ImportError as exc:
                 raise RuntimeError(
-                    "cuda.bindings.driver is required to verify non-default "
+                    "cuda.bindings.driver is required to verify "
                     "CUDA stream device ownership"
                 ) from exc
-        if not hasattr(drv, "cuStreamGetDevice"):
-            raise RuntimeError(
-                "cuda.bindings.driver.cuStreamGetDevice is required to verify "
-                "non-default CUDA stream device ownership"
-            )
-        err, cu_dev = drv.cuStreamGetDevice(drv.CUstream(raw_int))
-        if err != drv.CUresult.CUDA_SUCCESS:
-            raise ValueError(
-                f"invalid or unverifiable cuda_stream handle {cuda_stream!r}: {err}"
-            )
-        if int(cu_dev) != ordinal:
-            raise ValueError(
-                f"cuda_stream belongs to cuda:{int(cu_dev)}, expected cuda:{ordinal}"
-            )
+        if raw_int == 0:
+            _verify_default_stream_context(drv, ordinal, cuda_stream)
+        else:
+            _verify_stream_ownership(drv, drv.CUstream(raw_int), ordinal, cuda_stream)
     return raw_int
 
 
@@ -597,27 +824,97 @@ def _ensure_csr_validated_raw(
     device = packed_dense.device
     if _is_csr_cached_valid(packed_dense, csr_row_ptr, csr_col_val, n, k):
         if device.type == "cuda" and _stream_int is None:
-            with torch.cuda.device(device):
-                _resolve_validated_stream_int(device, cuda_stream)
+            _resolve_validated_stream_int(device, cuda_stream)
         return
+    if _stream_int is not None:
+        stream_ctx = (
+            _stream_context_from_int(device, _stream_int)
+            if _explicit_stream
+            else nullcontext()
+        )
+    else:
+        stream_ctx = _validation_stream_context(device, cuda_stream)
     dev_ctx = torch.cuda.device(device) if device.type == "cuda" else nullcontext()
-    with dev_ctx:
-        if _stream_int is not None:
-            stream_ctx = (
-                _stream_context_from_int(device, _stream_int)
-                if _explicit_stream
-                else nullcontext()
+    with dev_ctx, stream_ctx:
+        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "unvalidated or mutated BF12 + CSR weight cannot be synchronized "
+                "during CUDA graph capture; validate weights before capture"
             )
-        else:
-            stream_ctx = _validation_stream_context(device, cuda_stream)
-        with stream_ctx:
-            if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
-                raise RuntimeError(
-                    "unvalidated or mutated BF12 + CSR weight cannot be synchronized "
-                    "during CUDA graph capture; validate weights before capture"
-                )
-            _validate_csr_contents(packed_dense, csr_row_ptr, csr_col_val, n, k)
+        _validate_csr_contents(packed_dense, csr_row_ptr, csr_col_val, n, k)
     _record_validated_csr(packed_dense, csr_row_ptr, csr_col_val, n, k)
+
+
+def _validate_weight_tensors(
+    packed_dense: object,
+    csr_row_ptr: object,
+    csr_col_val: object,
+    out_features: object,
+    in_features: object,
+) -> tuple[int | torch.SymInt, int | torch.SymInt]:
+    if not isinstance(packed_dense, torch.Tensor):
+        raise TypeError("packed_dense must be a torch.Tensor")
+    if not isinstance(csr_row_ptr, torch.Tensor):
+        raise TypeError("csr_row_ptr must be a torch.Tensor")
+    if not isinstance(csr_col_val, torch.Tensor):
+        raise TypeError("csr_col_val must be a torch.Tensor")
+
+    symbolic_ok = packed_dense.device.type == "meta" or is_fake(packed_dense)
+    if symbolic_ok and (
+        isinstance(out_features, torch.SymInt) or isinstance(in_features, torch.SymInt)
+    ):
+        n, k = _validate_weight_geometry_symbolic(out_features, in_features)
+    else:
+        n, k = validate_weight_geometry(out_features, in_features)
+
+    expected_packed_shape = (n // BF12_TILE_N, k // BF12_CHUNK_K, BF12_CHUNK_BYTES)
+    if packed_dense.dtype != torch.uint8:
+        raise ValueError(
+            f"packed_dense must have dtype uint8, got {packed_dense.dtype}"
+        )
+    if packed_dense.ndim != 3 or any(
+        statically_known_false(actual == expected)
+        for actual, expected in zip(packed_dense.shape, expected_packed_shape)
+    ):
+        raise ValueError(
+            f"packed_dense shape must be {expected_packed_shape}, "
+            f"got {tuple(packed_dense.shape)}"
+        )
+    if not _is_contiguous_symbolic(packed_dense):
+        raise ValueError("packed_dense must be contiguous")
+    if packed_dense.is_neg():
+        raise ValueError("packed_dense must not be a lazy negative view")
+
+    if csr_row_ptr.dtype != torch.int32:
+        raise ValueError(f"csr_row_ptr must have dtype int32, got {csr_row_ptr.dtype}")
+    if csr_row_ptr.ndim != 1 or statically_known_false(csr_row_ptr.shape[0] == n + 1):
+        raise ValueError(
+            f"csr_row_ptr shape must be {(n + 1,)}, got {tuple(csr_row_ptr.shape)}"
+        )
+    if not _is_contiguous_symbolic(csr_row_ptr):
+        raise ValueError("csr_row_ptr must be contiguous")
+    if csr_row_ptr.is_neg():
+        raise ValueError("csr_row_ptr must not be a lazy negative view")
+    if csr_row_ptr.device != packed_dense.device:
+        raise ValueError("csr_row_ptr must reside on the same device as packed_dense")
+
+    if csr_col_val.dtype != torch.uint32:
+        raise ValueError(f"csr_col_val must have dtype uint32, got {csr_col_val.dtype}")
+    if csr_col_val.ndim != 1:
+        raise ValueError(
+            f"csr_col_val must be 1-D, got shape {tuple(csr_col_val.shape)}"
+        )
+    if not _is_contiguous_symbolic(csr_col_val):
+        raise ValueError("csr_col_val must be contiguous")
+    if csr_col_val.is_neg():
+        raise ValueError("csr_col_val must not be a lazy negative view")
+    if csr_col_val.device != packed_dense.device:
+        raise ValueError("csr_col_val must reside on the same device as packed_dense")
+    if statically_known_true(csr_col_val.shape[0] > _MAX_INT32):
+        raise ValueError(
+            f"csr_col_val length exceeds int32 row_ptr capacity: {csr_col_val.shape[0]}"
+        )
+    return n, k
 
 
 @dataclass(frozen=True)
@@ -646,84 +943,13 @@ class BF12CSRWeight:
     in_features: int
 
     def _validate_structure(self) -> tuple[int | torch.SymInt, int | torch.SymInt]:
-        if not isinstance(self.packed_dense, torch.Tensor):
-            raise TypeError("packed_dense must be a torch.Tensor")
-        if not isinstance(self.csr_row_ptr, torch.Tensor):
-            raise TypeError("csr_row_ptr must be a torch.Tensor")
-        if not isinstance(self.csr_col_val, torch.Tensor):
-            raise TypeError("csr_col_val must be a torch.Tensor")
-
-        symbolic_ok = self.packed_dense.device.type == "meta" or is_fake(
-            self.packed_dense
+        return _validate_weight_tensors(
+            self.packed_dense,
+            self.csr_row_ptr,
+            self.csr_col_val,
+            self.out_features,
+            self.in_features,
         )
-        if symbolic_ok and (
-            isinstance(self.out_features, torch.SymInt)
-            or isinstance(self.in_features, torch.SymInt)
-        ):
-            n, k = _validate_weight_geometry_symbolic(
-                self.out_features, self.in_features
-            )
-        else:
-            n, k = validate_weight_geometry(self.out_features, self.in_features)
-
-        expected_packed_shape = (n // BF12_TILE_N, k // BF12_CHUNK_K, BF12_CHUNK_BYTES)
-        if self.packed_dense.dtype != torch.uint8:
-            raise ValueError(
-                f"packed_dense must have dtype uint8, got {self.packed_dense.dtype}"
-            )
-        if self.packed_dense.ndim != 3 or any(
-            statically_known_false(actual == expected)
-            for actual, expected in zip(self.packed_dense.shape, expected_packed_shape)
-        ):
-            raise ValueError(
-                f"packed_dense shape must be {expected_packed_shape}, "
-                f"got {tuple(self.packed_dense.shape)}"
-            )
-        if not _is_contiguous_symbolic(self.packed_dense):
-            raise ValueError("packed_dense must be contiguous")
-        if self.packed_dense.is_neg():
-            raise ValueError("packed_dense must not be a lazy negative view")
-
-        if self.csr_row_ptr.dtype != torch.int32:
-            raise ValueError(
-                f"csr_row_ptr must have dtype int32, got {self.csr_row_ptr.dtype}"
-            )
-        if self.csr_row_ptr.ndim != 1 or statically_known_false(
-            self.csr_row_ptr.shape[0] == n + 1
-        ):
-            raise ValueError(
-                f"csr_row_ptr shape must be {(n + 1,)}, got {tuple(self.csr_row_ptr.shape)}"
-            )
-        if not _is_contiguous_symbolic(self.csr_row_ptr):
-            raise ValueError("csr_row_ptr must be contiguous")
-        if self.csr_row_ptr.is_neg():
-            raise ValueError("csr_row_ptr must not be a lazy negative view")
-        if self.csr_row_ptr.device != self.packed_dense.device:
-            raise ValueError(
-                "csr_row_ptr must reside on the same device as packed_dense"
-            )
-
-        if self.csr_col_val.dtype != torch.uint32:
-            raise ValueError(
-                f"csr_col_val must have dtype uint32, got {self.csr_col_val.dtype}"
-            )
-        if self.csr_col_val.ndim != 1:
-            raise ValueError(
-                f"csr_col_val must be 1-D, got shape {tuple(self.csr_col_val.shape)}"
-            )
-        if not _is_contiguous_symbolic(self.csr_col_val):
-            raise ValueError("csr_col_val must be contiguous")
-        if self.csr_col_val.is_neg():
-            raise ValueError("csr_col_val must not be a lazy negative view")
-        if self.csr_col_val.device != self.packed_dense.device:
-            raise ValueError(
-                "csr_col_val must reside on the same device as packed_dense"
-            )
-        if statically_known_true(self.csr_col_val.shape[0] > _MAX_INT32):
-            raise ValueError(
-                f"csr_col_val length exceeds int32 row_ptr capacity: {self.csr_col_val.shape[0]}"
-            )
-        return n, k
 
     def __post_init__(self) -> None:
         n, k = self._validate_structure()
@@ -743,28 +969,25 @@ class BF12CSRWeight:
         n, k = self._validate_structure()
         if self.device.type == "meta" or is_fake(self.packed_dense):
             return self
+        stream_ctx = _validation_stream_context(self.device, cuda_stream)
         dev_ctx = (
             torch.cuda.device(self.device)
             if self.device.type == "cuda"
             else nullcontext()
         )
-        with dev_ctx:
-            with _validation_stream_context(self.device, cuda_stream):
-                if (
-                    self.device.type == "cuda"
-                    and torch.cuda.is_current_stream_capturing()
-                ):
-                    raise RuntimeError(
-                        "BF12CSRWeight CSR validation cannot synchronize during CUDA graph "
-                        "capture; validate weights before capture"
-                    )
-                _validate_csr_contents(
-                    self.packed_dense,
-                    self.csr_row_ptr,
-                    self.csr_col_val,
-                    n,
-                    k,
+        with dev_ctx, stream_ctx:
+            if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "BF12CSRWeight CSR validation cannot synchronize during CUDA graph "
+                    "capture; validate weights before capture"
                 )
+            _validate_csr_contents(
+                self.packed_dense,
+                self.csr_row_ptr,
+                self.csr_col_val,
+                n,
+                k,
+            )
         _record_validated_csr(
             self.packed_dense, self.csr_row_ptr, self.csr_col_val, n, k
         )
@@ -869,6 +1092,17 @@ class BF12CSRWeight:
             resolved_k = in_features
         else:
             resolved_k = _require_exact_int("in_features", in_features)
+        normalized_lut = _normalize_exp_lut(exp_lut)
+        # Validate raw input structure before cloning inference tensors so lazy
+        # negative views, broadcast views, and shape/dtype/device mismatches are
+        # rejected without materializing or copying invalid storage.
+        resolved_n, resolved_k = _validate_weight_tensors(
+            packed_dense,
+            csr_row_ptr,
+            csr_col_val,
+            resolved_n,
+            resolved_k,
+        )
         if not symbolic_ok:
             # Normalize inference tensors to ordinary version-tracked storage so
             # imported weights can hold capture-safe validation certificates while
@@ -884,7 +1118,7 @@ class BF12CSRWeight:
             packed_dense=packed_dense,
             csr_row_ptr=csr_row_ptr,
             csr_col_val=csr_col_val,
-            exp_lut=_normalize_exp_lut(exp_lut),
+            exp_lut=normalized_lut,
             out_features=resolved_n,
             in_features=resolved_k,
         )
@@ -902,6 +1136,11 @@ class BF12CSRWeight:
             if device < 0 or device > 127:
                 raise ValueError(
                     f"device must be a valid CUDA ordinal in [0, 127], got {device}"
+                )
+            if torch.cuda.is_available() and device >= torch.cuda.device_count():
+                raise ValueError(
+                    f"device ordinal {device} out of range for "
+                    f"{torch.cuda.device_count()} CUDA device(s)"
                 )
         elif isinstance(device, str) and (
             device == "cuda" or device.startswith("cuda:")

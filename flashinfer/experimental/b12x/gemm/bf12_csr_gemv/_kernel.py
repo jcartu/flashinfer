@@ -219,7 +219,22 @@ def _check_no_neg_views(
         raise ValueError("out must not be a lazy negative view")
 
 
+_FORWARD_AD_UNMASK_KEYS = torch._C.DispatchKeySet(
+    torch._C.DispatchKey.Autograd
+) | torch._C.DispatchKeySet(torch._C.DispatchKey.ADInplaceOrView)
+
+
 def _has_forward_tangent(tensor: torch.Tensor) -> bool:
+    if torch.compiler.is_compiling():
+        return torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
+    if torch.autograd.forward_ad._current_level < 0:
+        return False
+    inc = torch._C._dispatch_tls_local_include_set()
+    exc = torch._C._dispatch_tls_local_exclude_set()
+    new_exc = exc - _FORWARD_AD_UNMASK_KEYS
+    if new_exc != exc:
+        with torch._C._ForceDispatchKeyGuard(inc, new_exc):
+            return torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
     return torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
 
 
@@ -318,6 +333,7 @@ def _validate_raw_operands(
     expected_max_rows: int | None = None,
     expected_lut_u32: tuple[int, int, int, int] | None = None,
     cuda_stream: object | None = None,
+    check_autograd: bool = True,
 ) -> tuple[tuple[int, int, int, int], int]:
     if not isinstance(x, torch.Tensor):
         raise TypeError("x must be a torch.Tensor")
@@ -419,11 +435,11 @@ def _validate_raw_operands(
             ),
         )
 
-    _check_autograd_contract(x, out)
-    with torch.cuda.device(expected_device):
-        stream_int = _resolve_validated_stream_int(
-            expected_device, cuda_stream, cuda_driver=cuda
-        )
+    if check_autograd:
+        _check_autograd_contract(x, out)
+    stream_int = _resolve_validated_stream_int(
+        expected_device, cuda_stream, cuda_driver=cuda
+    )
     _ensure_csr_validated_raw(
         packed_dense,
         csr_row_ptr,
@@ -539,10 +555,7 @@ def _validate_gemv_inputs_with_stream(
         dtype_name, resolved_dtype = normalize_output_dtype(output_dtype)
         _check_autograd_contract(x)
 
-    with torch.cuda.device(x.device):
-        stream_int = _resolve_validated_stream_int(
-            x.device, cuda_stream, cuda_driver=cuda
-        )
+    stream_int = _resolve_validated_stream_int(x.device, cuda_stream, cuda_driver=cuda)
     weight._ensure_validated_for_execution(
         _stream_int=stream_int,
         _explicit_stream=cuda_stream is not None,

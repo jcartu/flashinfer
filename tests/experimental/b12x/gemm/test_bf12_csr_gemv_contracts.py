@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -308,11 +308,52 @@ def test_csr_import_and_unpack_reject_malformed_metadata_cpu() -> None:
             in_features=k,
         )
 
-    # 11. Packing and from_tensors inside torch.inference_mode() produce version-tracked storage.
+    # 11. Packing and from_tensors inside torch.inference_mode() produce version-tracked storage,
+    #     while rejecting lazy negative views, broadcast views, and shape/dtype mismatches BEFORE cloning.
     with torch.inference_mode():
         w_inf = torch.ones((16, 128), dtype=torch.bfloat16)
         packed_inf = pack_bf12_csr_weight(w_inf)
         assert not packed_inf.packed_dense.is_inference()
+        assert not packed_inf.csr_row_ptr.is_inference()
+        assert not packed_inf.csr_col_val.is_inference()
+
+        pd_inf_ok = torch.zeros((1, 1, BF12_CHUNK_BYTES), dtype=torch.uint8)
+        rp_inf_ok = torch.zeros((n + 1,), dtype=torch.int32)
+        cv_inf_ok = torch.empty((0,), dtype=torch.uint32)
+        cv_inf_one = torch.tensor([0], dtype=torch.uint32)
+
+        with pytest.raises(ValueError, match="negative view"):
+            BF12CSRWeight.from_tensors(
+                torch._neg_view(pd_inf_ok), rp_inf_ok, cv_inf_ok, exp_lut=lut
+            )
+        with pytest.raises(ValueError, match="negative view"):
+            BF12CSRWeight.from_tensors(
+                pd_inf_ok, torch._neg_view(rp_inf_ok), cv_inf_ok, exp_lut=lut
+            )
+        with pytest.raises(ValueError, match="negative view"):
+            BF12CSRWeight.from_tensors(
+                pd_inf_ok, rp_inf_ok, torch._neg_view(cv_inf_ok), exp_lut=lut
+            )
+
+        pd_bcast = torch.zeros((1, 1, 1), dtype=torch.uint8).expand(
+            1, 1, BF12_CHUNK_BYTES
+        )
+        rp_bcast = torch.zeros((1,), dtype=torch.int32).expand(n + 1)
+        cv_bcast = cv_inf_one.expand(4)
+        with pytest.raises(ValueError, match="packed_dense must be contiguous"):
+            BF12CSRWeight.from_tensors(pd_bcast, rp_inf_ok, cv_inf_ok, exp_lut=lut)
+        with pytest.raises(ValueError, match="csr_row_ptr must be contiguous"):
+            BF12CSRWeight.from_tensors(pd_inf_ok, rp_bcast, cv_inf_ok, exp_lut=lut)
+        with pytest.raises(ValueError, match="csr_col_val must be contiguous"):
+            BF12CSRWeight.from_tensors(pd_inf_ok, rp_inf_ok, cv_bcast, exp_lut=lut)
+
+        with pytest.raises(ValueError, match="packed_dense must have dtype uint8"):
+            BF12CSRWeight.from_tensors(
+                torch.zeros((1, 1, BF12_CHUNK_BYTES), dtype=torch.int8),
+                rp_inf_ok,
+                cv_inf_ok,
+                exp_lut=lut,
+            )
         assert not packed_inf.csr_row_ptr.is_inference()
         assert not packed_inf.csr_col_val.is_inference()
         assert torch.equal(unpack_bf12_csr_weight(packed_inf), w_inf)
@@ -504,27 +545,94 @@ def test_resolve_stream_and_api_type_guards_cpu(monkeypatch) -> None:
                 torch.device("cuda", 0), wrapped_reserved
             )
 
-        # Foreign raw handle and wrapped external stream rejected via cuStreamGetDevice when not capturing.
+        # Foreign raw handle and wrapped external stream rejected via strictly non-mutating,
+        # capture-safe cuStreamGetCtx_v2 / cuStreamGetCtx primary-context verification
+        # (neither cuStreamGetDevice nor cuCtxPushCurrent/PopCurrent/SetCurrent is ever called).
         mp.setattr(torch.cuda, "is_initialized", lambda: True)
         mp.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        mp.setattr(weight_mod, "_PRIMARY_CTX_CACHE", {})
+        primary_ctx_0 = 0xAA0000
+        foreign_ctx_1 = 0xBB0001
+        green_ctx_0 = 0xCC0000
+        green_handle = 0xDD0000
+        retain_calls: list[int] = []
+        current_ctx_ref = [primary_ctx_0]
+
+        def _forbid_call(name: str):
+            def _fn(*_args, **_kwargs):
+                raise AssertionError(f"{name} must not be called")
+
+            return _fn
+
+        if hasattr(kernel_mod.cuda, "cuStreamGetDevice"):
+            mp.setattr(
+                kernel_mod.cuda,
+                "cuStreamGetDevice",
+                _forbid_call("cuStreamGetDevice"),
+            )
+        mp.setattr(
+            kernel_mod.cuda, "cuCtxPushCurrent", _forbid_call("cuCtxPushCurrent")
+        )
+        mp.setattr(kernel_mod.cuda, "cuCtxPopCurrent", _forbid_call("cuCtxPopCurrent"))
+        mp.setattr(kernel_mod.cuda, "cuCtxSetCurrent", _forbid_call("cuCtxSetCurrent"))
+
         mp.setattr(
             kernel_mod.cuda,
-            "cuStreamGetDevice",
-            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, 1),
+            "cuDeviceGet",
+            lambda ordinal: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, ordinal),
         )
-        with pytest.raises(ValueError, match="belongs to cuda:1, expected cuda:0"):
+
+        def _mock_retain(cu_dev):
+            retain_calls.append(int(cu_dev))
+            return (kernel_mod.cuda.CUresult.CUDA_SUCCESS, primary_ctx_0 + int(cu_dev))
+
+        mp.setattr(kernel_mod.cuda, "cuDevicePrimaryCtxRetain", _mock_retain)
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuCtxGetCurrent",
+            lambda: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, current_ctx_ref[0]),
+        )
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetCtx_v2",
+            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, foreign_ctx_1, 0),
+            raising=False,
+        )
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetCtx",
+            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, foreign_ctx_1),
+        )
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuCtxGetDevice",
+            lambda: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, 0),
+        )
+
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
             kernel_mod._resolve_stream(0x123400, 0)
         wrapped_foreign = _FakeExternalStream(0x123400, torch.device("cuda", 0))
-        with pytest.raises(ValueError, match="belongs to cuda:1, expected cuda:0"):
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
             kernel_mod._resolve_stream(wrapped_foreign, 0)
-        with pytest.raises(ValueError, match="belongs to cuda:1, expected cuda:0"):
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
             weight_mod._validation_stream_context(
                 torch.device("cuda", 0), wrapped_foreign
             )
-        with pytest.raises(ValueError, match="belongs to cuda:1, expected cuda:0"):
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
             weight_mod._validation_stream_context(torch.device("cuda", 0), 0x123400)
+        assert retain_calls == [0]
 
-        # Unsuccessful driver ownership queries fail closed (never fall through).
+        # When device 1's primary context is already cached, mismatch reports cuda:1 without pushing.
+        with monkeypatch.context() as mp_known:
+            mp_known.setattr(
+                weight_mod,
+                "_PRIMARY_CTX_CACHE",
+                {0: primary_ctx_0, 1: foreign_ctx_1},
+            )
+            with pytest.raises(ValueError, match="belongs to cuda:1, expected cuda:0"):
+                kernel_mod._resolve_stream(0x123400, 0)
+
+        # Unsuccessful driver ownership queries (including null context) fail closed.
         for err_code in (
             kernel_mod.cuda.CUresult.CUDA_ERROR_INVALID_HANDLE,
             kernel_mod.cuda.CUresult.CUDA_ERROR_INVALID_CONTEXT,
@@ -532,7 +640,13 @@ def test_resolve_stream_and_api_type_guards_cpu(monkeypatch) -> None:
         ):
             mp.setattr(
                 kernel_mod.cuda,
-                "cuStreamGetDevice",
+                "cuStreamGetCtx_v2",
+                lambda _s, _err=err_code: (_err, 0, 0),
+                raising=False,
+            )
+            mp.setattr(
+                kernel_mod.cuda,
+                "cuStreamGetCtx",
                 lambda _s, _err=err_code: (_err, 0),
             )
             with pytest.raises(ValueError, match="invalid or unverifiable cuda_stream"):
@@ -541,6 +655,471 @@ def test_resolve_stream_and_api_type_guards_cpu(monkeypatch) -> None:
                 weight_mod._validation_stream_context(
                     torch.device("cuda", 0), wrapped_foreign
                 )
+
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetCtx_v2",
+            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, 0, 0),
+            raising=False,
+        )
+        with pytest.raises(ValueError, match="invalid or unverifiable cuda_stream"):
+            kernel_mod._resolve_stream(0x123400, 0)
+
+        # Green-context verification on CUDA 12.5+/13.x via cuStreamGetCtx_v2 is 100%
+        # non-mutating: same-device green streams match primary_ctx_0 with ZERO pushes
+        # (even if another host thread holds the green context current), and foreign
+        # green streams fail closed without pushing any context.
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetCtx",
+            lambda _s: (kernel_mod.cuda.CUresult.CUDA_ERROR_NOT_SUPPORTED, 0),
+        )
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetCtx_v2",
+            lambda _s: (
+                kernel_mod.cuda.CUresult.CUDA_SUCCESS,
+                primary_ctx_0,
+                green_handle,
+            ),
+            raising=False,
+        )
+        assert int(kernel_mod._resolve_stream(0x123400, 0)) == 0x123400
+
+        # Green-context stream on CUDA 12.5+/13.x also passes when the same green context
+        # is current on the calling thread, while an unrelated current context is rejected.
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuCtxFromGreenCtx",
+            lambda _gc: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, green_ctx_0),
+            raising=False,
+        )
+        current_ctx_ref[0] = green_ctx_0
+        assert int(kernel_mod._resolve_stream(0x123400, 0)) == 0x123400
+        current_ctx_ref[0] = foreign_ctx_1
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
+            kernel_mod._resolve_stream(0x123400, 0)
+        current_ctx_ref[0] = primary_ctx_0
+
+        # Primary-context concrete stream also rejects an unrelated current context.
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetCtx_v2",
+            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, primary_ctx_0, 0),
+            raising=False,
+        )
+        current_ctx_ref[0] = foreign_ctx_1
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
+            kernel_mod._resolve_stream(0x123400, 0)
+        current_ctx_ref[0] = primary_ctx_0
+
+        # Two-GPU regression: both primary contexts initialized on GPU 0 and GPU 1.
+        # (1) Negative: a secondary context current on GPU 1 must be rejected across
+        #     stream resolution, raw operand validation, GEMV input validation, and
+        #     validate_csr BEFORE any torch.cuda.device() switch, preserving sec_ctx_gpu1.
+        # (2) Positive: GPU 1's ordinary PyTorch-managed primary context must be accepted
+        #     across all four paths, with torch.cuda.device(cuda:0) scoping validation and
+        #     restoring GPU 1's primary context on exit.
+        sec_ctx_gpu1 = 0x5EC0001
+        device_guard_entries: list[object] = []
+
+        class _TrackingDeviceGuard:
+            def __init__(self, dev):
+                self._dev = dev
+                self._prev_ctx = None
+
+            def __enter__(self):
+                device_guard_entries.append(self._dev)
+                self._prev_ctx = current_ctx_ref[0]
+                current_ctx_ref[0] = primary_ctx_0
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                current_ctx_ref[0] = self._prev_ctx
+                return False
+
+        with monkeypatch.context() as mp_2gpu:
+            mp_2gpu.setattr(
+                weight_mod,
+                "_PRIMARY_CTX_CACHE",
+                {0: primary_ctx_0, 1: foreign_ctx_1},
+            )
+            mp_2gpu.setattr(torch.cuda, "device", _TrackingDeviceGuard)
+            mp_2gpu.setattr(
+                torch.cuda,
+                "current_stream",
+                lambda _dev=None: _FakeExternalStream(0, torch.device("cuda", 0)),
+            )
+            mp_2gpu.setattr(
+                kernel_mod.cuda,
+                "cuCtxGetDevice",
+                lambda: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, 1),
+            )
+            mp_2gpu.setattr(
+                kernel_mod.cuda,
+                "cuStreamGetCtx_v2",
+                lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, primary_ctx_0, 0),
+                raising=False,
+            )
+            with FakeTensorMode():
+                x_g0 = torch.empty((1, 128), dtype=torch.bfloat16, device="cuda:0")
+                pd_g0 = torch.empty(
+                    (1, 1, BF12_CHUNK_BYTES), dtype=torch.uint8, device="cuda:0"
+                )
+                rp_g0 = torch.empty((17,), dtype=torch.int32, device="cuda:0")
+                cv_g0 = torch.empty((0,), dtype=torch.uint32, device="cuda:0")
+                out_g0 = torch.empty((1, 16), dtype=torch.float32, device="cuda:0")
+            # Stub disjoint aligned FakeTensor data_ptrs so operand validators reach stream guard.
+            fake_ptrs = {
+                id(x_g0): 0x10000,
+                id(pd_g0): 0x20000,
+                id(rp_g0): 0x30000,
+                id(cv_g0): 0x40000,
+                id(out_g0): 0x50000,
+            }
+            mp_2gpu.setattr(
+                torch.Tensor,
+                "data_ptr",
+                lambda _self: fake_ptrs.get(id(_self), 0x60000),
+            )
+            exp_lut_g0 = tuple(range(100, 115)) + (0,)
+            lut_g0 = pack_exp_lut_u32(exp_lut_g0)
+            w_g0 = BF12CSRWeight(
+                packed_dense=pd_g0,
+                csr_row_ptr=rp_g0,
+                csr_col_val=cv_g0,
+                exp_lut=exp_lut_g0,
+                out_features=16,
+                in_features=128,
+            )
+
+            # Negative: secondary context on GPU 1 rejected before torch.cuda.device(0).
+            current_ctx_ref[0] = sec_ctx_gpu1
+            for s_arg in (0, None, 0x123400):
+                with pytest.raises(
+                    ValueError, match="foreign or non-primary CUDA context"
+                ):
+                    weight_mod._resolve_validated_stream_int(
+                        torch.device("cuda", 0), s_arg, cuda_driver=kernel_mod.cuda
+                    )
+                assert kernel_mod.cuda.cuCtxGetCurrent() == (
+                    kernel_mod.cuda.CUresult.CUDA_SUCCESS,
+                    sec_ctx_gpu1,
+                )
+                with pytest.raises(
+                    ValueError, match="foreign or non-primary CUDA context"
+                ):
+                    kernel_mod._validate_raw_operands(
+                        x_g0,
+                        pd_g0,
+                        rp_g0,
+                        cv_g0,
+                        out_g0,
+                        *lut_g0,
+                        expected_n=16,
+                        expected_k=128,
+                        expected_output_dtype=torch.float32,
+                        expected_device=torch.device("cuda", 0),
+                        cuda_stream=s_arg,
+                    )
+                assert kernel_mod.cuda.cuCtxGetCurrent() == (
+                    kernel_mod.cuda.CUresult.CUDA_SUCCESS,
+                    sec_ctx_gpu1,
+                )
+                with pytest.raises(
+                    ValueError, match="foreign or non-primary CUDA context"
+                ):
+                    kernel_mod._validate_gemv_inputs_with_stream(
+                        x_g0,
+                        w_g0,
+                        out=out_g0,
+                        output_dtype=torch.float32,
+                        cuda_stream=s_arg,
+                    )
+                assert kernel_mod.cuda.cuCtxGetCurrent() == (
+                    kernel_mod.cuda.CUresult.CUDA_SUCCESS,
+                    sec_ctx_gpu1,
+                )
+            with monkeypatch.context() as mp_val:
+                mp_val.setattr(weight_mod, "is_fake", lambda _t: False)
+                for s_arg in (0, None, 0x123400):
+                    with pytest.raises(
+                        ValueError, match="foreign or non-primary CUDA context"
+                    ):
+                        w_g0.validate_csr(cuda_stream=s_arg)
+                    assert kernel_mod.cuda.cuCtxGetCurrent() == (
+                        kernel_mod.cuda.CUresult.CUDA_SUCCESS,
+                        sec_ctx_gpu1,
+                    )
+            assert device_guard_entries == []
+
+            # Positive: GPU 1 ordinary primary context is accepted across all four paths,
+            # and validate_csr switches via torch.cuda.device(0) and restores GPU 1 primary ctx.
+            current_ctx_ref[0] = foreign_ctx_1
+            for s_arg in (0, None, 0x123400):
+                expected_s = 0 if s_arg is None else s_arg
+                assert (
+                    weight_mod._resolve_validated_stream_int(
+                        torch.device("cuda", 0), s_arg, cuda_driver=kernel_mod.cuda
+                    )
+                    == expected_s
+                )
+                _, resolved_raw_s = kernel_mod._validate_raw_operands(
+                    x_g0,
+                    pd_g0,
+                    rp_g0,
+                    cv_g0,
+                    out_g0,
+                    *lut_g0,
+                    expected_n=16,
+                    expected_k=128,
+                    expected_output_dtype=torch.float32,
+                    expected_device=torch.device("cuda", 0),
+                    cuda_stream=s_arg,
+                )
+                assert resolved_raw_s == expected_s
+                _, _, resolved_gemv_s = kernel_mod._validate_gemv_inputs_with_stream(
+                    x_g0,
+                    w_g0,
+                    out=out_g0,
+                    output_dtype=torch.float32,
+                    cuda_stream=s_arg,
+                )
+                assert resolved_gemv_s == expected_s
+                assert kernel_mod.cuda.cuCtxGetCurrent() == (
+                    kernel_mod.cuda.CUresult.CUDA_SUCCESS,
+                    foreign_ctx_1,
+                )
+            assert device_guard_entries == []
+
+            with monkeypatch.context() as mp_val_ok:
+                mp_val_ok.setattr(weight_mod, "is_fake", lambda _t: False)
+                mp_val_ok.setattr(
+                    weight_mod,
+                    "_stream_context_from_int",
+                    lambda _dev, _raw: nullcontext(),
+                )
+                mp_val_ok.setattr(
+                    weight_mod, "_validate_csr_contents", lambda *_a, **_kw: None
+                )
+                mp_val_ok.setattr(
+                    weight_mod, "_record_validated_csr", lambda *_a, **_kw: None
+                )
+                for s_arg in (0, None, 0x123400):
+                    assert w_g0.validate_csr(cuda_stream=s_arg) is w_g0
+                    assert kernel_mod.cuda.cuCtxGetCurrent() == (
+                        kernel_mod.cuda.CUresult.CUDA_SUCCESS,
+                        foreign_ctx_1,
+                    )
+                assert device_guard_entries == [
+                    torch.device("cuda", 0),
+                    torch.device("cuda", 0),
+                    torch.device("cuda", 0),
+                ]
+        current_ctx_ref[0] = primary_ctx_0
+
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetCtx_v2",
+            lambda _s: (
+                kernel_mod.cuda.CUresult.CUDA_SUCCESS,
+                foreign_ctx_1,
+                green_handle,
+            ),
+            raising=False,
+        )
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
+            kernel_mod._resolve_stream(0x123400, 0)
+
+        # CUDA 12.4 green-context fallback when cuStreamGetCtx_v2 raises FunctionNotFoundError
+        # or is absent: non-mutating when green_ctx_0 is already current on the calling thread,
+        # and fails closed with ZERO cuCtxPushCurrent when another thread owns it (not current).
+        class _FakeFunctionNotFoundError(RuntimeError):
+            pass
+
+        def _missing_v2_entry(_s):
+            raise _FakeFunctionNotFoundError("cuStreamGetCtx_v2 not found in driver")
+
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetCtx_v2",
+            _missing_v2_entry,
+            raising=False,
+        )
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetGreenCtx",
+            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, green_handle),
+            raising=False,
+        )
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuCtxFromGreenCtx",
+            lambda _gc: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, green_ctx_0),
+            raising=False,
+        )
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuCtxGetDevice",
+            lambda: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, 0),
+        )
+        # Green context held by another thread (calling thread has primary_ctx_0): fail closed.
+        with pytest.raises(
+            ValueError,
+            match="cannot verify non-current green context without cuStreamGetCtx_v2",
+        ):
+            kernel_mod._resolve_stream(0x123400, 0)
+
+        # Green context already current on calling thread: accepted non-mutatingly.
+        current_ctx_ref[0] = green_ctx_0
+        assert int(kernel_mod._resolve_stream(0x123400, 0)) == 0x123400
+        mp.delattr(kernel_mod.cuda, "cuStreamGetCtx_v2", raising=False)
+        assert int(kernel_mod._resolve_stream(0x123400, 0)) == 0x123400
+
+        # Even with a matching current green context on the CUDA 12.4 fallback, failed
+        # primary-context retain fails closed up front before entering green-context checks.
+        with monkeypatch.context() as mp_green_fail:
+            mp_green_fail.setattr(weight_mod, "_PRIMARY_CTX_CACHE", {})
+            mp_green_fail.setattr(
+                kernel_mod.cuda,
+                "cuDevicePrimaryCtxRetain",
+                lambda _dev: (kernel_mod.cuda.CUresult.CUDA_ERROR_INVALID_DEVICE, 0),
+            )
+            with pytest.raises(
+                ValueError, match="unable to verify primary CUDA context on cuda:0"
+            ):
+                kernel_mod._resolve_stream(0x123400, 0)
+        current_ctx_ref[0] = primary_ctx_0
+
+        # Default stream 0 also verifies current context non-mutatingly: primary or null
+        # context passes, while foreign/secondary current context is rejected.
+        assert int(kernel_mod._resolve_stream(0, 0)) == 0
+        current_ctx_ref[0] = 0
+        assert int(kernel_mod._resolve_stream(0, 0)) == 0
+        current_ctx_ref[0] = foreign_ctx_1
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
+            kernel_mod._resolve_stream(0, 0)
+        current_ctx_ref[0] = primary_ctx_0
+
+        # A non-module forwarding adapter claiming __name__ == "cuda.bindings.driver"
+        # must never populate _PRIMARY_CTX_CACHE or call cuDevicePrimaryCtxRetain, and
+        # fails closed even with a matching current green context or default stream 0.
+        adapter_retains = 0
+
+        class _ForwardingAdapter:
+            __name__ = "cuda.bindings.driver"
+            CUresult = kernel_mod.cuda.CUresult
+            CUstream = kernel_mod.cuda.CUstream
+
+            @staticmethod
+            def cuStreamGetCtx(_s):
+                return (kernel_mod.cuda.CUresult.CUDA_ERROR_NOT_SUPPORTED, 0)
+
+            @staticmethod
+            def cuStreamGetGreenCtx(_s):
+                return (kernel_mod.cuda.CUresult.CUDA_SUCCESS, green_handle)
+
+            @staticmethod
+            def cuCtxFromGreenCtx(_gc):
+                return (kernel_mod.cuda.CUresult.CUDA_SUCCESS, green_ctx_0)
+
+            @staticmethod
+            def cuCtxGetCurrent():
+                return (kernel_mod.cuda.CUresult.CUDA_SUCCESS, green_ctx_0)
+
+            @staticmethod
+            def cuCtxGetDevice():
+                return (kernel_mod.cuda.CUresult.CUDA_SUCCESS, 0)
+
+            @staticmethod
+            def cuDeviceGet(_ordinal):
+                return (kernel_mod.cuda.CUresult.CUDA_SUCCESS, _ordinal)
+
+            @staticmethod
+            def cuDevicePrimaryCtxRetain(_dev):
+                nonlocal adapter_retains
+                adapter_retains += 1
+                return (kernel_mod.cuda.CUresult.CUDA_SUCCESS, foreign_ctx_1)
+
+        with pytest.raises(
+            ValueError, match="unable to verify primary CUDA context on cuda:0"
+        ):
+            weight_mod._normalize_and_validate_cuda_stream(
+                0x123400, 0, cuda_driver=_ForwardingAdapter()
+            )
+        with pytest.raises(
+            ValueError, match="unable to verify primary CUDA context on cuda:0"
+        ):
+            weight_mod._normalize_and_validate_cuda_stream(
+                0, 0, cuda_driver=_ForwardingAdapter()
+            )
+        assert adapter_retains == 0
+
+        # Unrelated non-primary CUDA context on the SAME device ordinal (e.g. cuCtxCreate)
+        # is rejected without pushing, and failed primary-context retain fails closed.
+        unrelated_ctx_0 = 0xEE0000
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetCtx",
+            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, unrelated_ctx_0),
+        )
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetCtx_v2",
+            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, unrelated_ctx_0, 0),
+            raising=False,
+        )
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
+            kernel_mod._resolve_stream(0x123400, 0)
+
+        with monkeypatch.context() as mp_cold:
+            mp_cold.setattr(weight_mod, "_PRIMARY_CTX_CACHE", {})
+            mp_cold.setattr(
+                kernel_mod.cuda,
+                "cuDevicePrimaryCtxRetain",
+                lambda _dev: (kernel_mod.cuda.CUresult.CUDA_ERROR_INVALID_DEVICE, 0),
+            )
+            with pytest.raises(
+                ValueError, match="unable to verify primary CUDA context on cuda:0"
+            ):
+                kernel_mod._resolve_stream(0x123400, 0)
+
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetCtx",
+            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, green_ctx_0),
+        )
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetCtx_v2",
+            lambda _s: (
+                kernel_mod.cuda.CUresult.CUDA_SUCCESS,
+                primary_ctx_0,
+                green_handle,
+            ),
+            raising=False,
+        )
+        assert int(kernel_mod._resolve_stream(0x123400, 0)) == 0x123400
+
+        # CUDA 12.0 surface (without cuStreamGetDevice, cuStreamGetCtx_v2, cuStreamGetGreenCtx,
+        # or cuCtxFromGreenCtx) still verifies primary-context streams and rejects foreign streams.
+        mp.delattr(kernel_mod.cuda, "cuStreamGetDevice", raising=False)
+        mp.delattr(kernel_mod.cuda, "cuStreamGetCtx_v2", raising=False)
+        mp.delattr(kernel_mod.cuda, "cuStreamGetGreenCtx", raising=False)
+        mp.delattr(kernel_mod.cuda, "cuCtxFromGreenCtx", raising=False)
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetCtx",
+            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, primary_ctx_0),
+        )
+        assert int(kernel_mod._resolve_stream(0x123400, 0)) == 0x123400
+        mp.setattr(
+            kernel_mod.cuda,
+            "cuStreamGetCtx",
+            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, foreign_ctx_1),
+        )
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
+            kernel_mod._resolve_stream(0x123400, 0)
 
         # Implicit current stream (cuda_stream=None) also enforces reserved-handle
         # and driver-level ownership validation.
@@ -561,34 +1140,31 @@ def test_resolve_stream_and_api_type_guards_cpu(monkeypatch) -> None:
         )
         mp.setattr(
             kernel_mod.cuda,
-            "cuStreamGetDevice",
-            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, 1),
+            "cuStreamGetCtx",
+            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, foreign_ctx_1),
         )
-        with pytest.raises(ValueError, match="belongs to cuda:1, expected cuda:0"):
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
             kernel_mod._resolve_stream(None, 0)
-        with pytest.raises(ValueError, match="belongs to cuda:1, expected cuda:0"):
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
             weight_mod._validation_stream_context(torch.device("cuda", 0), None)
 
-        # During CUDA graph capture, cuStreamGetDevice still verifies stream ownership:
-        # foreign streams are rejected while same-device streams succeed.
+        # During CUDA graph capture, cuStreamGetCtx still verifies stream ownership:
+        # foreign streams are rejected while same-device primary-context streams succeed
+        # on the single-call fast path without pushing/popping contexts.
         mp.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-        mp.setattr(
-            kernel_mod.cuda,
-            "cuStreamGetDevice",
-            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, 1),
-        )
-        with pytest.raises(ValueError, match="belongs to cuda:1, expected cuda:0"):
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
             kernel_mod._resolve_stream(wrapped_foreign, 0)
 
         mp.setattr(
             kernel_mod.cuda,
-            "cuStreamGetDevice",
-            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, 0),
+            "cuStreamGetCtx",
+            lambda _s: (kernel_mod.cuda.CUresult.CUDA_SUCCESS, primary_ctx_0),
         )
         stream = kernel_mod._resolve_stream(0x123400, 0)
         assert int(stream) == 0x123400
         cu_s = kernel_mod.cuda.CUstream(0x123400)
         assert kernel_mod._resolve_stream(cu_s, 0) is cu_s
+        assert retain_calls == [0]
 
     # String device ordinals cannot wrap int8_t or accept non-canonical forms like -0 or 00.
     w_cpu_dev = _make_cpu_packed(16, 128)
@@ -622,6 +1198,13 @@ def test_resolve_stream_and_api_type_guards_cpu(monkeypatch) -> None:
             w_cpu_dev.to(bad_to_dev)
     with pytest.raises(TypeError):
         w_cpu_dev.to(True)  # type: ignore[arg-type]
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.cuda, "is_available", lambda: True)
+        mp.setattr(torch.cuda, "device_count", lambda: 2)
+        with pytest.raises(ValueError, match="out of range"):
+            w_cpu_dev.to(2)
+        with pytest.raises(ValueError, match="out of range"):
+            w_cpu_dev.to("cuda:2")
 
     # Stateful .cuda_stream property is evaluated at most once per handle extraction.
     class _CountingStreamProp:
@@ -1371,28 +1954,34 @@ def test_cuda_compiled_launcher_and_neg_view_validation(monkeypatch) -> None:
         )
 
     # Real torch.cuda.ExternalStream wrapping a foreign-device stream handle is rejected
-    # via cuStreamGetDevice even when the wrapper declares the target device, both when
-    # passed explicitly and when installed as PyTorch's implicit current stream.
+    # via capture-safe cuStreamGetCtx + context-device verification even when the wrapper
+    # declares the target device, both explicitly and as PyTorch's implicit current stream.
     import cuda.bindings.driver as cuda_drv
 
     ext_foreign_handle = torch.cuda.ExternalStream(s_mut.cuda_stream, device=device)
-    foreign_ordinal = torch.cuda.current_device() + 1
+    synthetic_foreign_ctx = 0xDEADBEEF
     with monkeypatch.context() as mp:
         mp.setattr(
             cuda_drv,
-            "cuStreamGetDevice",
-            lambda _s: (cuda_drv.CUresult.CUDA_SUCCESS, foreign_ordinal),
+            "cuStreamGetCtx_v2",
+            lambda _s: (cuda_drv.CUresult.CUDA_SUCCESS, synthetic_foreign_ctx, 0),
+            raising=False,
         )
-        with pytest.raises(ValueError, match="belongs to cuda:"):
+        mp.setattr(
+            cuda_drv,
+            "cuStreamGetCtx",
+            lambda _s: (cuda_drv.CUresult.CUDA_SUCCESS, synthetic_foreign_ctx),
+        )
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
             packed.validate_csr(cuda_stream=ext_foreign_handle)
-        with pytest.raises(ValueError, match="belongs to cuda:"):
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
             bf12_csr_gemv(
                 x_empty_stream,
                 packed,
                 output_dtype=torch.float32,
                 cuda_stream=ext_foreign_handle,
             )
-        with pytest.raises(ValueError, match="belongs to cuda:"):
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
             launcher(
                 x_empty_stream,
                 packed.packed_dense,
@@ -1403,11 +1992,11 @@ def test_cuda_compiled_launcher_and_neg_view_validation(monkeypatch) -> None:
                 cuda_stream=ext_foreign_handle,
             )
         with torch.cuda.stream(ext_foreign_handle):
-            with pytest.raises(ValueError, match="belongs to cuda:"):
+            with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
                 packed.validate_csr()
-            with pytest.raises(ValueError, match="belongs to cuda:"):
+            with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
                 bf12_csr_gemv(x_empty_stream, packed, output_dtype=torch.float32)
-            with pytest.raises(ValueError, match="belongs to cuda:"):
+            with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
                 launcher(
                     x_empty_stream,
                     packed.packed_dense,
@@ -1421,6 +2010,96 @@ def test_cuda_compiled_launcher_and_neg_view_validation(monkeypatch) -> None:
             packed.validate_csr()
         with pytest.raises(ValueError, match="special CUDA stream handles"):
             bf12_csr_gemv(x_empty_stream, packed, output_dtype=torch.float32)
+
+    # Real independent non-primary CUDA context on the SAME GPU (cuCtxCreate) is rejected
+    # without mutating caller context TLS.
+    err_dev, cu_dev_handle = cuda_drv.cuDeviceGet(torch.cuda.current_device())
+    assert err_dev == cuda_drv.CUresult.CUDA_SUCCESS
+    err_cur0, caller_ctx0 = cuda_drv.cuCtxGetCurrent()
+    assert err_cur0 == cuda_drv.CUresult.CUDA_SUCCESS
+    sec_ctx = None
+    sec_stream = None
+    ctx_created = False
+    ctx_pushed = False
+    stream_created = False
+    try:
+        try:
+            err_ctx, sec_ctx = cuda_drv.cuCtxCreate(None, 0, cu_dev_handle)
+        except TypeError:
+            err_ctx, sec_ctx = cuda_drv.cuCtxCreate(0, cu_dev_handle)
+        assert err_ctx == cuda_drv.CUresult.CUDA_SUCCESS
+        ctx_created = True
+        ctx_pushed = True
+        err_st, sec_stream = cuda_drv.cuStreamCreate(0)
+        assert err_st == cuda_drv.CUresult.CUDA_SUCCESS
+        stream_created = True
+        # While the secondary context is current on this thread, explicit default stream 0,
+        # implicit default stream (cuda_stream=None), AND a pre-created primary-context stream
+        # must all be rejected without mutating cuCtxGetCurrent().
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
+            bf12_csr_gemv(
+                x_empty_stream,
+                packed,
+                output_dtype=torch.float32,
+                cuda_stream=0,
+            )
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
+            bf12_csr_gemv(
+                x_empty_stream,
+                packed,
+                output_dtype=torch.float32,
+            )
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
+            bf12_csr_gemv(
+                x_empty_stream,
+                packed,
+                output_dtype=torch.float32,
+                cuda_stream=s_mut,
+            )
+        err_still_sec, ctx_still_sec = cuda_drv.cuCtxGetCurrent()
+        assert err_still_sec == cuda_drv.CUresult.CUDA_SUCCESS
+        assert int(ctx_still_sec) == int(sec_ctx)
+        pop_res = cuda_drv.cuCtxPopCurrent()
+        pop_err = pop_res[0] if isinstance(pop_res, tuple) else pop_res
+        assert pop_err == cuda_drv.CUresult.CUDA_SUCCESS
+        ctx_pushed = False
+        err_after_pop, ctx_after_pop = cuda_drv.cuCtxGetCurrent()
+        assert err_after_pop == cuda_drv.CUresult.CUDA_SUCCESS
+        assert int(ctx_after_pop) == int(caller_ctx0)
+        with pytest.raises(ValueError, match="foreign or non-primary CUDA context"):
+            bf12_csr_gemv(
+                x_empty_stream,
+                packed,
+                output_dtype=torch.float32,
+                cuda_stream=sec_stream,
+            )
+        err_after_call, ctx_after_call = cuda_drv.cuCtxGetCurrent()
+        assert err_after_call == cuda_drv.CUresult.CUDA_SUCCESS
+        assert int(ctx_after_call) == int(caller_ctx0)
+    finally:
+        cleanup_errors: list[str] = []
+        if ctx_pushed:
+            pop_res = cuda_drv.cuCtxPopCurrent()
+            pop_err = pop_res[0] if isinstance(pop_res, tuple) else pop_res
+            if pop_err != cuda_drv.CUresult.CUDA_SUCCESS:
+                cleanup_errors.append(f"cuCtxPopCurrent={pop_err}")
+        err_c2, cur_c2 = cuda_drv.cuCtxGetCurrent()
+        if err_c2 != cuda_drv.CUresult.CUDA_SUCCESS or int(cur_c2) != int(caller_ctx0):
+            cleanup_errors.append(
+                f"unexpected_current_ctx={err_c2}:{int(cur_c2) if cur_c2 is not None else 0}"
+            )
+            cuda_drv.cuCtxSetCurrent(caller_ctx0)
+        if stream_created:
+            st_res = cuda_drv.cuStreamDestroy(sec_stream)
+            st_err = st_res[0] if isinstance(st_res, tuple) else st_res
+            if st_err != cuda_drv.CUresult.CUDA_SUCCESS:
+                cleanup_errors.append(f"cuStreamDestroy={st_err}")
+        if ctx_created:
+            dc_res = cuda_drv.cuCtxDestroy(sec_ctx)
+            dc_err = dc_res[0] if isinstance(dc_res, tuple) else dc_res
+            if dc_err != cuda_drv.CUresult.CUDA_SUCCESS:
+                cleanup_errors.append(f"cuCtxDestroy={dc_err}")
+        assert not cleanup_errors, f"CUDA context cleanup errors: {cleanup_errors}"
 
     # Failed explicit CSR revalidation after unversioned DLPack alias mutation evicts
     # the cached certificate so subsequent execution also rejects the malformed CSR.
@@ -1624,7 +2303,9 @@ def test_cuda_compiled_launcher_and_neg_view_validation(monkeypatch) -> None:
     assert torch.allclose(out_ok, torch.full((1, 16), 128.0, device=device))
 
 
-def test_cuda_autograd_contract_and_version_counter_updates() -> None:
+def test_cuda_autograd_contract_and_version_counter_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     device = require_b12x()
     w = torch.ones((16, 128), device=device, dtype=torch.bfloat16)
     packed = pack_bf12_csr_weight(w)
@@ -1692,8 +2373,248 @@ def test_cuda_autograd_contract_and_version_counter_updates() -> None:
         assert out._version == v1 + 1
 
         v2 = out._version
-        mm(x_zero, packed, plan=decl, out=out)
+        from b12x.gemm.bf12_csr_gemv import (
+            _kernel as kernel_mod_ver,
+            _preparation as prep_mod_ver,
+        )
+
+        orig_check_autograd = kernel_mod_ver._check_autograd_contract
+        check_calls = 0
+
+        def _counting_check_autograd(*args, **kwargs):
+            nonlocal check_calls
+            check_calls += 1
+            return orig_check_autograd(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                kernel_mod_ver, "_check_autograd_contract", _counting_check_autograd
+            )
+            mp.setattr(
+                prep_mod_ver, "_check_autograd_contract", _counting_check_autograd
+            )
+            mm(x_zero, packed, plan=decl, out=out)
         assert out._version == v2 + 1
+        # Single autograd contract check per eager mm(..., out=out) (deduplicated from 4x to 1x).
+        assert check_calls == 1
+
+        # All-inference-tensor mm(..., out=...) outside inference_mode still fails closed.
+        with torch.inference_mode():
+            x_all_inf = torch.zeros((1, 128), device=device, dtype=torch.bfloat16)
+            out_all_inf = torch.empty((1, 16), device=device, dtype=torch.bfloat16)
+            pd_all_inf = packed.packed_dense.clone()
+            rp_all_inf = packed.csr_row_ptr.clone()
+            cv_all_inf = packed.csr_col_val.clone()
+        with pytest.raises(RuntimeError, match="inference tensor"):
+            torch.ops.b12x.bf12_csr_gemv_out(
+                x_all_inf,
+                pd_all_inf,
+                rp_all_inf,
+                cv_all_inf,
+                out_all_inf,
+                *packed.lut_u32,
+                decl.handle,
+            )
+
+        # Dispatching below Autograd (e.g. _AutoDispatchBelowAutograd) still enforces
+        # the autograd contract in raw validation without bypassing requires_grad or duals.
+        x_req_grad = torch.zeros(
+            (2, 128), device=device, dtype=torch.bfloat16, requires_grad=True
+        )
+        with torch.enable_grad(), torch._C._AutoDispatchBelowAutograd():
+            with pytest.raises(RuntimeError, match="does not support autograd"):
+                torch.ops.b12x.bf12_csr_gemv_out(
+                    x_req_grad,
+                    packed.packed_dense,
+                    packed.csr_row_ptr,
+                    packed.csr_col_val,
+                    out,
+                    *packed.lut_u32,
+                    decl.handle,
+                )
+        with torch.autograd.forward_ad.dual_level(), torch.no_grad():
+            x_dual_below = torch.autograd.forward_ad.make_dual(
+                x_zero, torch.ones_like(x_zero)
+            )
+            assert (
+                torch.autograd.forward_ad.unpack_dual(x_dual_below).tangent is not None
+            )
+            with torch._C._AutoDispatchBelowAutograd():
+                with pytest.raises(RuntimeError, match="forward-mode autograd"):
+                    torch.ops.b12x.bf12_csr_gemv_out(
+                        x_dual_below,
+                        packed.packed_dense,
+                        packed.csr_row_ptr,
+                        packed.csr_col_val,
+                        out,
+                        *packed.lut_u32,
+                        decl.handle,
+                    )
+
+        # Reentrant below-Autograd nested invocation with different operands inside a
+        # TorchDispatchMode must not inherit the outer invocation's validation token.
+        from torch.utils._python_dispatch import TorchDispatchMode
+
+        nested_rejected = False
+
+        class _ReentrantGuardMode(TorchDispatchMode):
+            def __init__(self) -> None:
+                self.triggered = False
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                nonlocal nested_rejected
+                kwargs = {} if kwargs is None else kwargs
+                if (
+                    not self.triggered
+                    and func is torch.ops.b12x.bf12_csr_gemv_out.default
+                ):
+                    self.triggered = True
+                    with torch.enable_grad(), torch._C._AutoDispatchBelowAutograd():
+                        try:
+                            torch.ops.b12x.bf12_csr_gemv_out(
+                                x_req_grad,
+                                packed.packed_dense,
+                                packed.csr_row_ptr,
+                                packed.csr_col_val,
+                                out,
+                                *packed.lut_u32,
+                                decl.handle,
+                            )
+                        except RuntimeError as exc:
+                            if "does not support autograd" in str(exc):
+                                nested_rejected = True
+                return func(*args, **kwargs)
+
+        with _ReentrantGuardMode():
+            mm(x_zero, packed, plan=decl, out=out)
+        assert nested_rejected
+
+        # Same-operand nested below-Autograd call inside a TorchDispatchMode must never
+        # share or consume the outer invocation's validation token.
+        from b12x.gemm.bf12_csr_gemv import _kernel as kernel_mod
+
+        same_op_backend_checks = 0
+        orig_kernel_check = kernel_mod._check_autograd_contract
+
+        def _counting_backend_check(*args, **kwargs):
+            nonlocal same_op_backend_checks
+            same_op_backend_checks += 1
+            return orig_kernel_check(*args, **kwargs)
+
+        class _SameOperandNestedMode(TorchDispatchMode):
+            def __init__(self) -> None:
+                self.triggered = False
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                kwargs = {} if kwargs is None else kwargs
+                if (
+                    not self.triggered
+                    and func is torch.ops.b12x.bf12_csr_gemv_out.default
+                ):
+                    self.triggered = True
+                    with torch._C._AutoDispatchBelowAutograd():
+                        torch.ops.b12x.bf12_csr_gemv_out(*args)
+                return func(*args, **kwargs)
+
+        with monkeypatch.context() as mp_same:
+            mp_same.setattr(
+                kernel_mod, "_check_autograd_contract", _counting_backend_check
+            )
+            with _SameOperandNestedMode():
+                mm(x_zero, packed, plan=decl, out=out)
+        assert same_op_backend_checks == 2
+
+        # Below-ADInplaceOrView execution (direct and via an output-substituting
+        # TorchDispatchMode) must still increment the actual written destination's
+        # version counter by +1 and invalidate autograd saved tensors.
+        out_below = torch.zeros((2, 16), device=device, dtype=torch.bfloat16)
+        p_below = torch.ones_like(out_below, requires_grad=True)
+        loss_below = (p_below * out_below).sum()
+        v_below = out_below._version
+        with torch._C._AutoDispatchBelowADInplaceOrView():
+            torch.ops.b12x.bf12_csr_gemv_out(
+                x_zero,
+                packed.packed_dense,
+                packed.csr_row_ptr,
+                packed.csr_col_val,
+                out_below,
+                *packed.lut_u32,
+                decl.handle,
+            )
+        assert out_below._version == v_below + 1
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss_below.backward()
+
+        out_orig = torch.zeros((2, 16), device=device, dtype=torch.bfloat16)
+        out_sub = torch.zeros((2, 16), device=device, dtype=torch.bfloat16)
+        p_sub = torch.ones_like(out_sub, requires_grad=True)
+        loss_sub = (p_sub * out_sub).sum()
+        v_orig0 = out_orig._version
+        v_sub0 = out_sub._version
+
+        class _SubstituteOutMode(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                kwargs = {} if kwargs is None else kwargs
+                if func is torch.ops.b12x.bf12_csr_gemv_out.default:
+                    args = (*args[:4], out_sub, *args[5:])
+                return func(*args, **kwargs)
+
+        with _SubstituteOutMode():
+            mm(x_zero, packed, plan=decl, out=out_orig)
+        assert out_orig._version == v_orig0
+        assert out_sub._version == v_sub0 + 1
+        with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+            loss_sub.backward()
+
+        # Same-identity forward-tangent injection inside a TorchDispatchMode during an active
+        # dual level must still be rejected at the backend boundary for both x and out.
+        class _SameIdentityTangentMode(TorchDispatchMode):
+            def __init__(
+                self,
+                target_arg_idx: int,
+                dual_src: torch.Tensor,
+                outer_inc: torch._C.DispatchKeySet,
+                outer_exc: torch._C.DispatchKeySet,
+            ) -> None:
+                self.target_arg_idx = target_arg_idx
+                self.dual_src = dual_src
+                self.outer_inc = outer_inc
+                self.outer_exc = outer_exc
+                self.injected = False
+
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                kwargs = {} if kwargs is None else kwargs
+                if (
+                    not self.injected
+                    and func is torch.ops.b12x.bf12_csr_gemv_out.default
+                ):
+                    self.injected = True
+                    target = args[self.target_arg_idx]
+                    with torch._C._ForceDispatchKeyGuard(
+                        self.outer_inc, self.outer_exc
+                    ):
+                        target.copy_(self.dual_src)
+                        assert (
+                            torch.autograd.forward_ad.unpack_dual(target).tangent
+                            is not None
+                        )
+                return func(*args, **kwargs)
+
+        for target_idx in (0, 4):
+            x_inj = torch.zeros((2, 128), device=device, dtype=torch.bfloat16)
+            out_inj = torch.zeros((2, 16), device=device, dtype=torch.bfloat16)
+            with torch.autograd.forward_ad.dual_level(), torch.no_grad():
+                ref_target = x_inj if target_idx == 0 else out_inj
+                dual_src = torch.autograd.forward_ad.make_dual(
+                    torch.zeros_like(ref_target), torch.ones_like(ref_target)
+                )
+                outer_inc = torch._C._dispatch_tls_local_include_set()
+                outer_exc = torch._C._dispatch_tls_local_exclude_set()
+                with _SameIdentityTangentMode(
+                    target_idx, dual_src, outer_inc, outer_exc
+                ):
+                    with pytest.raises(RuntimeError, match="forward-mode autograd"):
+                        mm(x_inj, packed, plan=decl, out=out_inj)
 
         # Prepared M == 0 out call does not bump version counter (eager, raw op, or compiled).
         x_empty_0 = torch.empty((0, 128), device=device, dtype=torch.bfloat16)
@@ -1819,7 +2740,26 @@ def test_cuda_torch_compile_fullgraph_dynamic_alloc_and_out() -> None:
             assert y_alloc.shape == (m, n)
             assert torch.allclose(y_alloc, ref, atol=1e-3, rtol=1e-3)
 
+            # Under torch.compile, PyTorch's AOTAutograd runtime wrapper increments
+            # mutated inputs alongside the custom op's runtime increment (yielding +2 on
+            # PyTorch 2.14, matching a bare mutates_args custom op, or +1 if AOTAutograd
+            # deduplicates in a future release). Verify bounded version advancement and
+            # saved-tensor invalidation.
             y_out = torch.empty((m, n), device=device, dtype=torch.float32)
+            p_comp = torch.ones_like(y_out, requires_grad=True)
+            loss_comp = (p_comp * y_out).sum()
+            v0 = y_out._version
             ret = _fn_out(x, y_out)
             assert ret is y_out
+            assert 1 <= (y_out._version - v0) <= 2
             assert torch.allclose(y_out, ref, atol=1e-3, rtol=1e-3)
+            with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+                loss_comp.backward()
+
+            y_out_inf = torch.empty((m, n), device=device, dtype=torch.float32)
+            v0_inf = y_out_inf._version
+            with torch.inference_mode():
+                ret_inf = _fn_out(x, y_out_inf)
+            assert ret_inf is y_out_inf
+            assert 1 <= (y_out_inf._version - v0_inf) <= 2
+            assert torch.allclose(y_out_inf, ref, atol=1e-3, rtol=1e-3)

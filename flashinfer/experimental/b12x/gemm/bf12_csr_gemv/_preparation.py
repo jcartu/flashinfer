@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+import threading
 
 import torch
 from torch._higher_order_ops.effects import EffectType, _register_effectful_op
@@ -38,6 +39,7 @@ from ._weight import (
     BF12_TILE_N,
     BF12CSRWeight,
     _MAX_INT32,
+    _is_contiguous_symbolic,
     _stream_context_from_int,
     pack_exp_lut_u32,
 )
@@ -186,7 +188,7 @@ class _BF12CSRGemvExecutionState:
         *,
         out: torch.Tensor | None = None,
         cuda_stream: object | None = None,
-        _from_custom_op: bool = False,
+        _check_autograd: bool = True,
     ) -> torch.Tensor:
         query = self.query
         expected_dtype = getattr(torch, query.output_dtype)
@@ -207,6 +209,7 @@ class _BF12CSRGemvExecutionState:
             expected_max_rows=query.max_rows,
             expected_lut_u32=self.expected_lut_u32,
             cuda_stream=cuda_stream,
+            check_autograd=_check_autograd,
         )
 
         caller_owned_out = out is not None
@@ -224,22 +227,7 @@ class _BF12CSRGemvExecutionState:
                 )
         if x.shape[0] == 0:
             return out
-        run_unchecked = getattr(self.launcher, "_run_unchecked", None)
-        if run_unchecked is not None:
-            return run_unchecked(
-                x,
-                packed_dense,
-                csr_row_ptr,
-                csr_col_val,
-                out,
-                luts[0],
-                luts[1],
-                luts[2],
-                luts[3],
-                _stream_int=stream_int,
-                bump_version=(caller_owned_out and not _from_custom_op),
-            )
-        result = self.launcher(
+        return self.launcher._run_unchecked(
             x,
             packed_dense,
             csr_row_ptr,
@@ -249,11 +237,9 @@ class _BF12CSRGemvExecutionState:
             luts[1],
             luts[2],
             luts[3],
-            cuda_stream=stream_int,
+            _stream_int=stream_int,
+            bump_version=caller_owned_out,
         )
-        if caller_owned_out and not _from_custom_op:
-            torch.autograd.graph.increment_version(out)
-        return result
 
     def run(
         self,
@@ -267,7 +253,6 @@ class _BF12CSRGemvExecutionState:
             raise TypeError("weight must be a BF12CSRWeight")
         if weight.shape != (self.query.out_features, self.query.in_features):
             raise ValueError("weight geometry differs from preparation")
-        weight._validate_structure()
         lut0, lut1, lut2, lut3 = weight.lut_u32
         return self.run_raw(
             x,
@@ -343,20 +328,6 @@ def plan(
         _memory_requirements=lambda config, device: MemoryRequirements(),
         _materialize=materialize,
     )
-
-
-def _is_contiguous_symbolic(tensor: torch.Tensor) -> bool:
-    shape = tensor.shape
-    if any(statically_known_true(dim == 0) for dim in shape):
-        return True
-    expected = 1
-    for dim, stride in zip(reversed(shape), reversed(tensor.stride())):
-        if statically_known_true(dim == 1):
-            continue
-        if statically_known_false((dim == 1) | (stride == expected)):
-            return False
-        expected = expected * dim
-    return True
 
 
 def _check_fake_output_disjoint(
@@ -566,6 +537,55 @@ def _validate_fake_operands(
     return n
 
 
+_AUTOGRAD_VALIDATED = threading.local()
+
+
+def _make_autograd_validation_token(
+    x: torch.Tensor,
+    out: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None, bool, bool, bool, bool] | None:
+    # Disable token reuse whenever any TorchDispatchMode is active so nested or
+    # intercepting dispatch modes cannot share or consume another invocation's token.
+    if torch._C._len_torch_dispatch_stack() > 0:
+        return None
+    return (
+        x,
+        out,
+        torch.is_grad_enabled(),
+        torch.is_inference_mode_enabled(),
+        x.requires_grad,
+        False if out is None else out.requires_grad,
+    )
+
+
+def _consume_autograd_validated(
+    x: torch.Tensor,
+    out: torch.Tensor | None,
+) -> bool:
+    # Always revalidate at the backend boundary whenever a forward-AD dual level
+    # or TorchDispatchMode is active so tangent injection or nested dispatch
+    # interception cannot reuse the token.
+    if (
+        torch.autograd.forward_ad._current_level >= 0
+        or torch._C._len_torch_dispatch_stack() > 0
+    ):
+        _AUTOGRAD_VALIDATED.token = None
+        return False
+    token = getattr(_AUTOGRAD_VALIDATED, "token", None)
+    if (
+        token is not None
+        and token[0] is x
+        and token[1] is out
+        and token[2] == torch.is_grad_enabled()
+        and token[3] == torch.is_inference_mode_enabled()
+        and token[4] == x.requires_grad
+        and token[5] == (False if out is None else out.requires_grad)
+    ):
+        _AUTOGRAD_VALIDATED.token = None
+        return True
+    return False
+
+
 @torch.library.custom_op("b12x::bf12_csr_gemv", mutates_args=())
 def bf12_csr_gemv_op(
     x: torch.Tensor,
@@ -593,7 +613,7 @@ def bf12_csr_gemv_op(
         lut1,
         lut2,
         lut3,
-        _from_custom_op=True,
+        _check_autograd=not _consume_autograd_validated(x, None),
     )
 
 
@@ -640,19 +660,24 @@ def _bf12_csr_gemv_op_autograd(
 ) -> torch.Tensor:
     _check_no_neg_views(x, packed_dense, csr_row_ptr, csr_col_val)
     _check_autograd_contract(x)
-    return bf12_csr_gemv_op._opoverload.redispatch(
-        keyset & torch._C._after_autograd_keyset,
-        x,
-        packed_dense,
-        csr_row_ptr,
-        csr_col_val,
-        lut0,
-        lut1,
-        lut2,
-        lut3,
-        plan_handle,
-        output_dtype,
-    )
+    prev = getattr(_AUTOGRAD_VALIDATED, "token", None)
+    _AUTOGRAD_VALIDATED.token = _make_autograd_validation_token(x, None)
+    try:
+        return bf12_csr_gemv_op._opoverload.redispatch(
+            keyset & torch._C._after_autograd_keyset,
+            x,
+            packed_dense,
+            csr_row_ptr,
+            csr_col_val,
+            lut0,
+            lut1,
+            lut2,
+            lut3,
+            plan_handle,
+            output_dtype,
+        )
+    finally:
+        _AUTOGRAD_VALIDATED.token = prev
 
 
 def _bf12_csr_gemv_op_negative(
@@ -670,7 +695,7 @@ def _bf12_csr_gemv_op_negative(
 ) -> torch.Tensor:
     _check_no_neg_views(x, packed_dense, csr_row_ptr, csr_col_val)
     return bf12_csr_gemv_op._opoverload.redispatch(
-        keyset,
+        keyset.remove(torch._C.DispatchKey.Negative),
         x,
         packed_dense,
         csr_row_ptr,
@@ -726,7 +751,7 @@ def bf12_csr_gemv_out_op(
         lut2,
         lut3,
         out=out,
-        _from_custom_op=True,
+        _check_autograd=not _consume_autograd_validated(x, out),
     )
 
 
@@ -772,19 +797,24 @@ def _bf12_csr_gemv_out_op_autograd(
 ) -> None:
     _check_no_neg_views(x, packed_dense, csr_row_ptr, csr_col_val, out)
     _check_autograd_contract(x, out)
-    bf12_csr_gemv_out_op._opoverload.redispatch(
-        keyset & torch._C._after_autograd_keyset,
-        x,
-        packed_dense,
-        csr_row_ptr,
-        csr_col_val,
-        out,
-        lut0,
-        lut1,
-        lut2,
-        lut3,
-        plan_handle,
-    )
+    prev = getattr(_AUTOGRAD_VALIDATED, "token", None)
+    _AUTOGRAD_VALIDATED.token = _make_autograd_validation_token(x, out)
+    try:
+        bf12_csr_gemv_out_op._opoverload.redispatch(
+            keyset & torch._C._after_autograd_keyset,
+            x,
+            packed_dense,
+            csr_row_ptr,
+            csr_col_val,
+            out,
+            lut0,
+            lut1,
+            lut2,
+            lut3,
+            plan_handle,
+        )
+    finally:
+        _AUTOGRAD_VALIDATED.token = prev
 
 
 def _bf12_csr_gemv_out_op_ad_inplace_or_view(
@@ -800,27 +830,10 @@ def _bf12_csr_gemv_out_op_ad_inplace_or_view(
     lut3: int,
     plan_handle: int,
 ) -> None:
-    _check_no_neg_views(x, packed_dense, csr_row_ptr, csr_col_val, out)
-    _check_autograd_contract(x, out)
-    eager_real = (
-        not torch.compiler.is_compiling() and x.device.type != "meta" and not is_fake(x)
-    )
+    # Override PyTorch's default ADInplaceOrView kernel so M == 0 calls do not
+    # bump out._version; actual M > 0 writes bump the written destination tensor
+    # once at the backend execution boundary (including below ADInplaceOrView).
     next_ks = keyset & torch._C._after_ADInplaceOrView_keyset
-    if eager_real and x.ndim == 2 and isinstance(x.shape[0], int) and x.shape[0] == 0:
-        bf12_csr_gemv_out_op._opoverload.redispatch(
-            next_ks,
-            x,
-            packed_dense,
-            csr_row_ptr,
-            csr_col_val,
-            out,
-            lut0,
-            lut1,
-            lut2,
-            lut3,
-            plan_handle,
-        )
-        return
     bf12_csr_gemv_out_op._opoverload.redispatch(
         next_ks,
         x,
@@ -834,14 +847,6 @@ def _bf12_csr_gemv_out_op_ad_inplace_or_view(
         lut3,
         plan_handle,
     )
-    if (
-        eager_real
-        and x.ndim == 2
-        and isinstance(x.shape[0], int)
-        and x.shape[0] > 0
-        and not out.is_inference()
-    ):
-        torch.autograd.graph.increment_version(out)
 
 
 def _bf12_csr_gemv_out_op_negative(
@@ -859,7 +864,7 @@ def _bf12_csr_gemv_out_op_negative(
 ) -> None:
     _check_no_neg_views(x, packed_dense, csr_row_ptr, csr_col_val, out)
     bf12_csr_gemv_out_op._opoverload.redispatch(
-        keyset,
+        keyset.remove(torch._C.DispatchKey.Negative),
         x,
         packed_dense,
         csr_row_ptr,
@@ -924,7 +929,7 @@ def bf12_csr_gemv_out_empty_op(
         lut2,
         lut3,
         out=out,
-        _from_custom_op=True,
+        _check_autograd=not _consume_autograd_validated(x, out),
     )
 
 
@@ -972,19 +977,24 @@ def _bf12_csr_gemv_out_empty_op_autograd(
 ) -> None:
     _check_no_neg_views(x, packed_dense, csr_row_ptr, csr_col_val, out)
     _check_autograd_contract(x, out)
-    bf12_csr_gemv_out_empty_op._opoverload.redispatch(
-        keyset & torch._C._after_autograd_keyset,
-        x,
-        packed_dense,
-        csr_row_ptr,
-        csr_col_val,
-        out,
-        lut0,
-        lut1,
-        lut2,
-        lut3,
-        plan_handle,
-    )
+    prev = getattr(_AUTOGRAD_VALIDATED, "token", None)
+    _AUTOGRAD_VALIDATED.token = _make_autograd_validation_token(x, out)
+    try:
+        bf12_csr_gemv_out_empty_op._opoverload.redispatch(
+            keyset & torch._C._after_autograd_keyset,
+            x,
+            packed_dense,
+            csr_row_ptr,
+            csr_col_val,
+            out,
+            lut0,
+            lut1,
+            lut2,
+            lut3,
+            plan_handle,
+        )
+    finally:
+        _AUTOGRAD_VALIDATED.token = prev
 
 
 def _bf12_csr_gemv_out_empty_op_negative(
@@ -1002,7 +1012,7 @@ def _bf12_csr_gemv_out_empty_op_negative(
 ) -> None:
     _check_no_neg_views(x, packed_dense, csr_row_ptr, csr_col_val, out)
     bf12_csr_gemv_out_empty_op._opoverload.redispatch(
-        keyset,
+        keyset.remove(torch._C.DispatchKey.Negative),
         x,
         packed_dense,
         csr_row_ptr,
