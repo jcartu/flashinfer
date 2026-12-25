@@ -36,7 +36,6 @@ class Caps:
             raw = getattr(self, name)
             if type(raw) is not int or raw <= 0:
                 raise ValueError(f"{name} must be a positive integer, got {raw!r}")
-            object.__setattr__(self, name, raw)
         if self.dtype != torch.bfloat16:
             raise TypeError("BF16 vocabulary projection requires torch.bfloat16")
 

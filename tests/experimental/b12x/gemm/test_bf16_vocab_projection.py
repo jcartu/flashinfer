@@ -43,17 +43,56 @@ def test_kernel_widens_program_ids_to_int64() -> None:
         assignments = {
             node.targets[0].id: ast.unparse(node.value)
             for node in kernels[name].body
-            if isinstance(node, ast.Assign)
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
         }
         assert assignments["vocab_row"] == "tl.program_id(0).to(tl.int64)"
         assert assignments["token_row"] == "tl.program_id(1).to(tl.int64)"
+        for call in ast.walk(kernels[name]):
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name)
+                and call.func.value.id == "tl"
+                and call.func.attr in ("load", "store")
+            ):
+                assert "tl.program_id" not in ast.unparse(call.args[0])
 
 
-def test_triton_rejects_oversized_vocab_grid_before_warmup() -> None:
-    query = dict(dtype="bfloat16", max_tokens=1, in_features=256, out_features=2**31)
-    with pytest.raises(ValueError, match=r"out_features < 2\*\*31"):
-        _preparation.compile_vocab_projection(query, _ROW.to_dict(), 0)
-    assert _preparation.compile_vocab_projection(query, _TORCH.to_dict(), 0) == {}
+@pytest.mark.parametrize(
+    ("max_tokens", "out_features"),
+    [(1, 2**31), (8, 2**28)],
+)
+def test_triton_rejects_oversized_vocab_grid_and_tuning_falls_back_to_torch(
+    max_tokens: int, out_features: int
+) -> None:
+    sm120 = DeviceIdentity(
+        vendor="nvidia",
+        compute_capability=(12, 0),
+        sm_count=170,
+        product_name="Synthetic SM120",
+    )
+    for effort in ("default", "audit"):
+        query = projection.Bf16VocabProjectionQuery(
+            dtype="bfloat16",
+            max_tokens=max_tokens,
+            in_features=256,
+            out_features=out_features,
+            autotune_effort=effort,
+        )
+        assert TUNING.configure(query, device=sm120).default == _TORCH
+        choices = [cfg for _, cfg in TUNING.choices(query, sm120)]
+        assert choices == [_TORCH]
+        with pytest.raises(ValueError, match=r"max_tokens \* out_features < 2\*\*31"):
+            TUNING.validate_config(query, _ROW, sm120)
+    payload = dict(
+        dtype="bfloat16",
+        max_tokens=max_tokens,
+        in_features=256,
+        out_features=out_features,
+    )
+    with pytest.raises(ValueError, match=r"max_tokens \* out_features < 2\*\*31"):
+        _preparation.compile_vocab_projection(payload, _ROW.to_dict(), 0)
+    assert _preparation.compile_vocab_projection(payload, _TORCH.to_dict(), 0) == {}
 
 
 def _misaligned_like(tensor):

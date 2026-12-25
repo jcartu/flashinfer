@@ -36,8 +36,6 @@ def compile_vocab_projection(query_payload, config_payload, ordinal):
     TUNING.validate_config(query, config, None)
     if config.backend == "torch":
         return {}
-    if query.out_features >= 2**31:
-        raise ValueError("Triton vocabulary projection requires out_features < 2**31")
     kernel = (
         _kernel._row_kernel if config.algorithm == "row" else _kernel._row_loop_kernel
     )
