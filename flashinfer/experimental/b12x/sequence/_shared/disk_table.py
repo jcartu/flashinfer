@@ -289,6 +289,8 @@ class DiskRowCache:
     def require_complete(self) -> None:
         self._require_open()
         with self._lock:
+            if self.shard_start >= self.shard_end:
+                return
             first = self.shard_start // self.shard_rows
             last = (self.shard_end + self.shard_rows - 1) // self.shard_rows
             for shard in range(first, last):

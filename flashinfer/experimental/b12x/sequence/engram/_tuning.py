@@ -44,8 +44,9 @@ def _validate_query(query, device):
         raise ValueError("Engram pad_id must be an actual vocabulary ID")
 
 
-# The committed-history slot count sizes the caller's pool and is checked at
-# bind time; no kernel depends on it, so it stays out of the selection key.
+# The committed-history slot count sizes the caller's pool, is checked at bind
+# and raw-op entry, and is passed as a runtime argument excluded from
+# specialization in _hash_vec, so it stays out of the selection key.
 _KEY_FIELDS = frozenset(EngramQuery.__dataclass_fields__) - {"max_requests"}
 TUNING = replace(
     make_fixed_contract(

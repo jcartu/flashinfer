@@ -10,10 +10,7 @@ from b12x._lib.scratch_layout import (
     align_up,
     materialize_scratch_view,
 )
-from b12x.sequence.ple_hash._contracts import (
-    _require_mutation_alias_contract,
-    _require_tensor,
-)
+from b12x.sequence.ple_hash._contracts import _require_tensor
 from b12x.preparation import Plan
 from b12x.preparation.types import require_prepared
 from .geometry import Geometry
@@ -179,8 +176,52 @@ class LookupBinding:
     disk_table: object | None = None
 
 
+_ENGRAM_POINTER_ALIGNMENT = 16
+
+
 def _need(n, x, shape, dtype, device):
     _require_tensor(n, x, shape=shape, dtype=dtype, device=device)
+    if x.numel() and int(x.data_ptr()) % _ENGRAM_POINTER_ALIGNMENT != 0:
+        raise ValueError(
+            f"{n} must be {_ENGRAM_POINTER_ALIGNMENT}-byte aligned; "
+            f"got {int(x.data_ptr())}"
+        )
+
+
+def _byte_span(tensor: torch.Tensor) -> tuple[int, int] | None:
+    if not tensor.numel():
+        return None
+    start = int(tensor.data_ptr())
+    return start, start + int(tensor.numel()) * int(tensor.element_size())
+
+
+def _require_disjoint_operands(
+    *,
+    mutable: tuple[tuple[str, torch.Tensor], ...],
+    read_only: tuple[tuple[str, torch.Tensor], ...],
+) -> None:
+    mut_spans = [
+        (name, span)
+        for name, tensor in mutable
+        if (span := _byte_span(tensor)) is not None
+    ]
+    ro_spans = [
+        (name, span)
+        for name, tensor in read_only
+        if (span := _byte_span(tensor)) is not None
+    ]
+    for index, (left_name, (left_start, left_end)) in enumerate(mut_spans):
+        for right_name, (right_start, right_end) in mut_spans[index + 1 :]:
+            if left_start < right_end and right_start < left_end:
+                raise ValueError(
+                    f"mutable buffers {left_name} and {right_name} must not overlap"
+                )
+        for right_name, (right_start, right_end) in ro_spans:
+            if left_start < right_end and right_start < left_end:
+                raise ValueError(
+                    f"mutable buffer {left_name} must not overlap read-only "
+                    f"tensor {right_name}"
+                )
 
 
 def _lookup_operand_shapes(p: _State):
@@ -228,7 +269,7 @@ def _validate_hash_op_operands(
     )
     for n, x, shape, dtype in tensors:
         _need(n, x, shape, dtype, c.device)
-    _require_mutation_alias_contract(
+    _require_disjoint_operands(
         mutable=(
             ("hash_ids", hashes),
             ("compressed", compressed),
@@ -275,7 +316,7 @@ def _validate_lookup_op_operands(
     _need("hash_ids", hashes, (c.max_tokens, 24), torch.int64, c.device)
     _need("num_tokens", num_tokens, (1,), torch.int32, c.device)
     _need("out", out, (c.max_tokens, 6144), torch.bfloat16, c.device)
-    _require_mutation_alias_contract(
+    _require_disjoint_operands(
         mutable=(("out", out),),
         read_only=(
             ("weight", weight),
@@ -422,7 +463,7 @@ def _bind_state(
     request_ids, _ = materialize_scratch_view(
         storage, offset_bytes=req, shape=(c.max_tokens,), dtype=torch.int32
     )
-    _require_mutation_alias_contract(
+    _require_disjoint_operands(
         mutable=(("scratch", storage), ("hash_ids", hash_ids)),
         read_only=tuple(
             (name, value) for name, value, *_ in tensors if name != "hash_ids"
@@ -495,7 +536,7 @@ def _bind_lookup_state(
     _need("hash_ids", hash_ids, (c.max_tokens, 24), torch.int64, c.device)
     _need("num_tokens", num_tokens, (1,), torch.int32, c.device)
     _need("out", out, (c.max_tokens, 6144), torch.bfloat16, c.device)
-    _require_mutation_alias_contract(
+    _require_disjoint_operands(
         mutable=(("out", out),),
         read_only=(
             ("weight", weight),
@@ -594,7 +635,10 @@ def run_lookups(bindings, token_counts, *, clear_tail=True):
 
     Each disk table owns an io_uring reader and its read releases the GIL, so the
     host reads for different tables overlap instead of running back to back.
-    Stream order and results match calling run_lookup for each binding in turn.
+    If any disk table appears more than once in ``bindings``, the entire batch
+    (including any other distinct tables in that call) falls back to sequential
+    ``run_lookup`` calls. Stream order and results match calling run_lookup for
+    each binding in turn.
     """
     global _READ_POOL
     bindings = tuple(bindings)
@@ -611,9 +655,19 @@ def run_lookups(bindings, token_counts, *, clear_tail=True):
         return tuple(
             run_lookup(b, n, clear_tail=clear_tail) for b, n in zip(bindings, counts)
         )
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import Future, ThreadPoolExecutor
     from contextlib import ExitStack
     from ._kernels import lookup_op
+
+    def _read_into(future: Future, cache, count: int) -> None:
+        if not future.set_running_or_notify_cancel():
+            return
+        try:
+            cache._read_staged(count)
+        except BaseException as exc:
+            future.set_exception(exc)
+        else:
+            future.set_result(None)
 
     if _READ_POOL is None:
         _READ_POOL = ThreadPoolExecutor(
@@ -627,19 +681,41 @@ def run_lookups(bindings, token_counts, *, clear_tail=True):
             caches[i] = stack.enter_context(bindings[i].disk_table._cache.transaction())
         for i in disk:
             caches[i]._stage_ids(bindings[i].hash_ids, counts[i] * 24)
-        futures = []
-        errors = []
+        futures: list[Future] = []
+        errors: list[BaseException] = []
+        deferred_interrupt: BaseException | None = None
+        body_ok = False
         try:
             for i in disk[1:]:
-                futures.append(
-                    _READ_POOL.submit(caches[i]._read_staged, counts[i] * 24)
-                )
+                future: Future = Future()
+                futures.append(future)
+                _READ_POOL.submit(_read_into, future, caches[i], counts[i] * 24)
             caches[disk[0]]._read_staged(counts[disk[0]] * 24)
+            body_ok = True
         finally:
-            errors = [f.exception() for f in futures]
+            while True:
+                try:
+                    for idx in range(len(futures)):
+                        f = futures[idx]
+                        if f is None:
+                            continue
+                        if (
+                            not body_ok or deferred_interrupt is not None
+                        ) and f.cancel():
+                            futures[idx] = None
+                            continue
+                        err = f.exception()
+                        futures[idx] = None
+                        if err is not None:
+                            errors.append(err)
+                    break
+                except BaseException as exc:
+                    if deferred_interrupt is None:
+                        deferred_interrupt = exc
+            if deferred_interrupt is not None:
+                raise deferred_interrupt
         for error in errors:
-            if error is not None:
-                raise error
+            raise error
         for b, n in zip(bindings, counts):
             lookup_op(
                 b.plan.handle,

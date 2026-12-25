@@ -222,7 +222,9 @@ def make_plan(
                 + len(geometry.offsets[index])
             ) * 8
             scratch = (
-                scratch_buffer_spec("engram", nbytes=scratch_bytes, device=caps.device),
+                scratch_buffer_spec(
+                    "engram", nbytes=scratch_bytes, device=caps.device, alignment=16
+                ),
             )
             state = current_prepared_state()
             resident = 0

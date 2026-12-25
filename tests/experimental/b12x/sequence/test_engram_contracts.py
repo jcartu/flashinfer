@@ -429,51 +429,278 @@ def test_engram_fake_ops_validate_cuda_meta_and_symint():
 
 
 def test_disk_table_empty_tp_rank_require_complete(monkeypatch):
-    class _EmptyRankCache:
-        def __init__(self, **kwargs):
-            self.weight = torch.zeros((72, 256), dtype=torch.uint8)
-            self.scale = None
-            self.shard_start = kwargs["shard_start"]
-            self.shard_end = kwargs["shard_end"]
-            self.shard_rows = kwargs["shard_rows"]
-            self.shard_count = (
-                kwargs["table_rows"] + self.shard_rows - 1
-            ) // self.shard_rows
-            self._lock = threading.RLock()
-            self._frozen = False
+    real_cache_cls = disk_table.DiskRowCache
 
-        def require_complete(self):
-            pass
-
-        def close(self):
-            pass
+    def _make_real_cache(**kwargs):
+        cache = object.__new__(real_cache_cls)
+        cache.weight = torch.zeros((72, 256), dtype=torch.uint8)
+        cache.scale = (
+            None
+            if kwargs["scale_row_bytes"] == 0
+            else torch.zeros((72, 8), dtype=torch.uint8)
+        )
+        cache.shard_start = kwargs["shard_start"]
+        cache.shard_end = kwargs["shard_end"]
+        cache.shard_rows = kwargs["shard_rows"]
+        cache.table_rows = kwargs["table_rows"]
+        cache.scale_row_bytes = kwargs["scale_row_bytes"]
+        cache.shard_count = (
+            kwargs["table_rows"] + cache.shard_rows - 1
+        ) // cache.shard_rows
+        cache._lock = threading.RLock()
+        cache._frozen = False
+        cache._closed = False
+        cache._sources = set()
+        cache._gds = None
+        cache._reader = None
+        cache._native = None
+        cache._scale_allocation = None
+        cache._weight_allocation = None
+        cache._transaction_thread = None
+        cache._cache_used = False
+        return cache
 
     def _mapped_scales(shape, dtype, device):
         del device
         host = torch.zeros(shape, dtype=dtype)
         return SimpleNamespace(host_view=host, device_view=host, close=lambda: None)
 
-    monkeypatch.setattr(disk_table, "DiskRowCache", _EmptyRankCache)
+    monkeypatch.setattr(disk_table, "DiskRowCache", _make_real_cache)
     monkeypatch.setattr(disk_table, "MappedHostAllocation", _mapped_scales)
     monkeypatch.setattr(_disk, "_require_disk_eager", lambda _: None)
-    state = object.__new__(_impl._State)
-    for name, value in dict(
-        caps=SimpleNamespace(device=torch.device("cuda:0"), max_tokens=3),
-        table_rows=10,
-        shard_start=10,
-        shard_end=10,
-        shard_rows=4,
-        compact_rows=True,
-        resident_scales=True,
-    ).items():
-        object.__setattr__(state, name, value)
 
-    table = engram.DiskTable(state, shard_rows=4, resident_scales=True)
+    def _make_state(shard_start: int, shard_end: int, *, resident_scales: bool):
+        state = object.__new__(_impl._State)
+        for name, value in dict(
+            caps=SimpleNamespace(device=torch.device("cuda:0"), max_tokens=3),
+            table_rows=10,
+            shard_start=shard_start,
+            shard_end=shard_end,
+            shard_rows=4,
+            compact_rows=True,
+            resident_scales=resident_scales,
+        ).items():
+            object.__setattr__(state, name, value)
+        return state
+
+    # Empty TP rank [10, 10) with shard_rows=4 exercises real DiskRowCache.require_complete and freeze.
+    for resident_scales in (True, False):
+        table = engram.DiskTable(
+            _make_state(10, 10, resident_scales=resident_scales),
+            shard_rows=4,
+            resident_scales=resident_scales,
+        )
+        try:
+            table.require_complete()
+            table.freeze()
+            assert table._cache._frozen is True
+        finally:
+            table.close()
+
+    # Nonempty partial shard [8, 10) with shard_rows=4 still requires weight shard 2.
+    nonempty = engram.DiskTable(
+        _make_state(8, 10, resident_scales=True),
+        shard_rows=4,
+        resident_scales=True,
+    )
     try:
-        # Empty TP rank (shard_start == shard_end == 10 with shard_rows == 4) needs no scale shards.
-        table.require_complete()
+        with pytest.raises(ValueError, match="missing disk weight shard 2"):
+            nonempty.require_complete()
+        with pytest.raises(ValueError, match="missing disk weight shard 2"):
+            nonempty.freeze()
     finally:
-        table.close()
+        nonempty.close()
+
+
+def test_run_lookups_keeps_transactions_open_on_interrupt_and_submit_failure(
+    monkeypatch,
+):
+    from concurrent.futures import Future, ThreadPoolExecutor
+
+    worker_started = threading.Event()
+    release_worker = threading.Event()
+    worker_saw_active_at_exit: list[bool] = []
+    tx_events: list[tuple[str, str]] = []
+
+    class _TrackedCache:
+        def __init__(self, label: str, *, block_worker: bool = False):
+            self.label = label
+            self.block_worker = block_worker
+            self.active = False
+            self._lock = threading.RLock()
+
+        @contextmanager
+        def transaction(self):
+            with self._lock:
+                self.active = True
+                tx_events.append(("enter", self.label))
+                try:
+                    yield self
+                finally:
+                    tx_events.append(("exit", self.label))
+                    self.active = False
+
+        def _stage_ids(self, ids, count):
+            assert self.active
+
+        def _read_staged(self, count):
+            assert self.active
+            if self.block_worker:
+                worker_started.set()
+                assert release_worker.wait(timeout=5.0)
+                worker_saw_active_at_exit.append(self.active)
+                tx_events.append(("worker_done", self.label))
+
+    def _make_binding(cache):
+        table = SimpleNamespace(_cache=cache, _require_open=lambda: None)
+        return _impl.LookupBinding(
+            _state=None,
+            weight=torch.zeros((24, 256), dtype=torch.float8_e4m3fn),
+            scale_bytes=torch.zeros((24, 8), dtype=torch.uint8),
+            hash_ids=torch.zeros((1, 24), dtype=torch.int64),
+            num_tokens=torch.ones((1,), dtype=torch.int32),
+            out=torch.zeros((1, 6144), dtype=torch.bfloat16),
+            plan=SimpleNamespace(handle=0),
+            disk_table=table,
+        )
+
+    # Case 1: KeyboardInterrupt while waiting on f.exception() must keep transactions open until worker exits.
+    c0 = _TrackedCache("A")
+    c1 = _TrackedCache("B", block_worker=True)
+    b0, b1 = _make_binding(c0), _make_binding(c1)
+
+    with ThreadPoolExecutor(max_workers=2) as real_pool:
+        real_exception = Future.exception
+        interrupted = {"once": False}
+
+        def _interrupting_exception(self, timeout=None):
+            if not interrupted["once"]:
+                interrupted["once"] = True
+                assert worker_started.wait(timeout=5.0)
+                # Release worker on a short delay while caller handles KeyboardInterrupt.
+                threading.Timer(0.05, release_worker.set).start()
+                raise KeyboardInterrupt("simulated interrupt")
+            return real_exception(self, timeout=timeout)
+
+        monkeypatch.setattr(Future, "exception", _interrupting_exception)
+        monkeypatch.setattr(_impl, "_READ_POOL", real_pool)
+        with pytest.raises(KeyboardInterrupt, match="simulated interrupt"):
+            _impl.run_lookups((b0, b1), (1, 1))
+        assert worker_saw_active_at_exit == [True]
+        assert not c0.active and not c1.active
+        done_idx = tx_events.index(("worker_done", "B"))
+        assert done_idx < tx_events.index(("exit", "A"))
+        assert done_idx < tx_events.index(("exit", "B"))
+        monkeypatch.setattr(Future, "exception", real_exception)
+
+    # Case 2: Submit failure after enqueueing work must still drain the running worker before exiting transactions.
+    worker_started.clear()
+    release_worker.clear()
+    worker_saw_active_at_exit.clear()
+    tx_events.clear()
+    d0 = _TrackedCache("X")
+    d1 = _TrackedCache("Y", block_worker=True)
+    d2 = _TrackedCache("Z")
+    bd0, bd1, bd2 = _make_binding(d0), _make_binding(d1), _make_binding(d2)
+
+    with ThreadPoolExecutor(max_workers=2) as real_pool:
+        calls = {"n": 0}
+
+        class _EnqueueThenRaisePool:
+            def submit(self, fn, *args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    real_pool.submit(fn, *args, **kwargs)
+                    assert worker_started.wait(timeout=5.0)
+                    threading.Timer(0.05, release_worker.set).start()
+                    raise RuntimeError("submit failed after enqueue")
+                raise RuntimeError("submit failed on second worker")
+
+        monkeypatch.setattr(_impl, "_READ_POOL", _EnqueueThenRaisePool())
+        with pytest.raises(RuntimeError, match="submit failed after enqueue"):
+            _impl.run_lookups((bd0, bd1, bd2), (1, 1, 1))
+        assert worker_saw_active_at_exit == [True]
+        assert not d0.active and not d1.active and not d2.active
+        done_idx = tx_events.index(("worker_done", "Y"))
+        assert done_idx < tx_events.index(("exit", "X"))
+        assert done_idx < tx_events.index(("exit", "Y"))
+        assert done_idx < tx_events.index(("exit", "Z"))
+
+    # Case 3: Submit failure before enqueue cancels the pending future without hanging.
+    tx_events.clear()
+    e0 = _TrackedCache("P")
+    e1 = _TrackedCache("Q")
+    be0, be1 = _make_binding(e0), _make_binding(e1)
+
+    class _ImmediateFailPool:
+        def submit(self, fn, *args, **kwargs):
+            raise RuntimeError("submit failed before enqueue")
+
+    monkeypatch.setattr(_impl, "_READ_POOL", _ImmediateFailPool())
+    with pytest.raises(RuntimeError, match="submit failed before enqueue"):
+        _impl.run_lookups((be0, be1), (1, 1))
+    assert not e0.active and not e1.active
+
+    # Case 4: Submit failure after enqueue before worker starts cancels the future so the worker skips cache access.
+    tx_events.clear()
+    queued_tasks: list[tuple] = []
+    read_called: list[str] = []
+
+    class _RecordingCache(_TrackedCache):
+        def _read_staged(self, count):
+            read_called.append(self.label)
+            super()._read_staged(count)
+
+    f0 = _RecordingCache("M")
+    f1 = _RecordingCache("N")
+    bf0, bf1 = _make_binding(f0), _make_binding(f1)
+
+    class _DeferredQueueFailPool:
+        def submit(self, fn, *args, **kwargs):
+            queued_tasks.append((fn, args, kwargs))
+            raise RuntimeError("submit failed after deferred enqueue")
+
+    monkeypatch.setattr(_impl, "_READ_POOL", _DeferredQueueFailPool())
+    with pytest.raises(RuntimeError, match="submit failed after deferred enqueue"):
+        _impl.run_lookups((bf0, bf1), (1, 1))
+    assert not f0.active and not f1.active
+    assert len(queued_tasks) == 1
+    # Running the late-dequeued callback after transactions closed must exit immediately without touching the cache.
+    fn, args, kwargs = queued_tasks[0]
+    fn(*args, **kwargs)
+    assert read_called == []
+
+
+def test_engram_rejects_unaligned_contiguous_views_on_cpu():
+    # Validate _need alignment guard directly against 2-byte offset contiguous BF16 view.
+    backing = torch.zeros((4 * 6144 + 8,), dtype=torch.bfloat16)
+    unaligned_out = backing[1 : 1 + 4 * 6144].view(4, 6144)
+    assert unaligned_out.is_contiguous()
+    assert unaligned_out.data_ptr() % 16 == 2
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        _impl._need(
+            "out", unaligned_out, (4, 6144), torch.bfloat16, torch.device("cpu")
+        )
+
+    # Validate plan scratch buffer requests 16-byte alignment (even with odd max_tokens).
+    geometry = engram.build_geometry(base_table_size=101, compressed_vocab_size=32)
+    plan = engram.plan(
+        engram.Caps(
+            device=torch.device("cuda:0"),
+            max_tokens=5,
+            max_seqs=2,
+            max_requests=2,
+            vocab_size=32,
+            layer_id=1,
+            tp_size=1,
+            tp_rank=0,
+        ),
+        token_map=list(range(32)),
+        geometry=geometry,
+    )
+    specs = plan.scratch_specs()
+    assert len(specs) == 1
+    assert specs[0].alignment == 16
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -775,7 +1002,61 @@ def test_raw_hash_and_lookup_ops_validate_operands_and_preserve_canary_on_cuda()
                 True,
             )
 
-        # Raw hash_op with prepared_tokens > max_tokens, bad shape, or aliased buffers must raise.
+        # Offset contiguous BF16 output view (2 bytes past 16B boundary) must fail at bind_lookup and lookup_op.
+        unaligned_out = out_backing.view(-1)[1 : 1 + 4 * 6144].view(4, 6144)
+        assert unaligned_out.is_contiguous() and unaligned_out.data_ptr() % 16 == 2
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            engram.bind_lookup(
+                lookup_plan,
+                weight=weight,
+                scales=scales,
+                hash_ids=hashes,
+                num_tokens=nt,
+                out=unaligned_out,
+            )
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            engram.lookup_op(
+                lookup_plan.handle,
+                weight,
+                scales,
+                hashes,
+                nt,
+                unaligned_out,
+                4,
+                True,
+            )
+
+        # Raw hash_op with prepared_tokens > max_tokens, bad shape, unaligned view, or aliased buffers must raise.
+        unaligned_mask = torch.ones((5,), dtype=torch.bool, device=device)[1:]
+        assert unaligned_mask.is_contiguous() and unaligned_mask.data_ptr() % 16 == 1
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            engram.bind(
+                hash_plan,
+                scratch=scratch,
+                token_ids=t_ids,
+                token_mask=unaligned_mask,
+                query_start_loc=starts,
+                request_slots=slots,
+                committed_history=history,
+                num_seqs=ns,
+                num_tokens=nt,
+                hash_ids=hashes,
+            )
+        with pytest.raises(ValueError, match="16-byte aligned"):
+            engram.hash_op(
+                hash_plan.handle,
+                t_ids,
+                unaligned_mask,
+                starts,
+                slots,
+                history,
+                ns,
+                nt,
+                hashes,
+                hb.compressed,
+                hb.request_ids,
+                4,
+            )
         with pytest.raises(ValueError, match="token count exceeds capacity"):
             engram.hash_op(
                 hash_plan.handle,
@@ -821,3 +1102,69 @@ def test_raw_hash_and_lookup_ops_validate_operands_and_preserve_canary_on_cuda()
                 hb.request_ids,
                 4,
             )
+
+    # Odd max_tokens=5 must keep both compressed and request_ids scratch views 16-byte aligned for bind and raw hash_op.
+    odd_plan = engram.plan(
+        engram.Caps(
+            device=device,
+            max_tokens=5,
+            max_seqs=2,
+            max_requests=2,
+            vocab_size=32,
+            layer_id=1,
+            tp_size=1,
+            tp_rank=0,
+        ),
+        token_map=token_map,
+        geometry=geometry,
+    )
+    odd_scratch = torch.empty((4096,), dtype=torch.uint8, device=device)
+    odd_t_ids = torch.tensor([1, 2, 3, 4, 5], dtype=torch.int64, device=device)
+    odd_t_mask = torch.ones((5,), dtype=torch.bool, device=device)
+    odd_starts = torch.tensor([0, 3, 5], dtype=torch.int32, device=device)
+    odd_slots = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    odd_history = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int64, device=device)
+    odd_ns = torch.tensor([2], dtype=torch.int32, device=device)
+    odd_nt = torch.tensor([5], dtype=torch.int32, device=device)
+    odd_hashes = torch.full((5, 24), -99, dtype=torch.int64, device=device)
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=1
+    ) as odd_session:
+        odd_session.prepare(
+            (
+                odd_plan.request(
+                    name="engram-odd-max-tokens",
+                    prepare_call=lambda st: PreparedCall(run=lambda: None),
+                ),
+            )
+        )
+        odd_binding = engram.bind(
+            odd_plan,
+            scratch=odd_scratch,
+            token_ids=odd_t_ids,
+            token_mask=odd_t_mask,
+            query_start_loc=odd_starts,
+            request_slots=odd_slots,
+            committed_history=odd_history,
+            num_seqs=odd_ns,
+            num_tokens=odd_nt,
+            hash_ids=odd_hashes,
+        )
+        assert odd_binding.compressed.data_ptr() % 16 == 0
+        assert odd_binding.request_ids.data_ptr() % 16 == 0
+        engram.hash_op(
+            odd_plan.handle,
+            odd_t_ids,
+            odd_t_mask,
+            odd_starts,
+            odd_slots,
+            odd_history,
+            odd_ns,
+            odd_nt,
+            odd_hashes,
+            odd_binding.compressed,
+            odd_binding.request_ids,
+            5,
+        )
+        torch.cuda.synchronize(device)
+        assert torch.all(odd_hashes >= 0)
