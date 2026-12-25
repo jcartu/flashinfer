@@ -72,6 +72,36 @@ def _cpu_binding(monkeypatch, quantize, dense):
     return state, binding, scratch
 
 
+def test_block_fp8_record_stream_skips_capture_and_deduplicates_storage(monkeypatch):
+    recorded = []
+
+    class CudaView(torch.Tensor):
+        is_cuda = True
+
+        def record_stream(self, stream):
+            recorded.append((self.untyped_storage().data_ptr(), stream))
+
+    first = torch.empty(4).as_subclass(CudaView)
+    second = torch.empty(2).as_subclass(CudaView)
+    tensors = (first[:2], None, first[2:], second[1:], torch.empty(1))
+    stream = object()
+    capturing = Mock(return_value=True)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", capturing)
+    prep._record_stream_tensors(stream, tensors)
+    assert not recorded
+
+    capturing.return_value = False
+    prep._record_stream_tensors(stream, tensors)
+    assert recorded == [(first.data_ptr(), stream), (second.data_ptr(), stream)]
+
+    recorded.clear()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    capturing.side_effect = AssertionError("unexpected CUDA capture query")
+    prep._record_stream_tensors(stream, tensors)
+    assert recorded == [(first.data_ptr(), stream), (second.data_ptr(), stream)]
+
+
 def test_block_fp8_execution_context_orders_device_and_streams(monkeypatch):
     device = torch.device("cuda:1")
     active = {"device": None, "stream": None}
@@ -110,9 +140,12 @@ def test_block_fp8_execution_context_orders_device_and_streams(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device", partial(use, "device"))
     monkeypatch.setattr(torch.cuda, "stream", partial(use, "stream"))
     monkeypatch.setattr(torch.cuda, "Stream", SimpleNamespace)
-    monkeypatch.setattr(
-        torch.cuda, "ExternalStream", lambda raw, *, device: ("external", raw, device)
-    )
+
+    def external_stream(raw, *, device):
+        assert raw not in (0, 1, 2)
+        return ("external", raw, device)
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", external_stream)
     monkeypatch.setattr(
         torch.cuda, "default_stream", lambda device: ("default", device)
     )
@@ -123,6 +156,7 @@ def test_block_fp8_execution_context_orders_device_and_streams(monkeypatch):
 
     def fake_stream_get_device(handle):
         raw = int(handle)
+        assert raw not in (0, 1, 2)
         if raw == 1234:
             return cudart.cudaError_t.cudaSuccess, 1
         if raw == 5678:
@@ -135,6 +169,7 @@ def test_block_fp8_execution_context_orders_device_and_streams(monkeypatch):
         (stream, stream),
         (1234, ("external", 1234, device)),
         (0, ("default", device)),
+        (1, ("default", device)),
         (None, None),
     ):
         bfl.quantize_input(
@@ -149,6 +184,9 @@ def test_block_fp8_execution_context_orders_device_and_streams(monkeypatch):
         assert active == {"device": None, "stream": None}
         events.clear()
 
+    for requested in (2, torch.cuda.Stream(device=device, cuda_stream=2)):
+        with pytest.raises(ValueError, match="cudaStreamPerThread"):
+            state.run_binding(binding, stream=requested)
     with pytest.raises(ValueError, match="stream device differs"):
         state.run_binding(
             binding, stream=torch.cuda.Stream(device=torch.device("cuda:0"))
@@ -159,6 +197,17 @@ def test_block_fp8_execution_context_orders_device_and_streams(monkeypatch):
         state.run_binding(binding, stream=9999)
     assert not events
     assert active == {"device": None, "stream": None}
+
+
+def test_block_fp8_alias_check_computes_one_interval_per_nonempty_tensor(monkeypatch):
+    pool = torch.empty(16)
+    writes = (pool[::4], pool[1:4])
+    reads = (pool[5:8], pool[9:12])
+    interval = Mock(wraps=block_fp8._byte_interval)
+    monkeypatch.setattr(block_fp8, "_byte_interval", interval)
+
+    block_fp8._check_no_aliasing((*writes, None, pool[:0]), (*reads, None, pool[:0]))
+    assert interval.call_count == len(writes) + len(reads)
 
 
 def _assert_prelaunch_guards(binding, scratch, bind, run):

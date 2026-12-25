@@ -371,47 +371,63 @@ def _byte_interval(tensor: torch.Tensor) -> tuple[int, int]:
 
 
 def _strided_1d_overlaps_contiguous_span(
-    vec: torch.Tensor, span_start: int, span_end: int
+    vec: torch.Tensor, v_start: int, span_start: int, span_end: int
 ) -> bool:
     elem = int(vec.element_size())
     step = int(vec.stride(0)) * elem
     if step <= elem:
         return True
-    v_start, _ = _byte_interval(vec)
     v_len = int(vec.shape[0])
     i_lo = max(0, (span_start - v_start - elem) // step + 1)
     i_hi = min(v_len - 1, (span_end - 1 - v_start) // step)
     return i_lo <= i_hi
 
 
-def _tensors_overlap(left: torch.Tensor, right: torch.Tensor) -> bool:
-    if left.numel() == 0 or right.numel() == 0 or left.device != right.device:
+def _alias_intervals(tensors):
+    intervals = []
+    for tensor in tensors:
+        if tensor is not None and (numel := tensor.numel()):
+            start, end = _byte_interval(tensor)
+            dense = numel * tensor.element_size() == end - start
+            intervals.append((tensor, start, end, dense))
+    return intervals
+
+
+def _intervals_overlap(
+    left: torch.Tensor,
+    left_start: int,
+    left_end: int,
+    left_dense: bool,
+    right: torch.Tensor,
+    right_start: int,
+    right_end: int,
+    right_dense: bool,
+) -> bool:
+    if (
+        left_end <= right_start
+        or right_end <= left_start
+        or left.device != right.device
+    ):
         return False
-    left_start, left_end = _byte_interval(left)
-    right_start, right_end = _byte_interval(right)
-    if left_end <= right_start or right_end <= left_start:
-        return False
-    left_dense = left.numel() * left.element_size() == left_end - left_start
-    right_dense = right.numel() * right.element_size() == right_end - right_start
     if left.ndim == 1 and right_dense:
-        return _strided_1d_overlaps_contiguous_span(left, right_start, right_end)
+        return _strided_1d_overlaps_contiguous_span(
+            left, left_start, right_start, right_end
+        )
     if right.ndim == 1 and left_dense:
-        return _strided_1d_overlaps_contiguous_span(right, left_start, left_end)
+        return _strided_1d_overlaps_contiguous_span(
+            right, right_start, left_start, left_end
+        )
     return True
 
 
 def _check_no_aliasing(writes, reads) -> None:
-    write_tensors = [
-        tensor for tensor in writes if tensor is not None and tensor.numel() > 0
-    ]
-    read_tensors = [
-        tensor for tensor in reads if tensor is not None and tensor.numel() > 0
-    ]
+    write_intervals = _alias_intervals(writes)
+    read_intervals = _alias_intervals(reads)
     for left, right in chain(
-        combinations(write_tensors, 2),
-        product(write_tensors, read_tensors),
+        combinations(write_intervals, 2),
+        product(write_intervals, read_intervals),
     ):
-        if _tensors_overlap(left, right):
+        if _intervals_overlap(*left, *right):
             raise ValueError(
                 "block-FP8 writable outputs/scratch must not overlap inputs or each other"
             )

@@ -144,10 +144,17 @@ def _validate_raw_cuda_stream_device(raw_stream: int, device: torch.device) -> N
 def _record_stream_tensors(
     torch_stream: torch.cuda.Stream | None, tensors: Iterable[torch.Tensor | None]
 ) -> None:
-    if torch_stream is None:
+    if torch_stream is None or (
+        torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    ):
         return
+    seen_storages: set[int] = set()
     for tensor in tensors:
         if tensor is not None and tensor.is_cuda:
+            storage_ptr = int(tensor.untyped_storage().data_ptr())
+            if storage_ptr in seen_storages:
+                continue
+            seen_storages.add(storage_ptr)
             tensor.record_stream(torch_stream)
 
 
@@ -155,9 +162,9 @@ def _record_stream_tensors(
 def _execution_context(device: torch.device, stream: object | None):
     """Enter the target CUDA device and optional explicit stream context.
 
-    Callers passing a raw nonzero CUDA stream handle must keep that stream
-    alive until every tensor recorded on it (including persistent weights) is
-    freed.
+    Raw handles 0 and 1 (cudaStreamLegacy) select the device's default stream.
+    Keep external streams alive until every tensor recorded on them (including
+    persistent weights) is freed.
     """
     torch_stream = None
     with ExitStack() as stack:
@@ -169,6 +176,10 @@ def _execution_context(device: torch.device, stream: object | None):
                         raise ValueError(
                             "block-FP8 stream device differs from prepared device"
                         )
+                    if getattr(stream, "cuda_stream", None) == 2:
+                        raise ValueError(
+                            "block-FP8 does not support cudaStreamPerThread"
+                        )
                     torch_stream = stream
                 else:
                     if isinstance(stream, bool):
@@ -178,7 +189,11 @@ def _execution_context(device: torch.device, stream: object | None):
                         raise ValueError(
                             f"block-FP8 stream handle must be nonnegative, got {raw_stream}"
                         )
-                    if raw_stream is None or raw_stream == 0:
+                    if raw_stream == 2:
+                        raise ValueError(
+                            "block-FP8 does not support cudaStreamPerThread"
+                        )
+                    if raw_stream is None or raw_stream in (0, 1):
                         torch_stream = torch.cuda.default_stream(device)
                     else:
                         _validate_raw_cuda_stream_device(raw_stream, device)
@@ -279,18 +294,12 @@ class _BlockFP8ExecutionState:
         m = int(source_2d.shape[0])
         physical_k = _physical_mxfp8_k(self.query.in_features)
         out_dtype = _dtype(self.query.output_dtype)
-        if (
-            output.shape != (m, self.query.out_features, 1)
-            or output.dtype != out_dtype
-            or output.device != self.device
-        ):
-            raise ValueError("block-FP8 output differs from prepared capacity")
         _module__lib_dense_gemm_preparation._require_dense_value(
             output,
             (m, self.query.out_features, 1),
             out_dtype,
             self.device,
-            "C",
+            "block-FP8 output",
         )
         policy = self.dense.lowering.policy
         if (
@@ -326,6 +335,7 @@ class _BlockFP8ExecutionState:
         source_2d,
         weight,
         physical_k,
+        *,
         x_q,
         output,
         workspace,
@@ -394,12 +404,12 @@ class _BlockFP8ExecutionState:
                 source_2d,
                 weight,
                 physical_k,
-                binding.x_q,
-                binding.output,
-                binding.workspace,
-                binding.bias,
-                torch_stream,
-                stream,
+                x_q=binding.x_q,
+                output=binding.output,
+                workspace=binding.workspace,
+                bias=binding.bias,
+                torch_stream=torch_stream,
+                stream=stream,
             )
 
     def run(self, source, packed_weight, *, bias=None, workspace=None, stream=None):
@@ -429,12 +439,12 @@ class _BlockFP8ExecutionState:
                 source_2d,
                 weight,
                 physical_k,
-                None,
-                output,
-                workspace,
-                bias,
-                torch_stream,
-                stream,
+                x_q=None,
+                output=output,
+                workspace=workspace,
+                bias=bias,
+                torch_stream=torch_stream,
+                stream=stream,
             )
 
 
