@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -56,9 +56,12 @@ def test_projection_state_run_rejects_mismatched_ndim_device_heads_rows_and_dtyp
         out_bf16 = torch.empty(4, 16, 576, dtype=torch.bfloat16)
         out_fp8 = torch.empty(4, 16, 576, dtype=torch.float8_e4m3fn)
 
-        # 1. Wrong ndim raises ValueError (not IndexError).
-        with pytest.raises(ValueError, match="shape \\[H,M,192\\]"):
-            state.run(torch.empty(16, dtype=torch.bfloat16), weight, q_pe, out_bf16)
+        # 1. Both rank and K must match the compiled projection.
+        for shape in ((16,), (16, 4, 256)):
+            with pytest.raises(ValueError, match=r"q_nope must have shape \[H,M,192\]"):
+                state.run(
+                    torch.empty(shape, dtype=torch.bfloat16), weight, q_pe, out_bf16
+                )
 
         # 2. Wrong device raises ValueError before launch.
         with pytest.raises(ValueError, match="device, heads, or exact M"):
@@ -295,6 +298,46 @@ def test_projection_materialize_compile_and_run_scope_target_cuda_device(monkeyp
         )
 
 
+def _oversized_m_views(q_nope, q_pe, out):
+    stride_m = (1 << 31) + 193
+    return (
+        q_nope.as_strided(q_nope.shape, (q_nope.stride(0), stride_m, 1)),
+        q_pe.as_strided(q_pe.shape, (stride_m, q_pe.stride(1), 1)),
+        out.as_strided(out.shape, (stride_m, out.stride(1), 1)),
+    )
+
+
+def test_bf16_launcher_zeroes_singleton_m_strides(monkeypatch):
+    heads = 16
+    q_nope, q_pe, out = _oversized_m_views(
+        torch.empty(heads, 1, 192, dtype=torch.bfloat16),
+        torch.empty(1, heads, 64, dtype=torch.bfloat16),
+        torch.empty(1, heads, 576, dtype=torch.bfloat16),
+    )
+    weight = torch.empty(heads, 192, 512, dtype=torch.bfloat16)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "device", nullcontext)
+    launched = {}
+
+    def launch(*args):
+        names = bf16_mod._mla_query_projection_bf16_kernel.arg_names
+        launched.update(zip(names, args, strict=True))
+
+    bf16_mod._run_prepared(
+        q_nope,
+        weight,
+        q_pe,
+        None,
+        out,
+        launcher={(16, heads, 1): launch},
+        block_m=16,
+        output_fp8=False,
+    )
+    assert (launched["q_stride_h"], launched["q_stride_m"]) == (192, 0)
+    assert (launched["pe_stride_h"], launched["pe_stride_m"]) == (64, 0)
+    assert (launched["out_stride_h"], launched["out_stride_m"]) == (576, 0)
+
+
 def test_bf16_validate_rejects_int32_offset_overflow():
     class _StubCudaTensor:
         def __init__(self, shape, strides, dtype=torch.bfloat16, ptr=4096):
@@ -354,12 +397,18 @@ def test_prepared_plans_reject_mismatched_heads_and_output_dtype_on_cuda(
             mla_query_projection.run(q_nope8, w8, q_pe8, out_h8, plan=plan_bf16)
         assert torch.all(out_h8 == 3.0)
 
-        # MXFP8 also rejects misaligned base pointers before launch.
         if weight_format == "mxfp8":
+            # Matching K=256 operands are valid for BMM, not this K=192 plan.
+            q256 = q_nope16.new_empty((16, m, 256))
+            w256 = tuple(t.new_empty((16, 256, t.size(-1))) for t in w16)
+            out_ok = torch.full((m, 16, 576), 1.5, device="cuda", dtype=torch.bfloat16)
+            with pytest.raises(ValueError, match=r"q_nope must have shape \[H,M,192\]"):
+                mla_query_projection.run(q256, w256, q_pe16, out_ok, plan=plan_bf16)
+            assert torch.all(out_ok == 1.5)
+
             bad_ptr_q = torch.randn(16, m, 200, device="cuda", dtype=torch.bfloat16)[
                 ..., 1:193
             ]
-            out_ok = torch.full((m, 16, 576), 1.5, device="cuda", dtype=torch.bfloat16)
             with pytest.raises(ValueError, match="16-byte aligned"):
                 mla_query_projection.run(bad_ptr_q, w16, q_pe16, out_ok, plan=plan_bf16)
             assert torch.all(out_ok == 1.5)
@@ -426,7 +475,7 @@ def test_bf16_validate_rejects_misaligned_pointers_strides_and_overlapping_out_o
             out, _reference(padded_q, weight, q_pe), rtol=0.03, atol=0.03
         )
 
-    # 5. M=1 allows an odd stride on the size-1 dimension and matches exact parity.
+    # 5. M=1 permits odd strides, even beyond the launcher's int32 range.
     q1_raw = torch.randn(heads, 1, 192, device="cuda", dtype=torch.bfloat16)
     q1_odd_m_stride = q1_raw.as_strided((heads, 1, 192), (192, 193, 1))
     pe1 = torch.randn(1, heads, 64, device="cuda", dtype=torch.bfloat16)
@@ -434,9 +483,20 @@ def test_bf16_validate_rejects_misaligned_pointers_strides_and_overlapping_out_o
     with _prepared(weight, heads=heads, m=1, output_dtype=torch.bfloat16) as plan_m1:
         mla_query_projection.run(q1_odd_m_stride, weight, pe1, out1, plan=plan_m1)
         torch.cuda.synchronize()
-    torch.testing.assert_close(
-        out1, _reference(q1_raw, weight, pe1), rtol=0.03, atol=0.03
-    )
+        torch.testing.assert_close(
+            out1, _reference(q1_raw, weight, pe1), rtol=0.03, atol=0.03
+        )
+
+        # One nonzero term per head makes the reference exact in BF16.
+        q1_raw.zero_()
+        q1_raw[:, 0].diagonal().fill_(1)
+        out1.fill_(float("nan"))
+        q_large, pe_large, out_large = _oversized_m_views(q1_raw, pe1, out1)
+        mla_query_projection.run(q_large, weight, pe_large, out_large, plan=plan_m1)
+        torch.cuda.synchronize()
+        torch.testing.assert_close(
+            out1, _reference(q1_raw, weight, pe1), rtol=0, atol=0
+        )
 
     with _prepared(
         weight, heads=heads, m=m, output_dtype=torch.float8_e4m3fn
@@ -521,7 +581,16 @@ def test_mla_query_projection_executes_on_non_current_cuda_device(
             )
             out.fill_(float("nan"))
             mla_query_projection.run(q_nope, weight, q_pe, out, plan=declaration)
-    torch.cuda.synchronize(target)
-    torch.testing.assert_close(
-        out, _reference(q_nope, weight, q_pe), rtol=0.03, atol=0.03
-    )
+            torch.cuda.synchronize(target)
+            expected = _reference(q_nope, weight, q_pe)
+            torch.testing.assert_close(out, expected, rtol=0.03, atol=0.03)
+
+            stream = torch.cuda.Stream(device=target)
+            out.fill_(float("nan"))
+            stream.wait_stream(torch.cuda.current_stream(target))
+            assert torch.cuda.current_device() == 0
+            mla_query_projection.run(
+                q_nope, weight, q_pe, out, plan=declaration, stream=stream
+            )
+            stream.synchronize()
+            torch.testing.assert_close(out, expected, rtol=0.03, atol=0.03)

@@ -234,6 +234,7 @@ def _run_prepared(
         else torch.cuda.device(q_nope.device)
     )
     with context:
+        # Unused singleton M strides need not fit Triton's aligned int32 arguments.
         launcher[(_LATENT_DIM // _BLOCK_N, heads, 1)](
             q_nope,
             weight,
@@ -242,12 +243,12 @@ def _run_prepared(
             out,
             m,
             q_nope.stride(0),
-            q_nope.stride(1),
+            q_nope.stride(1) if m > 1 else 0,
             weight.stride(0),
             weight.stride(1),
-            q_pe.stride(0),
+            q_pe.stride(0) if m > 1 else 0,
             q_pe.stride(1),
-            out.stride(0),
+            out.stride(0) if m > 1 else 0,
             out.stride(1),
             output_fp8,
             _NOPE_DIM,

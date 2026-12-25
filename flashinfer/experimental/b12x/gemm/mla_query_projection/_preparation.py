@@ -70,7 +70,7 @@ class _ProjectionExecutionState:
     launch: object
 
     def run(self, q_nope, weight, q_pe, out, *, q_scale=None, stream=None):
-        if q_nope.ndim != 3:
+        if q_nope.ndim != 3 or int(q_nope.shape[2]) != 192:
             raise ValueError(
                 f"q_nope must have shape [H,M,192], got {tuple(q_nope.shape)}"
             )
