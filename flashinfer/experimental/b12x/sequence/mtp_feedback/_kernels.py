@@ -6,8 +6,10 @@ import torch
 import triton
 import triton.language as tl
 
-from b12x.preparation.types import plan_from_handle, require_prepared
+from b12x.preparation.types import Plan, plan_from_handle, require_prepared
 from ._cute_prefill_config import require_qwen_cute_tensors
+from ._impl import _validate_eps
+from ._preparation import validate_static_tensors
 
 
 @triton.jit
@@ -280,12 +282,56 @@ def _mtp_feedback_fake(
     eps: float,
     plan_handle: int,
 ) -> None:
-    del token_embedding, multi_state, token_norm_weight, state_norm_weight
-    del embedding_fc_weight, hidden_fc_weight, scratch, output, eps, plan_handle
+    plan = plan_from_handle(int(plan_handle))
+    if not isinstance(plan, Plan):
+        raise TypeError(
+            f"sequence.mtp_feedback requires a Plan, got {type(plan).__name__}"
+        )
+    if plan.component_id != "sequence.mtp_feedback":
+        raise ValueError(
+            f"plan belongs to {plan.component_id}, not sequence.mtp_feedback"
+        )
+    prepared = plan._prepared
+    if prepared is not None and prepared.closed:
+        raise RuntimeError("sequence.mtp_feedback plan resources have been released")
+    plan_device = (
+        prepared.state.layout.caps.device
+        if prepared is not None
+        else torch.device(plan._device)
+    )
+    all_tensors = (
+        token_embedding,
+        multi_state,
+        token_norm_weight,
+        state_norm_weight,
+        embedding_fc_weight,
+        hidden_fc_weight,
+        scratch,
+        output,
+    )
+    all_meta = all(
+        isinstance(tensor, torch.Tensor) and tensor.device.type == "meta"
+        for tensor in all_tensors
+    )
+    validate_static_tensors(
+        plan.query,
+        plan_device,
+        token_embedding,
+        multi_state,
+        token_norm_weight,
+        state_norm_weight,
+        embedding_fc_weight,
+        hidden_fc_weight,
+        scratch,
+        output,
+        eps=eps,
+        allow_meta=all_meta,
+    )
 
 
 def run_mtp_feedback(*tensors, eps, plan):
-    torch.ops.b12x.mtp_feedback(*tensors, float(eps), plan.handle)
+    eps_value = eps if isinstance(eps, torch.SymFloat) else _validate_eps(eps)
+    torch.ops.b12x.mtp_feedback(*tensors, eps_value, plan.handle)
 
 
 __all__ = ["run_mtp_feedback"]
