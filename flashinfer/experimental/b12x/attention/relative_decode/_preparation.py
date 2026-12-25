@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import math
 
 import cuda.bindings.driver as cuda
@@ -16,18 +16,20 @@ from b12x._lib.compiler import KernelCompileSpec, run_compiled
 from b12x._lib.compiler import compile as b12x_compile
 from b12x._lib.device_constants import allocate_constant
 from b12x._lib.program_cache import program_cache
-from b12x._lib.scratch import ScratchBufferSpec
 from b12x._lib.utils.device import (
     _offline_compile_active,
     current_cuda_stream,
     get_active_sm_count,
 )
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+from b12x.preparation.types import current_plan
 
 from .._shared._relative_prep import (
     compile_key,
     fake_operand,
     kernel_operand,
+    make_dummy_part,
+    relative_scratch_specs,
     validate_and_normalize_sink,
     validate_operand,
 )
@@ -203,6 +205,22 @@ def _check_int32_dims_and_tma(
         raise ValueError(f"{name} must not be a conjugate view")
     if tensor.layout != torch.strided:
         raise ValueError(f"{name} must use strided layout, got {tensor.layout}")
+    if not tensor.is_meta and tensor.numel() > 0:
+        storage = tensor.untyped_storage()
+        storage_nbytes = int(storage.nbytes())
+        storage_base = int(storage.data_ptr())
+        interval = _tensor_byte_interval(tensor)
+        if interval is not None:
+            lo, hi = interval
+            if (
+                storage_nbytes <= 0
+                or lo < storage_base
+                or hi > storage_base + storage_nbytes
+            ):
+                raise ValueError(
+                    f"{name} reaches outside its backing storage "
+                    f"([{lo}, {hi}) vs [{storage_base}, {storage_base + storage_nbytes}))"
+                )
     for axis, dim in enumerate(tensor.shape):
         if dim > _MAX_INT32:
             raise ValueError(
@@ -507,47 +525,27 @@ def compile_relative_decode(query_payload, config_payload, ordinal):
     return programs
 
 
-def _make_dummy_part(
-    num_q_heads: int, head_dim: int, device: torch.device
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Minimal FP32 partial-buffer stand-ins used when split_kv is disabled."""
-    return (
-        allocate_constant(
-            (1, num_q_heads, 1, head_dim), dtype=torch.float32, device=device
-        ).zero_(),
-        allocate_constant(
-            (1, num_q_heads, 1, 2), dtype=torch.float32, device=device
-        ).zero_(),
-    )
-
-
 def scratch_specs(query: RelativeDecodeQuery, config: RelativeDecodeConfig, device):
     """FP32 split partials sized for the layer family's row capacity."""
-    dev = _resolve_cuda_device(device, name="device", check_available=False)
+    if isinstance(device, str) and device == "cpu":
+        dev = torch.device("cpu")
+    elif isinstance(device, torch.device) and device.type == "cpu":
+        dev = device
+    else:
+        dev = _resolve_cuda_device(device, name="device", check_available=False)
     TUNING.validate_query(query, None)
     TUNING.validate_config(query, config, None)
-    if not config.split_kv:
-        return ()
-    return (
-        ScratchBufferSpec(
-            name="relative_decode.o_part",
-            shape=(
-                query.max_total_q,
-                query.num_q_heads,
-                config.max_splits,
-                query.head_dim,
-            ),
-            dtype=torch.float32,
-            device=dev,
-            alignment=16,
-        ),
-        ScratchBufferSpec(
-            name="relative_decode.lse_part",
-            shape=(query.max_total_q, query.num_q_heads, config.max_splits, 2),
-            dtype=torch.float32,
-            device=dev,
-            alignment=8,
-        ),
+    return relative_scratch_specs(
+        "relative_decode",
+        split_kv=config.split_kv,
+        max_total_q=query.max_total_q,
+        num_q_heads=query.num_q_heads,
+        max_splits=config.max_splits,
+        head_dim=query.head_dim,
+        device=dev,
+        lse_last_dim=2,
+        o_alignment=16,
+        lse_alignment=8,
     )
 
 
@@ -586,6 +584,27 @@ def _to_kernel_operand(tensor: torch.Tensor, dtype, align: int):
     return kernel_operand(raw, dtype, align)
 
 
+def _tensor_layout_signature(tensors: tuple[torch.Tensor, ...]) -> tuple:
+    return tuple(
+        (
+            id(t),
+            t.data_ptr(),
+            t.untyped_storage().data_ptr(),
+            t.untyped_storage().nbytes(),
+            t.storage_offset(),
+            tuple(t.shape),
+            tuple(t.stride()),
+            t.dtype,
+            t.device,
+            t.requires_grad,
+            t.is_inference(),
+            t.is_neg(),
+            t.is_conj(),
+        )
+        for t in tensors
+    )
+
+
 @dataclass(frozen=True, kw_only=True)
 class Binding:
     plan: Plan
@@ -607,6 +626,24 @@ class Binding:
     o_part: torch.Tensor
     lse_part: torch.Tensor
     softmax_scale: float
+    _validated_state_id: int | None = field(default=None, repr=False, compare=False)
+    _validated_scale: float | None = field(default=None, repr=False, compare=False)
+    _validated_sig: tuple | None = field(default=None, repr=False, compare=False)
+    _validated_raw_scratch: tuple[torch.Tensor, torch.Tensor] | None = field(
+        default=None, repr=False, compare=False
+    )
+    _validated_raw_sink: torch.Tensor | None = field(
+        default=None, repr=False, compare=False
+    )
+    _validated_sink_view: torch.Tensor | None = field(
+        default=None, repr=False, compare=False
+    )
+    _validated_sink_view_layout: tuple[tuple[int, ...], tuple[int, ...]] | None = field(
+        default=None, repr=False, compare=False
+    )
+    _validated_prepared: object | None = field(default=None, repr=False, compare=False)
+    _has_grad_operand: bool = field(default=True, repr=False, compare=False)
+    _has_inference_writable: bool = field(default=True, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -619,6 +656,24 @@ class PreparedRelativeDecode:
     dummy_staged: torch.Tensor
     dummy_page_table: torch.Tensor
     dummy_state_rows: torch.Tensor
+    o_part_shape: tuple[int, ...] | None = field(default=None, init=False, repr=False)
+    lse_part_shape: tuple[int, ...] | None = field(default=None, init=False, repr=False)
+    _seen_prepared: object | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.config.split_kv:
+            q = self.query
+            c = self.config
+            object.__setattr__(
+                self,
+                "o_part_shape",
+                (q.max_total_q, q.num_q_heads, c.max_splits, q.head_dim),
+            )
+            object.__setattr__(
+                self,
+                "lse_part_shape",
+                (q.max_total_q, q.num_q_heads, c.max_splits, 2),
+            )
 
     def _validate_and_normalize_operands(
         self,
@@ -653,6 +708,9 @@ class PreparedRelativeDecode:
         torch.Tensor,
         torch.Tensor,
         float,
+        tuple[torch.Tensor, torch.Tensor] | None,
+        bool,
+        bool,
     ]:
         if not isinstance(plan, Plan):
             raise TypeError(f"plan must be a Plan, got {type(plan).__name__}")
@@ -661,11 +719,18 @@ class PreparedRelativeDecode:
                 f"plan is for component {plan.component_id!r}, expected {_COMPONENT!r}"
             )
         prepared = plan._prepared
+        expected_prepared = self._seen_prepared
         if prepared is not None:
             if prepared.closed:
                 raise RuntimeError("relative_decode plan has been closed")
             if prepared.state is not self:
                 raise ValueError("binding plan does not match this prepared state")
+            if expected_prepared is None:
+                object.__setattr__(self, "_seen_prepared", prepared)
+            elif prepared is not expected_prepared:
+                raise ValueError("binding plan does not match this prepared state")
+        elif expected_prepared is not None:
+            raise RuntimeError("relative_decode plan has been closed")
 
         query, cfg = self.query, self.config
         q_t = _require_tensor("q", q)
@@ -862,20 +927,20 @@ class PreparedRelativeDecode:
         raw_lse_part: torch.Tensor | None = None
         if already_bound:
             if cfg.split_kv:
-                specs = scratch_specs(query, cfg, self.device)
+                assert self.o_part_shape is not None and self.lse_part_shape is not None
                 raw_o_part = _require_tensor("o_part", o_part)
                 raw_lse_part = _require_tensor("lse_part", lse_part)
                 o_part_t = _normalize_scratch_buffer(
                     "o_part",
                     raw_o_part,
-                    expected_shape=specs[0].shape,
+                    expected_shape=self.o_part_shape,
                     device=self.device,
                     align=16,
                 )
                 lse_part_t = _normalize_scratch_buffer(
                     "lse_part",
                     raw_lse_part,
-                    expected_shape=specs[1].shape,
+                    expected_shape=self.lse_part_shape,
                     device=self.device,
                     align=8,
                 )
@@ -902,6 +967,7 @@ class PreparedRelativeDecode:
                 )
         else:
             if cfg.split_kv:
+                assert self.o_part_shape is not None and self.lse_part_shape is not None
                 if scratch is None or isinstance(scratch, torch.Tensor):
                     raise TypeError(
                         "split relative_decode requires a 2-buffer scratch sequence"
@@ -909,20 +975,19 @@ class PreparedRelativeDecode:
                 buffers = tuple(scratch)
                 if len(buffers) != 2:
                     raise ValueError("split relative_decode binds two scratch buffers")
-                specs = scratch_specs(query, cfg, self.device)
                 raw_o_part = _require_tensor("o_part", buffers[0])
                 raw_lse_part = _require_tensor("lse_part", buffers[1])
                 o_part_t = _normalize_scratch_buffer(
                     "o_part",
                     raw_o_part,
-                    expected_shape=specs[0].shape,
+                    expected_shape=self.o_part_shape,
                     device=self.device,
                     align=16,
                 )
                 lse_part_t = _normalize_scratch_buffer(
                     "lse_part",
                     raw_lse_part,
-                    expected_shape=specs[1].shape,
+                    expected_shape=self.lse_part_shape,
                     device=self.device,
                     align=8,
                 )
@@ -951,7 +1016,7 @@ class PreparedRelativeDecode:
             ("cu_seqlens_q", cu_seqlens_q_t),
             ("bias", bias_t),
             ("gate", gate_t),
-            ("sink", sink_norm),
+            ("sink", sink_t),
             ("gated", gated_t),
         ]
         writable_list: list[tuple[str, torch.Tensor]] = [("gated", gated_t)]
@@ -979,6 +1044,13 @@ class PreparedRelativeDecode:
         _check_writable_disjoint(writable_tuple, active_tuple)
         _check_autograd_contract(writable_tuple, active_tuple)
 
+        raw_scratch = (
+            (raw_o_part, raw_lse_part)
+            if (cfg.split_kv and raw_o_part is not None and raw_lse_part is not None)
+            else None
+        )
+        has_grad = any(t.requires_grad for _, t in active_tuple)
+        has_inf_writable = any(t.is_inference() for _, t in writable_tuple)
         return (
             sink_norm,
             staged_k_t,
@@ -988,7 +1060,80 @@ class PreparedRelativeDecode:
             o_part_t,
             lse_part_t,
             scale,
+            raw_scratch,
+            has_grad,
+            has_inf_writable,
         )
+
+    @staticmethod
+    def _binding_tensors_for_sig(
+        binding: Binding,
+        raw_scratch: tuple[torch.Tensor, torch.Tensor] | None,
+        raw_sink: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, ...]:
+        base = (
+            binding.q,
+            binding.new_k,
+            binding.new_v,
+            binding.k_cache,
+            binding.v_cache,
+            binding.staged_k,
+            binding.staged_v,
+            binding.page_table,
+            binding.state_rows,
+            binding.starts,
+            binding.cu_seqlens_q,
+            binding.bias,
+            binding.gate,
+            binding.sink,
+            binding.gated,
+            binding.o_part,
+            binding.lse_part,
+        )
+        if raw_sink is not None and raw_sink is not binding.sink:
+            base = (*base, raw_sink)
+        if raw_scratch is not None:
+            base = (*base, raw_scratch[0], raw_scratch[1])
+        return base
+
+    def _fast_path_valid(self, binding: Binding) -> bool:
+        if binding._validated_state_id != id(self) or binding._validated_sig is None:
+            return False
+        plan = binding.plan
+        if not isinstance(plan, Plan) or plan.component_id != _COMPONENT:
+            return False
+        prepared = plan._prepared
+        expected_prepared = (
+            binding._validated_prepared
+            if binding._validated_prepared is not None
+            else self._seen_prepared
+        )
+        if prepared is None:
+            if expected_prepared is not None:
+                return False
+        elif prepared.closed or prepared.state is not self:
+            return False
+        elif expected_prepared is not None and prepared is not expected_prepared:
+            return False
+        elif self._seen_prepared is None:
+            object.__setattr__(self, "_seen_prepared", prepared)
+        if (
+            type(binding.softmax_scale) is not float
+            or binding.softmax_scale != binding._validated_scale
+        ):
+            return False
+        if torch.autograd.forward_ad._current_level >= 0:
+            return False
+        if torch.is_grad_enabled() and binding._has_grad_operand:
+            return False
+        if not torch.is_inference_mode_enabled() and binding._has_inference_writable:
+            return False
+        tensors = self._binding_tensors_for_sig(
+            binding, binding._validated_raw_scratch, binding._validated_raw_sink
+        )
+        if any(not isinstance(t, torch.Tensor) for t in tensors):
+            return False
+        return _tensor_layout_signature(tensors) == binding._validated_sig
 
     def bind(
         self,
@@ -1021,6 +1166,9 @@ class PreparedRelativeDecode:
             o_part_t,
             lse_part_t,
             scale,
+            raw_scratch,
+            has_grad,
+            has_inf_writable,
         ) = self._validate_and_normalize_operands(
             plan=plan,
             scratch=scratch,
@@ -1042,7 +1190,7 @@ class PreparedRelativeDecode:
             softmax_scale=softmax_scale,
             already_bound=False,
         )
-        return Binding(
+        binding = Binding(
             plan=plan,
             q=q,
             new_k=new_k,
@@ -1062,42 +1210,120 @@ class PreparedRelativeDecode:
             o_part=o_part_t,
             lse_part=lse_part_t,
             softmax_scale=scale,
+            _validated_state_id=id(self),
+            _validated_scale=scale,
+            _validated_raw_scratch=raw_scratch,
+            _validated_raw_sink=sink if sink is not sink_norm else None,
+            _validated_sink_view=sink_norm if sink is not sink_norm else None,
+            _validated_sink_view_layout=(
+                (tuple(sink_norm.shape), tuple(sink_norm.stride()))
+                if sink is not sink_norm
+                else None
+            ),
+            _validated_prepared=plan._prepared,
+            _has_grad_operand=has_grad,
+            _has_inference_writable=has_inf_writable,
         )
+        sig = _tensor_layout_signature(
+            self._binding_tensors_for_sig(
+                binding, binding._validated_raw_scratch, binding._validated_raw_sink
+            )
+        )
+        object.__setattr__(binding, "_validated_sig", sig)
+        return binding
 
     def run(self, binding: Binding) -> torch.Tensor:
         if not isinstance(binding, Binding):
             raise TypeError("binding must be relative_decode.Binding")
-        (
-            sink_norm,
-            staged_k_t,
-            staged_v_t,
-            page_table_t,
-            state_rows_t,
-            o_part_t,
-            lse_part_t,
-            scale,
-        ) = self._validate_and_normalize_operands(
-            plan=binding.plan,
-            q=binding.q,
-            new_k=binding.new_k,
-            new_v=binding.new_v,
-            k_cache=binding.k_cache,
-            v_cache=binding.v_cache,
-            starts=binding.starts,
-            cu_seqlens_q=binding.cu_seqlens_q,
-            bias=binding.bias,
-            gate=binding.gate,
-            sink=binding.sink,
-            gated=binding.gated,
-            staged_k=binding.staged_k,
-            staged_v=binding.staged_v,
-            page_table=binding.page_table,
-            state_rows=binding.state_rows,
-            softmax_scale=binding.softmax_scale,
-            o_part=binding.o_part,
-            lse_part=binding.lse_part,
-            already_bound=True,
-        )
+        if self._fast_path_valid(binding):
+            sink_norm = binding.sink
+            staged_k_t = binding.staged_k
+            staged_v_t = binding.staged_v
+            page_table_t = binding.page_table
+            state_rows_t = binding.state_rows
+            o_part_t = binding.o_part
+            lse_part_t = binding.lse_part
+            scale = binding.softmax_scale
+        else:
+            if binding._validated_prepared is not None:
+                if binding._validated_prepared.closed:
+                    raise RuntimeError("relative_decode plan has been closed")
+                if (
+                    isinstance(binding.plan, Plan)
+                    and binding.plan._prepared is not binding._validated_prepared
+                ):
+                    if binding.plan._prepared is None:
+                        raise RuntimeError("relative_decode plan has been closed")
+                    raise ValueError("binding plan does not match this prepared state")
+            (
+                sink_norm,
+                staged_k_t,
+                staged_v_t,
+                page_table_t,
+                state_rows_t,
+                o_part_t,
+                lse_part_t,
+                scale,
+                _,
+                _,
+                _,
+            ) = self._validate_and_normalize_operands(
+                plan=binding.plan,
+                q=binding.q,
+                new_k=binding.new_k,
+                new_v=binding.new_v,
+                k_cache=binding.k_cache,
+                v_cache=binding.v_cache,
+                starts=binding.starts,
+                cu_seqlens_q=binding.cu_seqlens_q,
+                bias=binding.bias,
+                gate=binding.gate,
+                sink=binding.sink,
+                gated=binding.gated,
+                staged_k=binding.staged_k,
+                staged_v=binding.staged_v,
+                page_table=binding.page_table,
+                state_rows=binding.state_rows,
+                softmax_scale=binding.softmax_scale,
+                o_part=binding.o_part,
+                lse_part=binding.lse_part,
+                already_bound=True,
+            )
+            if (
+                binding._validated_raw_sink is not None
+                and binding._validated_state_id == id(self)
+                and binding.sink is binding._validated_sink_view
+                and binding._validated_sink_view_layout
+                == (tuple(binding.sink.shape), tuple(binding.sink.stride()))
+                and binding.sink.untyped_storage().data_ptr()
+                == binding._validated_raw_sink.untyped_storage().data_ptr()
+                and binding.sink.data_ptr() == binding._validated_raw_sink.data_ptr()
+                and binding.sink.storage_offset()
+                == binding._validated_raw_sink.storage_offset()
+            ):
+                _check_autograd_contract((), (("sink", binding._validated_raw_sink),))
+            if (
+                self.config.split_kv
+                and binding._validated_raw_scratch is not None
+                and binding._validated_state_id == id(self)
+            ):
+                raw_o, raw_lse = binding._validated_raw_scratch
+                extra_writable: list[tuple[str, torch.Tensor]] = []
+                if (
+                    isinstance(raw_o, torch.Tensor)
+                    and raw_o.untyped_storage().data_ptr()
+                    == o_part_t.untyped_storage().data_ptr()
+                ):
+                    extra_writable.append(("o_part", raw_o))
+                if (
+                    isinstance(raw_lse, torch.Tensor)
+                    and raw_lse.untyped_storage().data_ptr()
+                    == lse_part_t.untyped_storage().data_ptr()
+                ):
+                    extra_writable.append(("lse_part", raw_lse))
+                if extra_writable:
+                    extra_t = tuple(extra_writable)
+                    _check_autograd_contract(extra_t, extra_t)
         exec_tensors = {
             "q": binding.q,
             "new_k": binding.new_k,
@@ -1217,6 +1443,18 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
 
     def memory(config, detected):
         TUNING.validate_config(query, config, None)
+        try:
+            plan_in_scope = current_plan()
+        except RuntimeError:
+            plan_in_scope = None
+        if plan_in_scope is not None:
+            installed = plan_in_scope._prepared
+            if (
+                installed is not None
+                and isinstance(installed.state, PreparedRelativeDecode)
+                and installed.state._seen_prepared is None
+            ):
+                object.__setattr__(installed.state, "_seen_prepared", installed)
         ordinal = _validate_cuda_ordinal(
             detected.ordinal, name="detected.ordinal", check_available=False
         )
@@ -1237,7 +1475,9 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
                 config=config,
                 device=dev,
                 programs=programs,
-                dummy_part=_make_dummy_part(query.num_q_heads, query.head_dim, dev),
+                dummy_part=make_dummy_part(
+                    query.num_q_heads, query.head_dim, dev, lse_last_dim=2
+                ),
                 dummy_staged=allocate_constant(
                     (1, 1, query.num_kv_heads, query.head_dim),
                     dtype=torch.uint8,

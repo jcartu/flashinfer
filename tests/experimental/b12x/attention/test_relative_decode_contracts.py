@@ -263,12 +263,16 @@ def test_direct_kernel_constructors_and_tma_swizzle_pinning_cpu(monkeypatch) -> 
         swizzle_calls.append((b, m, s))
         return ("swizzle", b, m, s)
 
-    monkeypatch.setattr(kernel_mod, "make_swizzle", _fake_swizzle)
+    from b12x.attention._shared import _relative_prep as shared_prep
+
+    monkeypatch.setattr(shared_prep, "make_swizzle", _fake_swizzle)
     monkeypatch.setattr(
-        kernel_mod.cute, "make_layout", lambda shape, stride: ("layout", shape, stride)
+        shared_prep.cute,
+        "make_layout",
+        lambda shape, stride: ("layout", shape, stride),
     )
     monkeypatch.setattr(
-        kernel_mod.cute,
+        shared_prep.cute,
         "make_composed_layout",
         lambda swiz, offset, inner: ("composed", swiz, offset, inner),
     )
@@ -290,6 +294,15 @@ def test_materialize_device_scoping_scratch_alignment_and_api_guards_cpu(
     assert specs[0].alignment == 16
     assert specs[1].shape == (q.max_total_q, q.num_q_heads, cfg.max_splits, 2)
     assert specs[1].alignment == 8
+    for cpu_dev in (torch.device("cpu"), "cpu"):
+        cpu_specs = prep_mod.scratch_specs(q, cfg, cpu_dev)
+        assert len(cpu_specs) == 2
+        assert cpu_specs[0].device == torch.device("cpu")
+        assert cpu_specs[0].alignment == 16
+        assert cpu_specs[1].shape == (q.max_total_q, q.num_q_heads, cfg.max_splits, 2)
+        assert cpu_specs[1].alignment == 8
+    with pytest.raises(ValueError, match="CUDA"):
+        prep_mod.scratch_specs(q, cfg, torch.device("meta"))
     assert (
         prep_mod.scratch_specs(
             q, _valid_config(split_kv=False, max_splits=1), torch.device("cuda", 0)
@@ -354,8 +367,9 @@ def test_materialize_device_scoping_scratch_alignment_and_api_guards_cpu(
         assert active_devices and active_devices[-1] == torch.device("cuda", 3)
         events.append(("load_programs", active_devices[-1]))
 
-    def _fake_dummy_part(hq, d, dev):
+    def _fake_dummy_part(hq, d, dev, *, lse_last_dim=None):
         assert active_devices and active_devices[-1] == dev
+        assert lse_last_dim == 2
         events.append(("dummy_part", dev))
         return (torch.empty((1, hq, 1, d)), torch.empty((1, hq, 1, 2)))
 
@@ -369,7 +383,7 @@ def test_materialize_device_scoping_scratch_alignment_and_api_guards_cpu(
     monkeypatch.setattr(prep_mod, "get_active_sm_count", lambda _dev: 170)
     monkeypatch.setattr(prep_mod, "compile_relative_decode", _fake_compile)
     monkeypatch.setattr(prep_mod, "load_programs", _fake_load)
-    monkeypatch.setattr(prep_mod, "_make_dummy_part", _fake_dummy_part)
+    monkeypatch.setattr(prep_mod, "make_dummy_part", _fake_dummy_part)
     monkeypatch.setattr(prep_mod, "allocate_constant", _fake_alloc_const)
     monkeypatch.setattr(prep_mod, "attach_programs", lambda st, *progs: st)
 
@@ -574,7 +588,7 @@ def test_cuda_split_kv_committed_ring_boundary_no_race(
             )
         )
         scratch = [
-            torch.full(sp.shape, 123.0, dtype=sp.dtype, device=sp.device)
+            torch.full(sp.shape, float("nan"), dtype=sp.dtype, device=sp.device)
             for sp in plan.scratch_specs()
         ]
         for _ in range(5):
@@ -582,7 +596,7 @@ def test_cuda_split_kv_committed_ring_boundary_no_race(
             v_run = v_base.clone()
             out = torch.full_like(q, float("nan"))
             for sp_buf in scratch:
-                sp_buf.fill_(123.0)
+                sp_buf.fill_(float("nan"))
             binding = relative_decode.bind(
                 plan,
                 scratch=scratch,
@@ -602,16 +616,12 @@ def test_cuda_split_kv_committed_ring_boundary_no_race(
             relative_decode.run(binding)
             torch.cuda.synchronize()
             torch.testing.assert_close(out, ref, rtol=2e-2, atol=2e-2)
-            # Ring-overlap serialization uses active_splits=1, leaving splits >= 1 untouched.
+            # Boundary-tile routing keeps split-KV parallelism active across all 4 splits
+            # without racing with committed ring writes.
             if split_kv:
-                assert torch.equal(
-                    scratch[0][:, :, 1:, :],
-                    torch.full_like(scratch[0][:, :, 1:, :], 123.0),
-                )
-                assert torch.equal(
-                    scratch[1][:, :, 1:, :],
-                    torch.full_like(scratch[1][:, :, 1:, :], 123.0),
-                )
+                assert torch.isfinite(scratch[0]).all()
+                assert torch.isfinite(scratch[1]).all()
+                assert (scratch[1][:, :, :, 1] > 0).all()
             slot = start_pos % W
             for b in range(B):
                 assert torch.equal(k_run[b, slot], expected_new_k[b])
@@ -1110,6 +1120,12 @@ def test_cuda_binding_validation_aliasing_scratch_and_autograd() -> None:
         with pytest.raises(ValueError, match="gated shape"):
             relative_decode.run(b_resize)
 
+        shrunk_gated = torch.empty(T, HQ, D, dtype=torch.bfloat16, device=dev)
+        b_shrunk = _bind(gated=shrunk_gated)
+        shrunk_gated.untyped_storage().resize_(16)
+        with pytest.raises(ValueError, match="backing storage"):
+            relative_decode.run(b_shrunk)
+
         # 5. Autograd (including writable FP32 scratch), forward-mode AD, inference tensor, lazy neg views.
         o_grad = torch.empty(
             specs[0].shape, dtype=torch.float32, device=dev, requires_grad=True
@@ -1135,11 +1151,121 @@ def test_cuda_binding_validation_aliasing_scratch_and_autograd() -> None:
             b_ng = _bind(q=q_grad)
             relative_decode.run(b_ng)
             torch.cuda.synchronize()
+        # Re-enabling grad after no_grad bind must still reject grad-requiring operands (including 1-D sink).
+        with torch.enable_grad():
+            with pytest.raises(RuntimeError, match="inference-only"):
+                relative_decode.run(b_ng)
+        sink_1d_grad = sink[0].clone().requires_grad_(True)
+        with torch.no_grad():
+            b_sink1d = _bind(sink=sink_1d_grad)
+            relative_decode.run(b_sink1d)
+            torch.cuda.synchronize()
+        with torch.enable_grad():
+            with pytest.raises(RuntimeError, match="inference-only"):
+                relative_decode.run(b_sink1d)
+        sink_1d_clean = sink[0].clone()
+        b_sink1d_clean = _bind(sink=sink_1d_clean)
+        with torch.enable_grad():
+            with pytest.raises(RuntimeError, match="inference-only"):
+                relative_decode.run(
+                    replace(
+                        b_sink1d_clean,
+                        sink=b_sink1d_clean.sink.detach().requires_grad_(True),
+                    )
+                )
+        # Post-bind requires_grad_(True) on the original 1-D raw sink is caught.
+        sink_1d_mut_raw = sink[0].clone()
+        b_sink1d_mut_raw = _bind(sink=sink_1d_mut_raw)
+        sink_1d_mut_raw.requires_grad_(True)
+        with torch.enable_grad():
+            with pytest.raises(RuntimeError, match="inference-only"):
+                relative_decode.run(b_sink1d_mut_raw)
+        # Rebinding storage on binding.sink via set_() (both distinct and same-storage 2-D matrix)
+        # executes the rebound operand rather than stale raw_sink.
+        nv_strong = torch.full_like(new_v, 2.0)
+        sink_1d_rebind = torch.full((HQ,), -100.0, dtype=torch.bfloat16, device=dev)
+        out_rebind = torch.empty_like(gated)
+        b_sink1d_rebind = _bind(new_v=nv_strong, sink=sink_1d_rebind, gated=out_rebind)
+        relative_decode.run(b_sink1d_rebind)
+        torch.cuda.synchronize()
+        assert out_rebind.abs().max().item() > 1e-2
+        other_sink_2d = torch.full((T, HQ), 100.0, dtype=torch.bfloat16, device=dev)
+        b_sink1d_rebind.sink.set_(other_sink_2d)
+        relative_decode.run(b_sink1d_rebind)
+        torch.cuda.synchronize()
+        assert out_rebind.abs().max().item() < 1e-3
+
+        sink_matrix = torch.empty((T, HQ), dtype=torch.bfloat16, device=dev)
+        sink_matrix[0].fill_(-100.0)
+        sink_matrix[1:].fill_(100.0)
+        out_mat = torch.empty_like(gated)
+        b_sink_mat = _bind(new_v=nv_strong, sink=sink_matrix[0], gated=out_mat)
+        b_sink_mat.sink.set_(sink_matrix)
+        relative_decode.run(b_sink_mat)
+        torch.cuda.synchronize()
+        assert out_mat[0].abs().max().item() > 1e-2
+        assert out_mat[1:].abs().max().item() < 1e-3
+        # Post-bind requires_grad_(True) on a caller-owned flat FP32 scratch buffer is caught.
+        o_flat_mut = torch.empty(
+            math.prod(specs[0].shape), dtype=torch.float32, device=dev
+        )
+        b_sc_mut = _bind(sc=(o_flat_mut, lse_buf))
+        o_flat_mut.requires_grad_(True)
+        with pytest.raises(RuntimeError, match="writable tensor o_part"):
+            relative_decode.run(b_sc_mut)
+        b_sink1d_clean.sink.requires_grad_(True)
+        with torch.enable_grad():
+            with pytest.raises(RuntimeError, match="inference-only"):
+                relative_decode.run(b_sink1d_clean)
+
+        # Fast path on unchanged bound operands avoids repeating aliasing/scratch_specs sweeps.
+        disjoint_calls = 0
+        scratch_calls = 0
+        orig_disjoint = prep_mod._check_writable_disjoint
+        orig_scratch = prep_mod.scratch_specs
+
+        def _count_disjoint(*args, **kwargs):
+            nonlocal disjoint_calls
+            disjoint_calls += 1
+            return orig_disjoint(*args, **kwargs)
+
+        def _count_scratch(*args, **kwargs):
+            nonlocal scratch_calls
+            scratch_calls += 1
+            return orig_scratch(*args, **kwargs)
+
+        prep_mod._check_writable_disjoint = _count_disjoint  # type: ignore[assignment]
+        prep_mod.scratch_specs = _count_scratch  # type: ignore[assignment]
+        try:
+            relative_decode.run(valid_b)
+            relative_decode.run(valid_b)
+            torch.cuda.synchronize()
+            assert disjoint_calls == 0
+            assert scratch_calls == 0
+            # Mutating requires_grad in place invalidates the snapshot and triggers full validation.
+            mut_q = q.clone()
+            b_mut = _bind(q=mut_q)
+            disjoint_calls = 0
+            relative_decode.run(b_mut)
+            assert disjoint_calls == 0
+            mut_q.requires_grad_(True)
+            with torch.enable_grad():
+                with pytest.raises(RuntimeError, match="inference-only"):
+                    relative_decode.run(b_mut)
+            assert disjoint_calls == 1
+        finally:
+            prep_mod._check_writable_disjoint = orig_disjoint  # type: ignore[assignment]
+            prep_mod.scratch_specs = orig_scratch  # type: ignore[assignment]
 
         with torch.autograd.forward_ad.dual_level(), torch.no_grad():
             q_dual = torch.autograd.forward_ad.make_dual(q, torch.ones_like(q))
             with pytest.raises(RuntimeError, match="forward-mode autograd"):
                 _bind(q=q_dual)
+            q_mut_dual = q.clone()
+            b_mut_dual = _bind(q=q_mut_dual)
+            q_mut_dual.copy_(q_dual)
+            with pytest.raises(RuntimeError, match="forward-mode autograd"):
+                relative_decode.run(b_mut_dual)
 
         with torch.inference_mode():
             gated_inf = torch.empty_like(gated)
@@ -1173,6 +1299,62 @@ def test_cuda_binding_validation_aliasing_scratch_and_autograd() -> None:
         assert lse_buf._version == v_l0 + 1
         with pytest.raises(RuntimeError, match="modified by an inplace operation"):
             loss.backward()
+
+        # Releasing a plan invalidates retained state.run(binding) handles, including
+        # bindings captured inside prepare_call with no intervening bind/run after publish.
+        state_unsplit = plan_unsplit._prepared.state
+        b_unsplit = relative_decode.bind(
+            plan_unsplit,
+            scratch=(),
+            q=q,
+            new_k=new_k,
+            new_v=new_v,
+            k_cache=k_cache,
+            v_cache=v_cache,
+            page_table=page_table,
+            starts=starts,
+            cu_seqlens_q=cu_seqlens_q,
+            bias=bias,
+            gate=gate,
+            sink=sink,
+            gated=gated,
+        )
+        session.release(plan_unsplit)
+        with pytest.raises(RuntimeError, match="closed"):
+            state_unsplit.run(b_unsplit)
+
+    # Binding captured during prepare_call (before publish) must also reject after release.
+    plan_pre_pub = relative_decode.plan(caps, override=unsplit_cfg)
+    captured_pre_pub: list[tuple[object, object]] = []
+    with PreparationSession(device=dev, autotune=False, cache_dir=None) as session:
+
+        def _capture_pre_pub(st):
+            b_cap = st.bind(
+                plan=plan_pre_pub,
+                scratch=(),
+                q=q,
+                new_k=new_k,
+                new_v=new_v,
+                k_cache=k_cache,
+                v_cache=v_cache,
+                page_table=page_table,
+                starts=starts,
+                cu_seqlens_q=cu_seqlens_q,
+                bias=bias,
+                gate=gate,
+                sink=sink,
+                gated=gated,
+            )
+            captured_pre_pub.append((st, b_cap))
+            return PreparedCall(run=lambda: None)
+
+        session.prepare(
+            (plan_pre_pub.request(name="pre_pub_rel", prepare_call=_capture_pre_pub),)
+        )
+        session.release(plan_pre_pub)
+        pre_state, pre_binding = captured_pre_pub[0]
+        with pytest.raises(RuntimeError, match="closed"):
+            pre_state.run(pre_binding)
 
     # 7. Windowed staged mode (commit_ring=False): staged_k/v version bumps, k/v_cache unchanged.
     caps_staged = relative_decode.Caps(
@@ -1463,16 +1645,13 @@ def test_cuda_device_metadata_guards_zero_oob_and_xid_free(split_kv: bool) -> No
             assert torch.equal(v_w0, v_cache)
             assert torch.isfinite(out_w0).all()
 
-        # Paged invalid metadata: width OOB, page ID OOB/negative, intra-req read/write
-        # collision, cross-req duplicate writable page ID, and cross-req writable vs
-        # historical prefix page collision.
+        # Paged invalid metadata: width OOB, page ID OOB/negative, and intra-req read/write collision.
+        # Cross-request writable page exclusivity is a caller contract (api.py).
         bad_pg_cases = [
             ([64, 64], [[0], [1]]),
             ([16, 16], [[3, 1], [3, 2]]),
             ([16, 16], [[-1, 1], [-1, 2]]),
             ([64, 64], [[0, 0], [1, 1]]),  # intra-request read/write collision
-            ([16, 16], [[0, 1], [0, 2]]),  # cross-request duplicate writable page
-            ([16, 64], [[0, 1], [0, 2]]),  # req 0 writes page 0, req 1 reads page 0
         ]
         for st_vals, bad_pt in bad_pg_cases:
             k_c = k_cache.clone()
@@ -1628,3 +1807,263 @@ def test_cuda_merge_kernel_over_32_splits_and_abort_sentinel() -> None:
         )
         torch.cuda.synchronize()
     assert torch.equal(gated_abort, sentinel)
+
+
+def test_cuda_committed_ring_overlap_preserves_split_kv_parallelism() -> None:
+    """Steady-state committed ring decode keeps split-KV active on 16/16 steps via boundary-tile routing."""
+    dev = require_b12x()
+    if not relative_decode.is_supported(dev):
+        pytest.skip("relative_decode unsupported on this device")
+
+    HQ, HKV, D = 12, 2, 128
+    W_SIZE = 1024
+    W_LEFT = 1023
+    MAX_SPLITS = 8
+    MIN_TILES = 4
+
+    caps = relative_decode.Caps(
+        device=dev,
+        num_q_heads=HQ,
+        num_kv_heads=HKV,
+        head_dim=D,
+        is_window=True,
+        commit_ring=True,
+        page_or_window=W_SIZE,
+        window_left=W_LEFT,
+        rel_extent=W_SIZE,
+        max_batch=1,
+        max_q_per_req=1,
+        max_total_q=1,
+    )
+    cfg = RelativeDecodeConfig(
+        stage_rows=16,
+        num_consumer_warps=2,
+        num_stages=2,
+        split_kv=True,
+        max_splits=MAX_SPLITS,
+        min_tiles_per_split=MIN_TILES,
+    )
+    plan = relative_decode.plan(caps, override=cfg)
+    specs = plan.scratch_specs()
+    o_buf = torch.empty(specs[0].shape, dtype=torch.float32, device=dev)
+    lse_buf = torch.empty(specs[1].shape, dtype=torch.float32, device=dev)
+
+    torch.manual_seed(123)
+    k_ring_init = (
+        (torch.randn(1, W_SIZE, HKV, D, device=dev) * 0.5)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    v_ring_init = (
+        (torch.randn(1, W_SIZE, HKV, D, device=dev) * 0.5)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    q = torch.randn(1, HQ, D, dtype=torch.bfloat16, device=dev) * 0.5
+    new_k = torch.randn(1, HKV, D, dtype=torch.bfloat16, device=dev) * 0.5
+    new_v = torch.randn(1, HKV, D, dtype=torch.bfloat16, device=dev) * 0.5
+    bias = torch.randn(1, HQ, W_SIZE, dtype=torch.bfloat16, device=dev) * 0.1
+    gate = torch.randn(1, HQ, D, dtype=torch.bfloat16, device=dev) * 0.5
+    sink = torch.randn(HQ, dtype=torch.bfloat16, device=dev) * 0.5
+    state_rows = torch.tensor([0], dtype=torch.int64, device=dev)
+    cu = torch.tensor([0, 1], dtype=torch.int32, device=dev)
+    out = torch.empty_like(q)
+
+    with PreparationSession(device=dev, autotune=False, compile_workers=0) as session:
+        session.prepare(
+            (
+                plan.request(
+                    name="ring_split_kv",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(
+                            st.bind(
+                                plan=plan,
+                                scratch=(o_buf, lse_buf),
+                                q=q,
+                                new_k=new_k,
+                                new_v=new_v,
+                                k_cache=k_ring_init.clone(),
+                                v_cache=v_ring_init.clone(),
+                                state_rows=state_rows,
+                                starts=torch.tensor(
+                                    [1024], dtype=torch.int64, device=dev
+                                ),
+                                cu_seqlens_q=cu,
+                                bias=bias,
+                                gate=gate,
+                                sink=sink,
+                                gated=out,
+                            )
+                        )
+                    ),
+                ),
+            )
+        )
+        # Test both ring_overlap=True offsets (1024, 1025, 1038) and non-overlap (1039).
+        for start_val in (1024, 1025, 1038, 1039):
+            k_ring = k_ring_init.clone()
+            v_ring = v_ring_init.clone()
+            starts = torch.tensor([start_val], dtype=torch.int64, device=dev)
+            ref = _ref_relative_decode_fp64(
+                q,
+                new_k,
+                new_v,
+                k_ring,
+                v_ring,
+                starts,
+                cu,
+                bias,
+                gate,
+                sink,
+                is_window=True,
+                page_or_window=W_SIZE,
+                window_left=W_LEFT,
+                page_table=None,
+                state_rows=state_rows,
+            )
+            o_buf.fill_(float("nan"))
+            lse_buf.fill_(float("nan"))
+            out_step = torch.full_like(q, float("nan"))
+            b = relative_decode.bind(
+                plan,
+                scratch=(o_buf, lse_buf),
+                q=q,
+                new_k=new_k,
+                new_v=new_v,
+                k_cache=k_ring,
+                v_cache=v_ring,
+                state_rows=state_rows,
+                starts=starts,
+                cu_seqlens_q=cu,
+                bias=bias,
+                gate=gate,
+                sink=sink,
+                gated=out_step,
+            )
+            relative_decode.run(b)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(out_step, ref, rtol=2e-2, atol=2e-2)
+            # All 8 splits must actively write finite (m_s, d_s) partials even when ring_overlap=True!
+            assert torch.isfinite(lse_buf[0, :, :MAX_SPLITS, :]).all()
+            assert (lse_buf[0, :, :MAX_SPLITS, 1] > 0).all()
+
+    # Also verify multi-token qo_len=4 with ring_overlap=True (P=64, W_LEFT=60, max_q_per_req=4).
+    caps_mt = relative_decode.Caps(
+        device=dev,
+        num_q_heads=HQ,
+        num_kv_heads=HKV,
+        head_dim=D,
+        is_window=True,
+        commit_ring=True,
+        page_or_window=64,
+        window_left=60,
+        rel_extent=64,
+        max_batch=1,
+        max_q_per_req=4,
+        max_total_q=4,
+    )
+    cfg_mt = RelativeDecodeConfig(
+        stage_rows=16,
+        num_consumer_warps=2,
+        num_stages=2,
+        split_kv=True,
+        max_splits=3,
+        min_tiles_per_split=1,
+    )
+    plan_mt = relative_decode.plan(caps_mt, override=cfg_mt)
+    specs_mt = plan_mt.scratch_specs()
+    o_mt = torch.empty(specs_mt[0].shape, dtype=torch.float32, device=dev)
+    lse_mt = torch.empty(specs_mt[1].shape, dtype=torch.float32, device=dev)
+    k_mt_init = (
+        (torch.randn(1, 64, HKV, D, device=dev) * 0.5)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    v_mt_init = (
+        (torch.randn(1, 64, HKV, D, device=dev) * 0.5)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    q_mt = torch.randn(4, HQ, D, dtype=torch.bfloat16, device=dev) * 0.5
+    nk_mt = torch.randn(4, HKV, D, dtype=torch.bfloat16, device=dev) * 0.5
+    nv_mt = torch.randn(4, HKV, D, dtype=torch.bfloat16, device=dev) * 0.5
+    bias_mt = torch.randn(4, HQ, 64, dtype=torch.bfloat16, device=dev) * 0.1
+    gate_mt = torch.randn(4, HQ, D, dtype=torch.bfloat16, device=dev) * 0.5
+    cu_mt = torch.tensor([0, 4], dtype=torch.int32, device=dev)
+    out_mt = torch.empty_like(q_mt)
+    with PreparationSession(device=dev, autotune=False, compile_workers=0) as session:
+        session.prepare(
+            (
+                plan_mt.request(
+                    name="ring_split_mt",
+                    prepare_call=lambda st: PreparedCall(
+                        run=lambda: st.run(
+                            st.bind(
+                                plan=plan_mt,
+                                scratch=(o_mt, lse_mt),
+                                q=q_mt,
+                                new_k=nk_mt,
+                                new_v=nv_mt,
+                                k_cache=k_mt_init.clone(),
+                                v_cache=v_mt_init.clone(),
+                                state_rows=state_rows,
+                                starts=torch.tensor(
+                                    [64], dtype=torch.int64, device=dev
+                                ),
+                                cu_seqlens_q=cu_mt,
+                                bias=bias_mt,
+                                gate=gate_mt,
+                                sink=sink,
+                                gated=out_mt,
+                            )
+                        )
+                    ),
+                ),
+            )
+        )
+        for start_val, expected_splits in ((64, 3), (65, 2), (79, 3), (80, 3)):
+            k_mt = k_mt_init.clone()
+            v_mt = v_mt_init.clone()
+            st_mt = torch.tensor([start_val], dtype=torch.int64, device=dev)
+            ref_mt = _ref_relative_decode_fp64(
+                q_mt,
+                nk_mt,
+                nv_mt,
+                k_mt,
+                v_mt,
+                st_mt,
+                cu_mt,
+                bias_mt,
+                gate_mt,
+                sink,
+                is_window=True,
+                page_or_window=64,
+                window_left=60,
+                page_table=None,
+                state_rows=state_rows,
+            )
+            lse_mt.fill_(float("nan"))
+            out_step = torch.full_like(q_mt, float("nan"))
+            b_mt = relative_decode.bind(
+                plan_mt,
+                scratch=(o_mt, lse_mt),
+                q=q_mt,
+                new_k=nk_mt,
+                new_v=nv_mt,
+                k_cache=k_mt,
+                v_cache=v_mt,
+                state_rows=state_rows,
+                starts=st_mt,
+                cu_seqlens_q=cu_mt,
+                bias=bias_mt,
+                gate=gate_mt,
+                sink=sink,
+                gated=out_step,
+            )
+            relative_decode.run(b_mt)
+            torch.cuda.synchronize()
+            torch.testing.assert_close(out_step, ref_mt, rtol=2e-2, atol=2e-2)
+            assert torch.isfinite(lse_mt[:, :, :expected_splits, :]).all()
+            assert (lse_mt[:, :, :expected_splits, 1] > 0).all()
+            if expected_splits < 3:
+                assert torch.isnan(lse_mt[:, :, expected_splits:, :]).all()

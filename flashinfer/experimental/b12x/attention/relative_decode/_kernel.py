@@ -28,7 +28,6 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Uint32, const_expr
-from cutlass.cute.core import make_swizzle
 from cutlass.cutlass_dsl import Int64
 from cutlass.cute.nvgpu import cpasync
 
@@ -68,6 +67,10 @@ from b12x.attention.paged.forward_paged import (
 )
 
 from .._shared._relative_constants import SMEM_LIMIT, default_max_splits
+from .._shared._relative_prep import (
+    fixed_kv_tma_plane_layout as _relative_kv_tma_plane_layout,
+    fixed_kv_tma_plane_stage_layout as _relative_kv_tma_plane_stage_layout,
+)
 from ._tuning import (
     MAX_Q_PER_REQ,
     _MAX_GRID_YZ,
@@ -80,28 +83,6 @@ from ._tuning import (
 LOG2_E = 1.4426950408889634
 LN_2 = 0.6931471805599453
 _MAX_VALID_START = _MAX_INT32 - 32
-
-
-def _relative_kv_tma_plane_layout(stage_tile_rows: int, kv_tma_plane_head_dim: int):
-    """Pinned 128-byte swizzled plane layout matching consumer addressing."""
-    return cute.make_composed_layout(
-        make_swizzle(3, 4, 3),
-        0,
-        cute.make_layout(
-            (stage_tile_rows, kv_tma_plane_head_dim),
-            stride=(kv_tma_plane_head_dim, 1),
-        ),
-    )
-
-
-def _relative_kv_tma_plane_stage_layout(
-    stage_tile_rows: int, kv_tma_plane_head_dim: int, num_stages: int
-):
-    return cute.tile_to_shape(
-        _relative_kv_tma_plane_layout(stage_tile_rows, kv_tma_plane_head_dim),
-        (stage_tile_rows, kv_tma_plane_head_dim, num_stages),
-        (0, 1, 2),
-    )
 
 
 @cute.jit
@@ -744,22 +725,30 @@ class RelativeDecodeKernel:
         active_splits = Int32(1)
         my_tile_lo = Int32(tile_begin64)
         my_tile_hi = Int32(tile_end64)
+        route_boundary_tile = False
         if const_expr(self.split_kv):
             if num_hist_tiles64 <= Int64(0):
                 active_splits = Int32(1)
                 my_tile_lo = Int32(0)
                 my_tile_hi = Int32(0)
-            elif ring_overlap:
-                # Historical TMA tile boundaries overlap new committed ring slots;
-                # serialize on one CTA so sync_threads() separates historical reads
-                # from new-token ring writes.
-                active_splits = Int32(1)
-                my_tile_lo = Int32(tile_begin64)
-                my_tile_hi = Int32(tile_end64)
             else:
+                # Because window_left + max_q_per_req <= page_or_window, at most the
+                # oldest historical tile (tile_begin64) can wrap onto new committed
+                # ring slots (tile_end64 - 1 is already owned by owns_new). Partition
+                # [tile_begin64 + 1, tile_end64) across all splits and route only
+                # tile_begin64 to owns_new before sync_threads().
+                split_tile_begin64 = tile_begin64
+                if const_expr(self.is_window and self.commit_ring):
+                    route_boundary_tile = ring_overlap and (num_hist_tiles64 > Int64(1))
+                    split_tile_begin64 = cutlass.select_(
+                        route_boundary_tile,
+                        tile_begin64 + Int64(1),
+                        tile_begin64,
+                    )
+                split_hist_tiles64 = tile_end64 - split_tile_begin64
                 num_splits64 = Int64(num_splits)
                 tiles_per_split64 = (
-                    num_hist_tiles64 + num_splits64 - Int64(1)
+                    split_hist_tiles64 + num_splits64 - Int64(1)
                 ) // num_splits64
                 tiles_per_split64 = cutlass.select_(
                     tiles_per_split64 < Int64(self.min_tiles_per_split),
@@ -767,10 +756,10 @@ class RelativeDecodeKernel:
                     tiles_per_split64,
                 )
                 active_splits64 = (
-                    num_hist_tiles64 + tiles_per_split64 - Int64(1)
+                    split_hist_tiles64 + tiles_per_split64 - Int64(1)
                 ) // tiles_per_split64
                 active_splits = Int32(active_splits64)
-                my_lo64 = tile_begin64 + Int64(split_idx) * tiles_per_split64
+                my_lo64 = split_tile_begin64 + Int64(split_idx) * tiles_per_split64
                 my_hi64 = cutlass.select_(
                     my_lo64 + tiles_per_split64 < tile_end64,
                     my_lo64 + tiles_per_split64,
@@ -781,10 +770,15 @@ class RelativeDecodeKernel:
             if split_idx >= active_splits:
                 _exit_thread()
 
-        ntiles = cutlass.select_(
+        owns_new = split_idx == active_splits - Int32(1)
+        base_ntiles = cutlass.select_(
             my_tile_hi > my_tile_lo, my_tile_hi - my_tile_lo, Int32(0)
         )
-        owns_new = split_idx == active_splits - Int32(1)
+        has_extra_tile = False
+        ntiles = base_ntiles
+        if const_expr(self.is_window and self.commit_ring and self.split_kv):
+            has_extra_tile = route_boundary_tile and owns_new
+            ntiles = base_ntiles + cutlass.select_(has_extra_tile, Int32(1), Int32(0))
 
         group_size = Int32(self.group_size)
         head_base = kv_head_idx * group_size
@@ -856,49 +850,6 @@ class RelativeDecodeKernel:
                                 bad_cache_local = Int32(1)
                             wp += Int64(1)
                     p_chk64 += block_stride64
-                j_chk64 = Int64(tidx)
-                while j_chk64 < num_reqs64:
-                    j_i32 = Int32(j_chk64)
-                    if j_i32 != request_idx:
-                        jq_len64 = Int64(mCuSeqlensQ[j_i32 + Int32(1)]) - Int64(
-                            mCuSeqlensQ[j_i32]
-                        )
-                        j_start64 = Int64(mStarts[j_i32])
-                        if (
-                            jq_len64 > Int64(0)
-                            and j_start64 >= Int64(0)
-                            and j_start64 <= Int64(_MAX_VALID_START)
-                        ):
-                            j_fw64 = j_start64 // Int64(self.page_or_window)
-                            j_lw64 = (j_start64 + jq_len64 - Int64(1)) // Int64(
-                                self.page_or_window
-                            )
-                            if j_lw64 < page_table_width64:
-                                # Writable pages of request_idx must not collide with any page
-                                # (historical or writable) accessed by another active request j.
-                                wp = first_write_page64
-                                while wp <= last_write_page64:
-                                    w_pid = Int64(mPageTable[request_idx, Int32(wp)])
-                                    jp = Int64(0)
-                                    while jp <= j_lw64:
-                                        if w_pid == Int64(mPageTable[j_i32, Int32(jp)]):
-                                            bad_cache_local = Int32(1)
-                                        jp += Int64(1)
-                                    wp += Int64(1)
-                                # Historical pages of request_idx must not collide with any
-                                # writable page of another active request j.
-                                jwp = j_fw64
-                                while jwp <= j_lw64:
-                                    jw_pid = Int64(mPageTable[j_i32, Int32(jwp)])
-                                    rp_idx = Int64(0)
-                                    while rp_idx < first_write_page64:
-                                        if jw_pid == Int64(
-                                            mPageTable[request_idx, Int32(rp_idx)]
-                                        ):
-                                            bad_cache_local = Int32(1)
-                                        rp_idx += Int64(1)
-                                    jwp += Int64(1)
-                    j_chk64 += block_stride64
         warp_bad_cache = cute.arch.warp_reduction_sum(bad_cache_local)
         if lane == Int32(0):
             sBadWarp[warp] = warp_bad_cache
@@ -1018,7 +969,14 @@ class RelativeDecodeKernel:
                     cute.arch.mbarrier_wait(
                         empty + buf, phase=(use - Int32(1)) & Int32(1)
                     )
-                token_base = (my_tile_lo + t) * Int32(STAGE)
+                tile_id = my_tile_lo + t
+                if const_expr(self.is_window and self.commit_ring and self.split_kv):
+                    tile_id = cutlass.select_(
+                        has_extra_tile and (t == base_ntiles),
+                        Int32(tile_begin64),
+                        tile_id,
+                    )
+                token_base = tile_id * Int32(STAGE)
                 tile_in_block = Int32(0)
                 block_id = state_row_i32
                 if const_expr(self.is_window):
@@ -1127,7 +1085,14 @@ class RelativeDecodeKernel:
                 use = j // stages_per_group
                 cute.arch.mbarrier_wait(full_K + buf, phase=use & Int32(1))
                 cute.arch.mbarrier_wait(full_V + buf, phase=use & Int32(1))
-                tile_base = (my_tile_lo + t) * Int32(STAGE)
+                tile_id = my_tile_lo + t
+                if const_expr(self.is_window and self.commit_ring and self.split_kv):
+                    tile_id = cutlass.select_(
+                        has_extra_tile and (t == base_ntiles),
+                        Int32(tile_begin64),
+                        tile_id,
+                    )
+                tile_base = tile_id * Int32(STAGE)
                 tile_tokens = cutlass.select_(
                     tile_base + Int32(STAGE) <= start, Int32(STAGE), start - tile_base
                 )
@@ -2022,9 +1987,17 @@ class RelativeDecodeMergeKernel:
                 > Int64(self.page_or_window)
             )
         active = Int32(1)
-        if num_hist_tiles64 > Int64(0) and not ring_overlap:
+        if num_hist_tiles64 > Int64(0):
+            split_tile_begin64 = tile_begin64
+            if const_expr(self.is_window and self.commit_ring):
+                split_tile_begin64 = cutlass.select_(
+                    ring_overlap and (num_hist_tiles64 > Int64(1)),
+                    tile_begin64 + Int64(1),
+                    tile_begin64,
+                )
+            split_hist_tiles64 = tile_end64 - split_tile_begin64
             tiles_per_split64 = (
-                num_hist_tiles64 + num_splits64 - Int64(1)
+                split_hist_tiles64 + num_splits64 - Int64(1)
             ) // num_splits64
             tiles_per_split64 = cutlass.select_(
                 tiles_per_split64 < Int64(self.min_tiles_per_split),
@@ -2032,7 +2005,7 @@ class RelativeDecodeMergeKernel:
                 tiles_per_split64,
             )
             active = Int32(
-                (num_hist_tiles64 + tiles_per_split64 - Int64(1)) // tiles_per_split64
+                (split_hist_tiles64 + tiles_per_split64 - Int64(1)) // tiles_per_split64
             )
         q_row = q_start + token_local
         log2_e = Float32(LOG2_E)
