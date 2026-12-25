@@ -28,6 +28,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 from cutlass import Float32, Int32, Uint32, const_expr
+from cutlass.cute.core import make_swizzle
 from cutlass.cutlass_dsl import Int64
 from cutlass.cute.nvgpu import cpasync
 
@@ -64,19 +65,62 @@ from b12x.attention.paged.forward_paged import (
     _make_payload_memrange,
     _mask_pv_bf16_pair_windowed,
     _max_nan_f32,
-    _paged_kv_tma_plane_layout,
-    _paged_kv_tma_plane_stage_layout,
 )
 
 from .._shared._relative_constants import SMEM_LIMIT, default_max_splits
+from ._tuning import (
+    MAX_Q_PER_REQ,
+    _MAX_GRID_YZ,
+    _MAX_INT32,
+    _MAX_MIN_TILES_PER_SPLIT,
+    _require_exact_bool,
+    _require_exact_int,
+)
 
 LOG2_E = 1.4426950408889634
 LN_2 = 0.6931471805599453
+_MAX_VALID_START = _MAX_INT32 - 32
+
+
+def _relative_kv_tma_plane_layout(stage_tile_rows: int, kv_tma_plane_head_dim: int):
+    """Pinned 128-byte swizzled plane layout matching consumer addressing."""
+    return cute.make_composed_layout(
+        make_swizzle(3, 4, 3),
+        0,
+        cute.make_layout(
+            (stage_tile_rows, kv_tma_plane_head_dim),
+            stride=(kv_tma_plane_head_dim, 1),
+        ),
+    )
+
+
+def _relative_kv_tma_plane_stage_layout(
+    stage_tile_rows: int, kv_tma_plane_head_dim: int, num_stages: int
+):
+    return cute.tile_to_shape(
+        _relative_kv_tma_plane_layout(stage_tile_rows, kv_tma_plane_head_dim),
+        (stage_tile_rows, kv_tma_plane_head_dim, num_stages),
+        (0, 1, 2),
+    )
 
 
 @cute.jit
 def _sigmoid_f32(x: Float32) -> Float32:
     return Float32(1.0) / (Float32(1.0) + _exp2_approx_ftz_f32(-x * Float32(LOG2_E)))
+
+
+@cute.jit
+def _load_sink_f32(mSink: cute.Tensor, q_row: Int32, head: Int32) -> Float32:
+    mSinkBytes = cute.flatten(cute.recast_tensor(mSink, cutlass.Uint8))
+    sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
+    s_u32 = ld_global_nc_u16_zext_u32(
+        get_ptr_as_int64(
+            mSinkBytes,
+            Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2)
+            + Int64(head) * Int64(2),
+        )
+    )
+    return u32_as_f32(s_u32 << Uint32(16))
 
 
 def _make_4d_kv_tma_source(t: cute.Tensor):
@@ -353,33 +397,75 @@ class RelativeDecodeKernel:
         num_consumer_warps: int = 4,
         min_tiles_per_split: int = 2,
     ):
+        group_size = _require_exact_int("group_size", group_size)
+        max_q_per_req = _require_exact_int("max_q_per_req", max_q_per_req)
+        head_dim = _require_exact_int("head_dim", head_dim)
+        is_window = _require_exact_bool("is_window", is_window)
+        commit_ring = _require_exact_bool("commit_ring", commit_ring)
+        page_or_window = _require_exact_int("page_or_window", page_or_window)
+        window_left = _require_exact_int("window_left", window_left)
+        rel_extent = _require_exact_int("rel_extent", rel_extent)
+        split_kv = _require_exact_bool("split_kv", split_kv)
+        stage_rows = _require_exact_int("stage_rows", stage_rows)
+        num_stages = _require_exact_int("num_stages", num_stages)
+        num_consumer_warps = _require_exact_int(
+            "num_consumer_warps", num_consumer_warps
+        )
+        min_tiles_per_split = _require_exact_int(
+            "min_tiles_per_split", min_tiles_per_split
+        )
         if head_dim != 128:
             raise ValueError("RelativeDecodeKernel requires head_dim == 128")
+        if not 1 <= group_size <= _MAX_GRID_YZ:
+            raise ValueError(f"group_size must be in [1, {_MAX_GRID_YZ}]")
+        if page_or_window <= 0 or page_or_window > _MAX_INT32:
+            raise ValueError(f"page_or_window must be in [1, {_MAX_INT32}]")
         if stage_rows != 16 or page_or_window % stage_rows != 0:
             raise ValueError(
                 f"unsupported stage_rows={stage_rows} for page_or_window={page_or_window}"
             )
-        if max_q_per_req < 1 or max_q_per_req > 16:
-            raise ValueError("max_q_per_req must be in 1..16")
+        if not 1 <= max_q_per_req <= MAX_Q_PER_REQ:
+            raise ValueError(f"max_q_per_req must be in 1..{MAX_Q_PER_REQ}")
+        if not 1 <= rel_extent <= _MAX_INT32:
+            raise ValueError(f"rel_extent must be in [1, {_MAX_INT32}]")
+        if is_window:
+            if window_left < 0 or window_left >= page_or_window:
+                raise ValueError(
+                    "window_left must be in [0, page_or_window) for windowed layers"
+                )
+            if commit_ring and window_left + max_q_per_req > page_or_window:
+                raise ValueError(
+                    "windowed ring commit requires window_left + max_q_per_req <= page_or_window"
+                )
+        elif window_left != -1:
+            raise ValueError("window_left must be -1 for paged full-attention layers")
+        if num_stages < 1:
+            raise ValueError("num_stages must be >= 1")
+        if not 1 <= num_consumer_warps <= 8:
+            raise ValueError("num_consumer_warps must be in [1, 8]")
+        if not 1 <= min_tiles_per_split <= _MAX_MIN_TILES_PER_SPLIT:
+            raise ValueError(
+                f"min_tiles_per_split must be in [1, {_MAX_MIN_TILES_PER_SPLIT}]"
+            )
         rows_cap = group_size * max_q_per_req
         if (rows_cap + 15) // 16 > num_consumer_warps:
             raise ValueError(
                 f"row capacity {rows_cap} exceeds {num_consumer_warps} consumer warps"
             )
-        self.group_size = int(group_size)
-        self.max_q_per_req = int(max_q_per_req)
-        self.head_dim = int(head_dim)
-        self.is_window = bool(is_window)
-        self.commit_ring = bool(commit_ring)
-        self.page_or_window = int(page_or_window)
-        self.window_left = int(window_left)
-        self.rel_extent = int(rel_extent)
-        self.split_kv = bool(split_kv)
-        self.stage_rows = int(stage_rows)
-        self.num_stages = int(num_stages)
-        self.ncw = int(num_consumer_warps)
+        self.group_size = group_size
+        self.max_q_per_req = max_q_per_req
+        self.head_dim = head_dim
+        self.is_window = is_window
+        self.commit_ring = commit_ring
+        self.page_or_window = page_or_window
+        self.window_left = window_left
+        self.rel_extent = rel_extent
+        self.split_kv = split_kv
+        self.stage_rows = stage_rows
+        self.num_stages = num_stages
+        self.ncw = num_consumer_warps
         self.num_warps = self.ncw + 1
-        self.min_tiles_per_split = int(min_tiles_per_split)
+        self.min_tiles_per_split = min_tiles_per_split
         self.kv_plane_stage_bytes = self.stage_rows * 128
         self.kv_plane_total_bytes = self.num_stages * self.kv_plane_stage_bytes
         self.k_bytes = self.kv_plane_total_bytes
@@ -404,6 +490,7 @@ class RelativeDecodeKernel:
             "full_K": cute.struct.MemRange[cutlass.Int64, self.num_stages],
             "full_V": cute.struct.MemRange[cutlass.Int64, self.num_stages],
             "empty": cute.struct.MemRange[cutlass.Int64, self.num_stages],
+            "bad_warp": cute.struct.MemRange[cutlass.Int32, self.num_warps],
             "payload": cute.struct.Align[
                 cute.struct.MemRange[cutlass.Uint8, int(self.shared_storage_bytes)],
                 1024,
@@ -430,14 +517,14 @@ class RelativeDecodeKernel:
         mSink: cute.Tensor,  # [1|T, Hq] bf16 (used when split_kv=False)
         mGated: cute.Tensor,  # [T, Hq, 128] bf16 (used when split_kv=False)
         mOPart: cute.Tensor,  # [T, Hq, S, 128] f32
-        mLsePart: cute.Tensor,  # [T, Hq, S] f32
+        mLsePart: cute.Tensor,  # [T, Hq, S, 2] f32 (m_s, d_s)
         sm_scale: Float32,
         stream: cuda.CUstream,
     ):
         mQ = _assume_tensor_aligned(mQ)
         mKCacheT = _make_4d_kv_tma_source(mKCache)
         mVCacheT = _make_4d_kv_tma_source(mVCache)
-        plane_layout = _paged_kv_tma_plane_layout(self.stage_rows, 128)
+        plane_layout = _relative_kv_tma_plane_layout(self.stage_rows, 128)
         tma_op = cpasync.CopyBulkTensorTileG2SOp()
         tma_atom_K, tma_tensor_K = cpasync.make_tiled_tma_atom(
             tma_op, mKCacheT, plane_layout, (self.stage_rows, 128), 1
@@ -510,38 +597,84 @@ class RelativeDecodeKernel:
         num_reqs, _, num_splits = cute.arch.grid_dim()
         tidx = lane + warp * Int32(32)
 
-        # Zero padded output rows if split_kv=False.
+        cu0_64 = Int64(mCuSeqlensQ[0])
+        total_cap64 = Int64(mGated.shape[0])
+        total_live64 = Int64(mCuSeqlensQ[num_reqs])
+        num_reqs64 = Int64(num_reqs)
+        block_stride64 = Int64(self.num_warps * 32)
+
+        SharedStorage = self._get_shared_storage_cls()
+        smem = cutlass.utils.SmemAllocator()
+        storage = smem.allocate(SharedStorage)
+        sBadWarp = storage.bad_warp.get_tensor(
+            cute.make_layout((self.num_warps,), stride=(1,))
+        )
+
+        # Validate global cumulative-length monotonicity before any padding or compute write.
+        bad_local = Int32(0)
+        if tidx == Int32(0):
+            if (
+                cu0_64 != Int64(0)
+                or total_live64 < Int64(0)
+                or total_live64 > total_cap64
+            ):
+                bad_local = Int32(1)
+        r_chk64 = Int64(tidx)
+        while r_chk64 < num_reqs64:
+            r_i32 = Int32(r_chk64)
+            c0_64 = Int64(mCuSeqlensQ[r_i32])
+            c1_64 = Int64(mCuSeqlensQ[r_i32 + Int32(1)])
+            dl_64 = c1_64 - c0_64
+            if (
+                c0_64 < Int64(0)
+                or dl_64 < Int64(0)
+                or c1_64 > total_cap64
+                or dl_64 > Int64(self.max_q_per_req)
+                or dl_64 > Int64(16)
+                or dl_64 * Int64(self.group_size) > Int64(NCW * 16)
+            ):
+                bad_local = Int32(1)
+            r_chk64 += block_stride64
+        warp_bad = cute.arch.warp_reduction_sum(bad_local)
+        if lane == Int32(0):
+            sBadWarp[warp] = warp_bad
+        cute.arch.sync_threads()
+        cta_bad = Int32(0)
+        for w_idx in cutlass.range_constexpr(self.num_warps):
+            cta_bad = cta_bad | sBadWarp[w_idx]
+        cute.arch.sync_threads()
+        if cta_bad != Int32(0):
+            _exit_thread()
+
+        # Zero padded output rows if split_kv=False once cumulative bounds are verified.
         if const_expr(not self.split_kv):
             if request_idx == Int32(0) and split_idx == Int32(0):
-                total_live = mCuSeqlensQ[num_reqs]
-                total_cap = mGated.shape[0]
-                if total_live < total_cap:
+                if total_live64 < total_cap64:
                     mGatedBytes0 = cute.flatten(
                         cute.recast_tensor(mGated, cutlass.Uint8)
                     )
                     g_t_s = Int64(mGated.stride[0]) * Int64(2)
                     g_h_s = Int64(mGated.stride[1]) * Int64(2)
-                    rp = total_live + warp
-                    while rp < total_cap:
+                    rp = total_live64 + Int64(warp)
+                    while rp < total_cap64:
                         for hl in cutlass.range_constexpr(self.group_size):
                             hd = kv_head_idx * Int32(self.group_size) + Int32(hl)
                             st_global_v2_u32(
                                 get_ptr_as_int64(
                                     mGatedBytes0,
-                                    Int64(rp) * g_t_s
-                                    + Int64(hd) * g_h_s
-                                    + Int64(lane * 8),
+                                    rp * g_t_s + Int64(hd) * g_h_s + Int64(lane * 8),
                                 ),
                                 Uint32(0),
                                 Uint32(0),
                             )
-                        rp += Int32(self.num_warps)
+                        rp += Int64(self.num_warps)
 
-        q_start = mCuSeqlensQ[request_idx]
-        qo_len = mCuSeqlensQ[request_idx + 1] - q_start
-        start = Int32(mStarts[request_idx])
+        q_start64 = Int64(mCuSeqlensQ[request_idx])
+        q_end64 = Int64(mCuSeqlensQ[request_idx + 1])
+        qo_len64 = q_end64 - q_start64
+        start64 = Int64(mStarts[request_idx])
 
-        if qo_len <= Int32(0):
+        if qo_len64 == Int64(0):
             if const_expr(self.is_window and not self.commit_ring):
                 if split_idx == Int32(0):
                     sk_base = (
@@ -579,43 +712,72 @@ class RelativeDecodeKernel:
                         idx += Int32(self.num_warps * 32)
             _exit_thread()
 
-        first_key = Int32(0)
+        if start64 < Int64(0) or start64 > Int64(_MAX_VALID_START):
+            _exit_thread()
+
+        q_start = Int32(q_start64)
+        qo_len = Int32(qo_len64)
+        start = Int32(start64)
+
+        first_key64 = Int64(0)
         if const_expr(self.is_window):
-            first_key = cutlass.select_(
-                start - Int32(self.window_left) > Int32(0),
-                start - Int32(self.window_left),
-                Int32(0),
+            first_key64 = cutlass.select_(
+                start64 - Int64(self.window_left) > Int64(0),
+                start64 - Int64(self.window_left),
+                Int64(0),
             )
-        tile_begin = first_key // Int32(STAGE)
-        tile_end = (start + Int32(STAGE - 1)) // Int32(STAGE)
-        num_hist_tiles = cutlass.select_(
-            tile_end > tile_begin, tile_end - tile_begin, Int32(0)
+        tile_begin64 = first_key64 // Int64(STAGE)
+        tile_end64 = (start64 + Int64(STAGE - 1)) // Int64(STAGE)
+        num_hist_tiles64 = cutlass.select_(
+            (start64 > first_key64) and (tile_end64 > tile_begin64),
+            tile_end64 - tile_begin64,
+            Int64(0),
         )
+        tile_end64 = tile_begin64 + num_hist_tiles64
+        ring_overlap = False
+        if const_expr(self.is_window and self.commit_ring):
+            ring_overlap = (num_hist_tiles64 > Int64(0)) and (
+                (start64 + qo_len64 - tile_begin64 * Int64(STAGE))
+                > Int64(self.page_or_window)
+            )
 
         active_splits = Int32(1)
-        my_tile_lo = tile_begin
-        my_tile_hi = tile_end
+        my_tile_lo = Int32(tile_begin64)
+        my_tile_hi = Int32(tile_end64)
         if const_expr(self.split_kv):
-            if num_hist_tiles <= Int32(0):
+            if num_hist_tiles64 <= Int64(0):
                 active_splits = Int32(1)
                 my_tile_lo = Int32(0)
                 my_tile_hi = Int32(0)
+            elif ring_overlap:
+                # Historical TMA tile boundaries overlap new committed ring slots;
+                # serialize on one CTA so sync_threads() separates historical reads
+                # from new-token ring writes.
+                active_splits = Int32(1)
+                my_tile_lo = Int32(tile_begin64)
+                my_tile_hi = Int32(tile_end64)
             else:
-                tiles_per_split = (num_hist_tiles + num_splits - Int32(1)) // num_splits
-                tiles_per_split = cutlass.select_(
-                    tiles_per_split < Int32(self.min_tiles_per_split),
-                    Int32(self.min_tiles_per_split),
-                    tiles_per_split,
+                num_splits64 = Int64(num_splits)
+                tiles_per_split64 = (
+                    num_hist_tiles64 + num_splits64 - Int64(1)
+                ) // num_splits64
+                tiles_per_split64 = cutlass.select_(
+                    tiles_per_split64 < Int64(self.min_tiles_per_split),
+                    Int64(self.min_tiles_per_split),
+                    tiles_per_split64,
                 )
-                active_splits = (
-                    num_hist_tiles + tiles_per_split - Int32(1)
-                ) // tiles_per_split
-                my_tile_lo = tile_begin + split_idx * tiles_per_split
-                my_tile_hi = cutlass.select_(
-                    my_tile_lo + tiles_per_split < tile_end,
-                    my_tile_lo + tiles_per_split,
-                    tile_end,
+                active_splits64 = (
+                    num_hist_tiles64 + tiles_per_split64 - Int64(1)
+                ) // tiles_per_split64
+                active_splits = Int32(active_splits64)
+                my_lo64 = tile_begin64 + Int64(split_idx) * tiles_per_split64
+                my_hi64 = cutlass.select_(
+                    my_lo64 + tiles_per_split64 < tile_end64,
+                    my_lo64 + tiles_per_split64,
+                    tile_end64,
                 )
+                my_tile_lo = Int32(my_lo64)
+                my_tile_hi = Int32(my_hi64)
             if split_idx >= active_splits:
                 _exit_thread()
 
@@ -633,9 +795,6 @@ class RelativeDecodeKernel:
             num_key_groups = Int32(S)
         stages_per_group = Int32(S) // num_key_groups
 
-        SharedStorage = self._get_shared_storage_cls()
-        smem = cutlass.utils.SmemAllocator()
-        storage = smem.allocate(SharedStorage)
         full_K = storage.full_K.data_ptr()
         full_V = storage.full_V.data_ptr()
         empty = storage.empty.data_ptr()
@@ -644,7 +803,121 @@ class RelativeDecodeKernel:
             cute.arch.mbarrier_init(full_V + tidx, Int32(1))
             cute.arch.mbarrier_init(empty + tidx, num_row_groups)
         cute.arch.mbarrier_init_fence()
+
+        cache_rows64 = Int64(mKCache.shape[0])
+        state_row64 = Int64(0)
+        bad_cache_local = Int32(0)
+        if const_expr(self.is_window):
+            state_row64 = Int64(mStateRows[request_idx])
+            if tidx == Int32(0):
+                if state_row64 >= cache_rows64 or (
+                    state_row64 < Int64(0) and num_hist_tiles64 > Int64(0)
+                ):
+                    bad_cache_local = Int32(1)
+            if const_expr(self.commit_ring):
+                if state_row64 >= Int64(0):
+                    j_chk64 = Int64(tidx)
+                    while j_chk64 < num_reqs64:
+                        j_i32 = Int32(j_chk64)
+                        if j_i32 != request_idx:
+                            jq_len64 = Int64(mCuSeqlensQ[j_i32 + Int32(1)]) - Int64(
+                                mCuSeqlensQ[j_i32]
+                            )
+                            if (
+                                jq_len64 > Int64(0)
+                                and Int64(mStateRows[j_i32]) == state_row64
+                            ):
+                                bad_cache_local = Int32(1)
+                        j_chk64 += block_stride64
+        else:
+            page_table_width64 = Int64(mPageTable.shape[1])
+            first_write_page64 = start64 // Int64(self.page_or_window)
+            last_write_page64 = (start64 + qo_len64 - Int64(1)) // Int64(
+                self.page_or_window
+            )
+            if last_write_page64 >= page_table_width64:
+                if tidx == Int32(0):
+                    bad_cache_local = Int32(1)
+            else:
+                p_chk64 = Int64(tidx)
+                while p_chk64 <= last_write_page64:
+                    pid_chk = Int64(mPageTable[request_idx, Int32(p_chk64)])
+                    if pid_chk < Int64(0) or pid_chk >= cache_rows64:
+                        bad_cache_local = Int32(1)
+                    else:
+                        wp_lo = cutlass.select_(
+                            p_chk64 < first_write_page64,
+                            first_write_page64,
+                            p_chk64 + Int64(1),
+                        )
+                        wp = wp_lo
+                        while wp <= last_write_page64:
+                            if pid_chk == Int64(mPageTable[request_idx, Int32(wp)]):
+                                bad_cache_local = Int32(1)
+                            wp += Int64(1)
+                    p_chk64 += block_stride64
+                j_chk64 = Int64(tidx)
+                while j_chk64 < num_reqs64:
+                    j_i32 = Int32(j_chk64)
+                    if j_i32 != request_idx:
+                        jq_len64 = Int64(mCuSeqlensQ[j_i32 + Int32(1)]) - Int64(
+                            mCuSeqlensQ[j_i32]
+                        )
+                        j_start64 = Int64(mStarts[j_i32])
+                        if (
+                            jq_len64 > Int64(0)
+                            and j_start64 >= Int64(0)
+                            and j_start64 <= Int64(_MAX_VALID_START)
+                        ):
+                            j_fw64 = j_start64 // Int64(self.page_or_window)
+                            j_lw64 = (j_start64 + jq_len64 - Int64(1)) // Int64(
+                                self.page_or_window
+                            )
+                            if j_lw64 < page_table_width64:
+                                # Writable pages of request_idx must not collide with any page
+                                # (historical or writable) accessed by another active request j.
+                                wp = first_write_page64
+                                while wp <= last_write_page64:
+                                    w_pid = Int64(mPageTable[request_idx, Int32(wp)])
+                                    jp = Int64(0)
+                                    while jp <= j_lw64:
+                                        if w_pid == Int64(mPageTable[j_i32, Int32(jp)]):
+                                            bad_cache_local = Int32(1)
+                                        jp += Int64(1)
+                                    wp += Int64(1)
+                                # Historical pages of request_idx must not collide with any
+                                # writable page of another active request j.
+                                jwp = j_fw64
+                                while jwp <= j_lw64:
+                                    jw_pid = Int64(mPageTable[j_i32, Int32(jwp)])
+                                    rp_idx = Int64(0)
+                                    while rp_idx < first_write_page64:
+                                        if jw_pid == Int64(
+                                            mPageTable[request_idx, Int32(rp_idx)]
+                                        ):
+                                            bad_cache_local = Int32(1)
+                                        rp_idx += Int64(1)
+                                    jwp += Int64(1)
+                    j_chk64 += block_stride64
+        warp_bad_cache = cute.arch.warp_reduction_sum(bad_cache_local)
+        if lane == Int32(0):
+            sBadWarp[warp] = warp_bad_cache
         cute.arch.sync_threads()
+        cta_bad_cache = Int32(0)
+        for w_idx in cutlass.range_constexpr(self.num_warps):
+            cta_bad_cache = cta_bad_cache | sBadWarp[w_idx]
+        if cta_bad_cache != Int32(0):
+            if const_expr(self.split_kv):
+                idx_clr = tidx
+                while idx_clr < packed_rows:
+                    tok_c = idx_clr // group_size
+                    hd_c = head_base + (idx_clr - tok_c * group_size)
+                    mLsePart[q_start + tok_c, hd_c, split_idx, 0] = Float32(
+                        -Float32.inf
+                    )
+                    mLsePart[q_start + tok_c, hd_c, split_idx, 1] = Float32(-1.0)
+                    idx_clr += Int32(self.num_warps * 32)
+            _exit_thread()
 
         payload_u8 = storage.payload.get_tensor(
             cute.make_layout((self.shared_storage_bytes,), stride=(1,))
@@ -686,12 +959,10 @@ class RelativeDecodeKernel:
             cute.make_layout((1, 1, 4), stride=(4, 4, 1)), Uint32
         )
 
-        state_row_i32 = Int32(0)
-        if const_expr(self.is_window):
-            state_row_i32 = Int32(mStateRows[request_idx])
+        state_row_i32 = Int32(state_row64)
 
         if is_producer:
-            plane_stage_layout = _paged_kv_tma_plane_stage_layout(STAGE, 128, S)
+            plane_stage_layout = _relative_kv_tma_plane_stage_layout(STAGE, 128, S)
             plane_elems = S * STAGE * 128
             # Slice 4D TMA tensor [P, 128, Hkv, N] at kv_head_idx -> [P, 128, N]
             mKHead = mKCacheT[None, None, kv_head_idx, None]
@@ -933,7 +1204,7 @@ class RelativeDecodeKernel:
             v_s1 = Int64(mVCache.stride[1])
             k_h_off = Int64(kv_head_idx) * Int64(mKCache.stride[2])
             v_h_off = Int64(kv_head_idx) * Int64(mVCache.stride[2])
-            state_row = Int64(state_row_i32)
+            state_row = state_row64
 
             sk_base = Int64(0)
             sv_base = Int64(0)
@@ -1133,41 +1404,27 @@ class RelativeDecodeKernel:
                                     o_frag[0, mma_d, row_slot * 2 + 5] * inv_d,
                                 )
                             if lane_quad == Int32(0):
-                                lse = Float32(-Float32.inf)
+                                m_out = Float32(-Float32.inf)
+                                d_out = Float32(0.0)
                                 if has_mass and d_star > Float32(0.0):
-                                    lse = m_star + cute.math.log2(
-                                        d_star, fastmath=True
-                                    ) * Float32(LN_2)
-                                mLsePart[q_row, head, split_idx] = lse
+                                    m_out = m_star
+                                    d_out = d_star
+                                mLsePart[q_row, head, split_idx, 0] = m_out
+                                mLsePart[q_row, head, split_idx, 1] = d_out
                         else:
                             mGateBytes = cute.flatten(
                                 cute.recast_tensor(mGate, cutlass.Uint8)
-                            )
-                            mSinkBytes = cute.flatten(
-                                cute.recast_tensor(mSink, cutlass.Uint8)
                             )
                             mGatedBytes = cute.flatten(
                                 cute.recast_tensor(mGated, cutlass.Uint8)
                             )
                             sink_sig = Float32(0.0)
                             if has_mass and d_star > Float32(0.0):
-                                lse_val = m_star + cute.math.log2(
-                                    d_star, fastmath=True
-                                ) * Float32(LN_2)
-                                sink_row = cutlass.select_(
-                                    mSink.shape[0] > Int32(1), q_row, Int32(0)
-                                )
-                                s_u32 = ld_global_nc_u16_zext_u32(
-                                    get_ptr_as_int64(
-                                        mSinkBytes,
-                                        Int64(sink_row)
-                                        * Int64(mSink.stride[0])
-                                        * Int64(2)
-                                        + Int64(head) * Int64(2),
-                                    )
-                                )
+                                sink_val = _load_sink_f32(mSink, q_row, head)
                                 sink_sig = _sigmoid_f32(
-                                    lse_val - u32_as_f32(s_u32 << Uint32(16))
+                                    (m_star - sink_val)
+                                    + cute.math.log2(d_star, fastmath=True)
+                                    * Float32(LN_2)
                                 )
                             gate_row = (
                                 Int64(q_row) * Int64(mGate.stride[0])
@@ -1263,41 +1520,27 @@ class RelativeDecodeKernel:
                                         o_frag[0, mma_d, row_slot * 2 + 5] * inv_d,
                                     )
                                 if lane_quad == Int32(0):
-                                    lse = Float32(-Float32.inf)
+                                    m_out = Float32(-Float32.inf)
+                                    d_out = Float32(0.0)
                                     if has_mass and d_star > Float32(0.0):
-                                        lse = m_star + cute.math.log2(
-                                            d_star, fastmath=True
-                                        ) * Float32(LN_2)
-                                    mLsePart[q_row, head, split_idx] = lse
+                                        m_out = m_star
+                                        d_out = d_star
+                                    mLsePart[q_row, head, split_idx, 0] = m_out
+                                    mLsePart[q_row, head, split_idx, 1] = d_out
                             else:
                                 mGateBytes = cute.flatten(
                                     cute.recast_tensor(mGate, cutlass.Uint8)
-                                )
-                                mSinkBytes = cute.flatten(
-                                    cute.recast_tensor(mSink, cutlass.Uint8)
                                 )
                                 mGatedBytes = cute.flatten(
                                     cute.recast_tensor(mGated, cutlass.Uint8)
                                 )
                                 sink_sig = Float32(0.0)
                                 if has_mass and d_star > Float32(0.0):
-                                    lse_val = m_star + cute.math.log2(
-                                        d_star, fastmath=True
-                                    ) * Float32(LN_2)
-                                    sink_row = cutlass.select_(
-                                        mSink.shape[0] > Int32(1), q_row, Int32(0)
-                                    )
-                                    s_u32 = ld_global_nc_u16_zext_u32(
-                                        get_ptr_as_int64(
-                                            mSinkBytes,
-                                            Int64(sink_row)
-                                            * Int64(mSink.stride[0])
-                                            * Int64(2)
-                                            + Int64(head) * Int64(2),
-                                        )
-                                    )
+                                    sink_val = _load_sink_f32(mSink, q_row, head)
                                     sink_sig = _sigmoid_f32(
-                                        lse_val - u32_as_f32(s_u32 << Uint32(16))
+                                        (m_star - sink_val)
+                                        + cute.math.log2(d_star, fastmath=True)
+                                        * Float32(LN_2)
                                     )
                                 gate_row = (
                                     Int64(q_row) * Int64(mGate.stride[0])
@@ -1436,27 +1679,12 @@ class RelativeDecodeKernel:
                                     + Int64(split_idx) * Int64(mOPart.stride[2])
                                 ) * Int64(4)
                             else:
-                                mSinkBytes = cute.flatten(
-                                    cute.recast_tensor(mSink, cutlass.Uint8)
-                                )
                                 if has_mass and d_star > Float32(0.0):
-                                    lse_val = m_star + cute.math.log2(
-                                        d_star, fastmath=True
-                                    ) * Float32(LN_2)
-                                    sink_row = cutlass.select_(
-                                        mSink.shape[0] > Int32(1), q_row, Int32(0)
-                                    )
-                                    s_u32 = ld_global_nc_u16_zext_u32(
-                                        get_ptr_as_int64(
-                                            mSinkBytes,
-                                            Int64(sink_row)
-                                            * Int64(mSink.stride[0])
-                                            * Int64(2)
-                                            + Int64(head) * Int64(2),
-                                        )
-                                    )
+                                    sink_val = _load_sink_f32(mSink, q_row, head)
                                     sink_sig = _sigmoid_f32(
-                                        lse_val - u32_as_f32(s_u32 << Uint32(16))
+                                        (m_star - sink_val)
+                                        + cute.math.log2(d_star, fastmath=True)
+                                        * Float32(LN_2)
                                     )
                                 gate_row = (
                                     Int64(q_row) * Int64(mGate.stride[0])
@@ -1575,12 +1803,13 @@ class RelativeDecodeKernel:
                                         )
                             if const_expr(self.split_kv):
                                 if lane_quad == Int32(0) and key_group == Int32(0):
-                                    lse = Float32(-Float32.inf)
+                                    m_out = Float32(-Float32.inf)
+                                    d_out = Float32(0.0)
                                     if has_mass and d_star > Float32(0.0):
-                                        lse = m_star + cute.math.log2(
-                                            d_star, fastmath=True
-                                        ) * Float32(LN_2)
-                                    mLsePart[q_row, head, split_idx] = lse
+                                        m_out = m_star
+                                        d_out = d_star
+                                    mLsePart[q_row, head, split_idx, 0] = m_out
+                                    mLsePart[q_row, head, split_idx, 1] = d_out
 
 
 class RelativeDecodeMergeKernel:
@@ -1592,18 +1821,60 @@ class RelativeDecodeMergeKernel:
         num_q_heads: int = 24,
         max_q_per_req: int = 1,
         is_window: bool = True,
+        commit_ring: bool = True,
+        page_or_window: int = 1024,
         window_left: int = 1023,
         stage_rows: int = 16,
         min_tiles_per_split: int = 2,
         warps_per_row: int = 4,
     ):
-        self.num_q_heads = int(num_q_heads)
-        self.max_q_per_req = int(max_q_per_req)
-        self.is_window = bool(is_window)
-        self.window_left = int(window_left)
-        self.stage_rows = int(stage_rows)
-        self.min_tiles_per_split = int(min_tiles_per_split)
-        self.warps_per_row = int(warps_per_row)
+        num_q_heads = _require_exact_int("num_q_heads", num_q_heads)
+        max_q_per_req = _require_exact_int("max_q_per_req", max_q_per_req)
+        is_window = _require_exact_bool("is_window", is_window)
+        commit_ring = _require_exact_bool("commit_ring", commit_ring)
+        page_or_window = _require_exact_int("page_or_window", page_or_window)
+        window_left = _require_exact_int("window_left", window_left)
+        stage_rows = _require_exact_int("stage_rows", stage_rows)
+        min_tiles_per_split = _require_exact_int(
+            "min_tiles_per_split", min_tiles_per_split
+        )
+        warps_per_row = _require_exact_int("warps_per_row", warps_per_row)
+        if not 1 <= num_q_heads <= _MAX_GRID_YZ:
+            raise ValueError(f"num_q_heads must be in [1, {_MAX_GRID_YZ}]")
+        if not 1 <= max_q_per_req <= MAX_Q_PER_REQ:
+            raise ValueError(f"max_q_per_req must be in 1..{MAX_Q_PER_REQ}")
+        if page_or_window <= 0 or page_or_window > _MAX_INT32:
+            raise ValueError(f"page_or_window must be in [1, {_MAX_INT32}]")
+        if stage_rows != 16 or page_or_window % stage_rows != 0:
+            raise ValueError(
+                f"unsupported stage_rows={stage_rows} for page_or_window={page_or_window}"
+            )
+        if is_window:
+            if window_left < 0 or window_left >= page_or_window:
+                raise ValueError(
+                    "window_left must be in [0, page_or_window) for windowed layers"
+                )
+            if commit_ring and window_left + max_q_per_req > page_or_window:
+                raise ValueError(
+                    "windowed ring commit requires window_left + max_q_per_req <= page_or_window"
+                )
+        elif window_left != -1:
+            raise ValueError("window_left must be -1 for paged full-attention layers")
+        if not 1 <= min_tiles_per_split <= _MAX_MIN_TILES_PER_SPLIT:
+            raise ValueError(
+                f"min_tiles_per_split must be in [1, {_MAX_MIN_TILES_PER_SPLIT}]"
+            )
+        if not 1 <= warps_per_row <= 32:
+            raise ValueError("warps_per_row must be in [1, 32]")
+        self.num_q_heads = num_q_heads
+        self.max_q_per_req = max_q_per_req
+        self.is_window = is_window
+        self.commit_ring = commit_ring
+        self.page_or_window = page_or_window
+        self.window_left = window_left
+        self.stage_rows = stage_rows
+        self.min_tiles_per_split = min_tiles_per_split
+        self.warps_per_row = warps_per_row
 
     def _get_shared_storage_cls(self):
         class SharedStorage:
@@ -1611,6 +1882,7 @@ class RelativeDecodeMergeKernel:
 
         SharedStorage.__annotations__ = {
             "acc": cute.struct.MemRange[Float32, self.warps_per_row * 128],
+            "bad_warp": cute.struct.MemRange[cutlass.Int32, self.warps_per_row],
         }
         return cute.struct(SharedStorage)
 
@@ -1618,7 +1890,7 @@ class RelativeDecodeMergeKernel:
     def __call__(
         self,
         mOPart: cute.Tensor,  # [T, Hq, S, 128] f32
-        mLsePart: cute.Tensor,  # [T, Hq, S] f32 (natural log)
+        mLsePart: cute.Tensor,  # [T, Hq, S, 2] f32 (m_s, d_s)
         mStarts: cute.Tensor,  # [B] i64
         mCuSeqlensQ: cute.Tensor,  # [B + 1] i32
         mGate: cute.Tensor,  # [T, Hq, 128] bf16
@@ -1650,55 +1922,118 @@ class RelativeDecodeMergeKernel:
         lane, warp_y, _ = cute.arch.thread_idx()
         request_idx, token_local, head = cute.arch.block_idx()
         num_reqs, _, _ = cute.arch.grid_dim()
+        tidx = lane + warp_y * Int32(32)
 
-        # Zero padded output rows once (request 0, token_local 0, warp 0).
+        cu0_64 = Int64(mCuSeqlensQ[0])
+        total_cap64 = Int64(mGated.shape[0])
+        total_live64 = Int64(mCuSeqlensQ[num_reqs])
+        num_reqs64 = Int64(num_reqs)
+        block_stride64 = Int64(WPR * 32)
+
+        SharedStorage = self._get_shared_storage_cls()
+        smem = cutlass.utils.SmemAllocator()
+        storage = smem.allocate(SharedStorage)
+        sBadWarp = storage.bad_warp.get_tensor(cute.make_layout((WPR,), stride=(1,)))
+
+        bad_local = Int32(0)
+        if tidx == Int32(0):
+            if (
+                cu0_64 != Int64(0)
+                or total_live64 < Int64(0)
+                or total_live64 > total_cap64
+            ):
+                bad_local = Int32(1)
+        r_chk64 = Int64(tidx)
+        while r_chk64 < num_reqs64:
+            r_i32 = Int32(r_chk64)
+            c0_64 = Int64(mCuSeqlensQ[r_i32])
+            c1_64 = Int64(mCuSeqlensQ[r_i32 + Int32(1)])
+            dl_64 = c1_64 - c0_64
+            if (
+                c0_64 < Int64(0)
+                or dl_64 < Int64(0)
+                or c1_64 > total_cap64
+                or dl_64 > Int64(self.max_q_per_req)
+                or dl_64 > Int64(16)
+            ):
+                bad_local = Int32(1)
+            r_chk64 += block_stride64
+        warp_bad = cute.arch.warp_reduction_sum(bad_local)
+        if lane == Int32(0):
+            sBadWarp[warp_y] = warp_bad
+        cute.arch.sync_threads()
+        cta_bad = Int32(0)
+        for w_idx in cutlass.range_constexpr(WPR):
+            cta_bad = cta_bad | sBadWarp[w_idx]
+        if cta_bad != Int32(0):
+            _exit_thread()
+
+        # Zero padded output rows once (request 0, token_local 0, warp 0) when bounds are valid.
         if request_idx == Int32(0) and token_local == Int32(0) and warp_y == Int32(0):
-            total_live = mCuSeqlensQ[num_reqs]
-            total_cap = mGated.shape[0]
-            if total_live < total_cap:
+            if total_live64 < total_cap64:
                 mGatedBytes0 = cute.flatten(cute.recast_tensor(mGated, cutlass.Uint8))
                 g_t_s = Int64(mGated.stride[0]) * Int64(2)
                 g_h_s = Int64(mGated.stride[1]) * Int64(2)
-                rp = total_live
-                while rp < total_cap:
+                rp = total_live64
+                while rp < total_cap64:
                     st_global_v2_u32(
                         get_ptr_as_int64(
                             mGatedBytes0,
-                            Int64(rp) * g_t_s + Int64(head) * g_h_s + Int64(lane * 8),
+                            rp * g_t_s + Int64(head) * g_h_s + Int64(lane * 8),
                         ),
                         Uint32(0),
                         Uint32(0),
                     )
-                    rp += Int32(1)
+                    rp += Int64(1)
 
-        q_start = mCuSeqlensQ[request_idx]
-        qo_len = mCuSeqlensQ[request_idx + 1] - q_start
-        if token_local >= qo_len:
+        q_start64 = Int64(mCuSeqlensQ[request_idx])
+        q_end64 = Int64(mCuSeqlensQ[request_idx + 1])
+        qo_len64 = q_end64 - q_start64
+        start64 = Int64(mStarts[request_idx])
+        if (
+            qo_len64 <= Int64(0)
+            or Int64(token_local) >= qo_len64
+            or start64 < Int64(0)
+            or start64 > Int64(_MAX_VALID_START)
+        ):
             _exit_thread()
 
-        start = Int32(mStarts[request_idx])
-        num_splits = mLsePart.shape[2]
-        first_key = Int32(0)
+        q_start = Int32(q_start64)
+        num_splits64 = Int64(mLsePart.shape[2])
+        first_key64 = Int64(0)
         if const_expr(self.is_window):
-            first_key = cutlass.select_(
-                start - Int32(self.window_left) > Int32(0),
-                start - Int32(self.window_left),
-                Int32(0),
+            first_key64 = cutlass.select_(
+                start64 - Int64(self.window_left) > Int64(0),
+                start64 - Int64(self.window_left),
+                Int64(0),
             )
-        tile_begin = first_key // Int32(STAGE)
-        tile_end = (start + Int32(STAGE - 1)) // Int32(STAGE)
-        num_hist_tiles = cutlass.select_(
-            tile_end > tile_begin, tile_end - tile_begin, Int32(0)
+        tile_begin64 = first_key64 // Int64(STAGE)
+        tile_end64 = (start64 + Int64(STAGE - 1)) // Int64(STAGE)
+        num_hist_tiles64 = cutlass.select_(
+            (start64 > first_key64) and (tile_end64 > tile_begin64),
+            tile_end64 - tile_begin64,
+            Int64(0),
         )
-        active = Int32(1)
-        if num_hist_tiles > Int32(0):
-            tiles_per_split = (num_hist_tiles + num_splits - Int32(1)) // num_splits
-            tiles_per_split = cutlass.select_(
-                tiles_per_split < Int32(self.min_tiles_per_split),
-                Int32(self.min_tiles_per_split),
-                tiles_per_split,
+        tile_end64 = tile_begin64 + num_hist_tiles64
+        ring_overlap = False
+        if const_expr(self.is_window and self.commit_ring):
+            ring_overlap = (num_hist_tiles64 > Int64(0)) and (
+                (start64 + qo_len64 - tile_begin64 * Int64(STAGE))
+                > Int64(self.page_or_window)
             )
-            active = (num_hist_tiles + tiles_per_split - Int32(1)) // tiles_per_split
+        active = Int32(1)
+        if num_hist_tiles64 > Int64(0) and not ring_overlap:
+            tiles_per_split64 = (
+                num_hist_tiles64 + num_splits64 - Int64(1)
+            ) // num_splits64
+            tiles_per_split64 = cutlass.select_(
+                tiles_per_split64 < Int64(self.min_tiles_per_split),
+                Int64(self.min_tiles_per_split),
+                tiles_per_split64,
+            )
+            active = Int32(
+                (num_hist_tiles64 + tiles_per_split64 - Int64(1)) // tiles_per_split64
+            )
         q_row = q_start + token_local
         log2_e = Float32(LOG2_E)
 
@@ -1716,17 +2051,28 @@ class RelativeDecodeMergeKernel:
         s_row = Float32(0.0)
 
         if active <= Int32(32):
-            lv_lane = Float32(-Float32.inf)
+            m_lane = Float32(-Float32.inf)
+            d_lane = Float32(0.0)
+            aborted_lane = Int32(0)
             if lane < active:
-                lv_lane = mLsePart[q_row, head, lane]
-            m_row = lv_lane
+                m_lane = mLsePart[q_row, head, lane, 0]
+                d_lane = mLsePart[q_row, head, lane, 1]
+                if d_lane < Float32(0.0):
+                    aborted_lane = Int32(1)
+            if cute.arch.warp_reduction_sum(aborted_lane) != Int32(0):
+                _exit_thread()
+            m_row = m_lane
             for offset in cutlass.range_constexpr(5):
                 m_row = _max_nan_f32(
                     m_row, cute.arch.shuffle_sync_bfly(m_row, offset=1 << offset)
                 )
             w_lane = Float32(0.0)
-            if m_row != -Float32.inf and lv_lane != -Float32.inf:
-                w_lane = _exp2_approx_ftz_f32((lv_lane - m_row) * log2_e)
+            if (
+                m_row != -Float32.inf
+                and m_lane != -Float32.inf
+                and d_lane > Float32(0.0)
+            ):
+                w_lane = d_lane * _exp2_approx_ftz_f32((m_lane - m_row) * log2_e)
             s_row = cute.arch.warp_reduction_sum(w_lane)
             if m_row != -Float32.inf:
                 sp = warp_y
@@ -1777,10 +2123,17 @@ class RelativeDecodeMergeKernel:
                     sp += Int32(WPR)
         else:
             m_local = Float32(-Float32.inf)
+            aborted_local = Int32(0)
             sp = lane
             while sp < active:
-                m_local = _max_nan_f32(m_local, mLsePart[q_row, head, sp])
+                ms = mLsePart[q_row, head, sp, 0]
+                ds = mLsePart[q_row, head, sp, 1]
+                if ds < Float32(0.0):
+                    aborted_local = Int32(1)
+                m_local = _max_nan_f32(m_local, ms)
                 sp += Int32(32)
+            if cute.arch.warp_reduction_sum(aborted_local) != Int32(0):
+                _exit_thread()
             m_row = m_local
             for offset in cutlass.range_constexpr(5):
                 m_row = _max_nan_f32(
@@ -1790,17 +2143,19 @@ class RelativeDecodeMergeKernel:
             if m_row != -Float32.inf:
                 sp = lane
                 while sp < active:
-                    lv = mLsePart[q_row, head, sp]
-                    if lv != -Float32.inf:
-                        s_local += _exp2_approx_ftz_f32((lv - m_row) * log2_e)
+                    ms = mLsePart[q_row, head, sp, 0]
+                    ds = mLsePart[q_row, head, sp, 1]
+                    if ms != -Float32.inf and ds > Float32(0.0):
+                        s_local += ds * _exp2_approx_ftz_f32((ms - m_row) * log2_e)
                     sp += Int32(32)
             s_row = cute.arch.warp_reduction_sum(s_local)
             if m_row != -Float32.inf:
                 sp = warp_y
                 while sp < active:
-                    lv = mLsePart[q_row, head, sp]
-                    if lv != -Float32.inf:
-                        w = _exp2_approx_ftz_f32((lv - m_row) * log2_e)
+                    ms = mLsePart[q_row, head, sp, 0]
+                    ds = mLsePart[q_row, head, sp, 1]
+                    if ms != -Float32.inf and ds > Float32(0.0):
+                        w = ds * _exp2_approx_ftz_f32((ms - m_row) * log2_e)
                         o0, o1, o2, o3 = ld_global_v4_f32(
                             get_ptr_as_int64(
                                 mOPartBytes, row_base + Int64(sp) * split_stride_bytes
@@ -1812,9 +2167,6 @@ class RelativeDecodeMergeKernel:
                         acc3 += w * o3
                     sp += Int32(WPR)
 
-        SharedStorage = self._get_shared_storage_cls()
-        smem = cutlass.utils.SmemAllocator()
-        storage = smem.allocate(SharedStorage)
         sAcc = storage.acc.get_tensor(cute.make_layout((WPR, 128), stride=(128, 1)))
         sAcc[warp_y, lane * 4 + 0] = acc0
         sAcc[warp_y, lane * 4 + 1] = acc1
@@ -1827,17 +2179,11 @@ class RelativeDecodeMergeKernel:
             sink_sig = Float32(0.0)
             if m_row != -Float32.inf and s_row > Float32(0.0):
                 inv_s = Float32(1.0) / s_row
-                lse = m_row + cute.math.log2(s_row, fastmath=True) * Float32(LN_2)
-                mSinkBytes = cute.flatten(cute.recast_tensor(mSink, cutlass.Uint8))
-                sink_row = cutlass.select_(mSink.shape[0] > Int32(1), q_row, Int32(0))
-                s_u32 = ld_global_nc_u16_zext_u32(
-                    get_ptr_as_int64(
-                        mSinkBytes,
-                        Int64(sink_row) * Int64(mSink.stride[0]) * Int64(2)
-                        + Int64(head) * Int64(2),
-                    )
+                sink_val = _load_sink_f32(mSink, q_row, head)
+                sink_sig = _sigmoid_f32(
+                    (m_row - sink_val)
+                    + cute.math.log2(s_row, fastmath=True) * Float32(LN_2)
                 )
-                sink_sig = _sigmoid_f32(lse - u32_as_f32(s_u32 << Uint32(16)))
             mGateBytes = cute.flatten(cute.recast_tensor(mGate, cutlass.Uint8))
             mGatedBytes = cute.flatten(cute.recast_tensor(mGated, cutlass.Uint8))
             gate_ptr = get_ptr_as_int64(
