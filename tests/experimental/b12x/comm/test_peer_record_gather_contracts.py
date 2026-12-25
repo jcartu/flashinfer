@@ -11,6 +11,7 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 
 from b12x._lib.compile_plan import ProgramKey
 from b12x._lib.program_cache import PreparationProgramCache
+from b12x._lib.runtime_control import kernel_resolution_guard
 from b12x._lib.utils import device as device_utils
 from b12x.comm import peer_record_gather
 from b12x.comm.peer_record_gather import api as gather_api
@@ -332,6 +333,16 @@ def test_cpu_alignment_stride_storage_aliasing_and_autograd_contracts():
     shrunk.untyped_storage().resize_(16)
     with pytest.raises(ValueError, match="backing storage bounds"):
         gather_prep._validate(q_word, cpu, bases, owners, slots, counts, shrunk)
+    tensor_like = SimpleNamespace(
+        shape=(1, 1),
+        dtype=torch.int32,
+        device=cpu,
+        is_contiguous=lambda: True,
+        data_ptr=lambda: 16,
+        view=lambda *_a: None,
+    )
+    with pytest.raises(TypeError, match="torch.Tensor"):
+        gather_prep._validate(q_word, cpu, bases, tensor_like, slots, counts, out)
     with pytest.raises(ValueError, match="strided non-nested"):
         gather_prep._validate(
             q_word, cpu, bases, owners.to_sparse(), slots, counts, out
@@ -414,6 +425,21 @@ def test_fake_ops_and_autograd_dispatch_validate_contracts():
         ordinal=0,
     )
     p_unprepared = peer_record_gather.plan(q_g, device=dev0)
+    p_unprepared_any = peer_record_gather.plan(q_g, device="cuda")
+    p_s_unprepared = peer_record_gather.plan_interleaved_stage(q_s, device=dev0)
+    p_s_unprepared_any = peer_record_gather.plan_interleaved_stage(q_s, device="cuda")
+    p_g_closed = _install_fake_prepared(
+        peer_record_gather.plan(q_g, device=dev0),
+        gather_prep._State(q_g, dev0, object(), 1, 8),
+        ordinal=0,
+    )
+    p_g_closed._prepared.closed = True
+    p_s_closed = _install_fake_prepared(
+        peer_record_gather.plan_interleaved_stage(q_s, device=dev0),
+        stage_mod._State(q_s, dev0, object(), (), 8),
+        ordinal=0,
+    )
+    p_s_closed._prepared.closed = True
 
     with FakeTensorMode():
         g_bases = torch.empty((q_g.world_size,), dtype=torch.int64, device=dev0)
@@ -432,10 +458,55 @@ def test_fake_ops_and_autograd_dispatch_validate_contracts():
             is g_out
         )
 
-        # Unprepared, wrong-component, unknown handle, wrong device/shape/dtype, misaligned, aliased, autograd fail closed.
-        with pytest.raises(RuntimeError, match="not prepared"):
+        # Fresh unprepared plans trace cleanly via declared metadata without materializing.
+        assert (
             peer_record_gather.gather(
                 p_unprepared, g_bases, g_owners, g_slots, g_counts, g_out
+            )
+            is g_out
+        )
+        assert p_unprepared._prepared is None
+        assert (
+            peer_record_gather.gather(
+                p_unprepared_any, g_bases, g_owners, g_slots, g_counts, g_out
+            )
+            is g_out
+        )
+        assert p_unprepared_any._prepared is None
+        with pytest.raises(ValueError, match="device"):
+            peer_record_gather.gather(
+                p_unprepared,
+                g_bases,
+                g_owners,
+                g_slots,
+                g_counts,
+                torch.empty_like(g_out, device=dev1),
+            )
+        with pytest.raises(ValueError, match="device"):
+            peer_record_gather.gather(
+                p_unprepared_any,
+                g_bases,
+                g_owners,
+                g_slots,
+                g_counts,
+                torch.empty_like(g_out, device=torch.device("cpu")),
+            )
+        with pytest.raises(ValueError, match="contiguous"):
+            peer_record_gather.gather(
+                p_unprepared_any,
+                g_bases.to(dev1),
+                g_owners,
+                g_slots,
+                g_counts,
+                g_out,
+            )
+        assert p_unprepared._prepared is None
+        assert p_unprepared_any._prepared is None
+
+        # Attached closed _Prepared payloads, wrong-component, unknown handle, wrong device/shape/dtype, misaligned, aliased, autograd fail closed.
+        with pytest.raises(RuntimeError, match="released"):
+            peer_record_gather.gather(
+                p_g_closed, g_bases, g_owners, g_slots, g_counts, g_out
             )
         with pytest.raises(ValueError):
             peer_record_gather.gather(p_s, g_bases, g_owners, g_slots, g_counts, g_out)
@@ -525,6 +596,60 @@ def test_fake_ops_and_autograd_dispatch_validate_contracts():
             )
             is s_out
         )
+        assert (
+            peer_record_gather.stage_interleaved_records(
+                p_s_unprepared,
+                s_peers,
+                s_table,
+                s_end,
+                s_tokens,
+                s_slots,
+                s_counts,
+                s_out,
+                first=True,
+            )
+            is s_out
+        )
+        assert (
+            peer_record_gather.stage_interleaved_records(
+                p_s_unprepared_any,
+                s_peers,
+                s_table,
+                s_end,
+                s_tokens,
+                s_slots,
+                s_counts,
+                s_out,
+                first=True,
+            )
+            is s_out
+        )
+        assert p_s_unprepared._prepared is None
+        assert p_s_unprepared_any._prepared is None
+        with pytest.raises(ValueError, match="device"):
+            peer_record_gather.stage_interleaved_records(
+                p_s_unprepared,
+                s_peers,
+                s_table,
+                s_end,
+                s_tokens,
+                s_slots,
+                s_counts,
+                torch.empty_like(s_out, device=dev1),
+                first=True,
+            )
+        with pytest.raises(RuntimeError, match="released"):
+            peer_record_gather.stage_interleaved_records(
+                p_s_closed,
+                s_peers,
+                s_table,
+                s_end,
+                s_tokens,
+                s_slots,
+                s_counts,
+                s_out,
+                first=True,
+            )
         with pytest.raises(ValueError):
             peer_record_gather.stage_interleaved_records(
                 p_g,
@@ -640,6 +765,250 @@ def test_fake_ops_and_autograd_dispatch_validate_contracts():
                 s_out,
                 first=sym_first,
             )
+
+    # Deferred symbolic shape equality (unbacked n in [2, 4] for a 3-row plan) and symbolic overlap checks.
+    q_g3 = _make_gather_query(
+        rows=3, topk=4, world_size=3, peer_records=8, record_bytes=64
+    )
+    q_s3 = _make_stage_query(rows=3, topk=4, capacity=12)
+    p_g3 = _install_fake_prepared(
+        peer_record_gather.plan(q_g3, device=dev0),
+        gather_prep._State(q_g3, dev0, object(), 1, 8),
+        ordinal=0,
+    )
+    p_s3 = _install_fake_prepared(
+        peer_record_gather.plan_interleaved_stage(q_s3, device=dev0),
+        stage_mod._State(q_s3, dev0, object(), (), 8),
+        ordinal=0,
+    )
+
+    # 1) Unbacked n in [2, 4] traces cleanly and records Eq(n, 3) admitting 3 and rejecting 4.
+    se_shape_g = ShapeEnv()
+    sym_n = se_shape_g.create_unbacked_symint()
+    n_sym = sym_n.node.expr
+    torch._check(sym_n >= 2)
+    torch._check(sym_n <= 4)
+    with FakeTensorMode(shape_env=se_shape_g):
+        g3_bases = torch.empty((q_g3.world_size,), dtype=torch.int64, device=dev0)
+        g3_owners = torch.empty((sym_n, q_g3.topk), dtype=torch.int32, device=dev0)
+        g3_slots = torch.empty((q_g3.rows, q_g3.topk), dtype=torch.int32, device=dev0)
+        g3_counts = torch.empty((q_g3.rows,), dtype=torch.int32, device=dev0)
+        g3_out = torch.empty(
+            (q_g3.rows, q_g3.topk, q_g3.record_bytes), dtype=torch.uint8, device=dev0
+        )
+        assert (
+            peer_record_gather.gather(
+                p_g3, g3_bases, g3_owners, g3_slots, g3_counts, g3_out
+            )
+            is g3_out
+        )
+    g_asserts = se_shape_g.deferred_runtime_asserts[n_sym]
+    assert all(bool(ra.expr.subs(n_sym, 3)) for ra in g_asserts)
+    assert not all(bool(ra.expr.subs(n_sym, 4)) for ra in g_asserts)
+
+    se_shape_s = ShapeEnv()
+    sym_ns = se_shape_s.create_unbacked_symint()
+    ns_sym = sym_ns.node.expr
+    torch._check(sym_ns >= 2)
+    torch._check(sym_ns <= 4)
+    with FakeTensorMode(shape_env=se_shape_s):
+        s3_peers = torch.empty((q_s3.world_size,), dtype=torch.int64, device=dev0)
+        s3_table = torch.empty((q_s3.table_columns,), dtype=torch.int32, device=dev0)
+        s3_end = torch.empty((1,), dtype=torch.int64, device=dev0)
+        s3_tokens = torch.empty((sym_ns, q_s3.topk), dtype=torch.int32, device=dev0)
+        s3_slots = torch.empty((q_s3.rows, q_s3.topk), dtype=torch.int32, device=dev0)
+        s3_counts = torch.empty((q_s3.rows,), dtype=torch.int32, device=dev0)
+        s3_out = torch.empty(
+            (q_s3.capacity, q_s3.record_bytes), dtype=torch.uint8, device=dev0
+        )
+        assert (
+            peer_record_gather.stage_interleaved_records(
+                p_s3,
+                s3_peers,
+                s3_table,
+                s3_end,
+                s3_tokens,
+                s3_slots,
+                s3_counts,
+                s3_out,
+                first=True,
+            )
+            is s3_out
+        )
+    s_asserts = se_shape_s.deferred_runtime_asserts[ns_sym]
+    assert all(bool(ra.expr.subs(ns_sym, 3)) for ra in s_asserts)
+    assert not all(bool(ra.expr.subs(ns_sym, 4)) for ra in s_asserts)
+
+    # Symbolic sum dim (a + b == 3), impossible range [4, 6], wrong rank, and non-contiguous symbolic view.
+    se_shape_err = ShapeEnv()
+    sym_a = se_shape_err.create_unbacked_symint()
+    sym_b = se_shape_err.create_unbacked_symint()
+    sym_bad = se_shape_err.create_unbacked_symint()
+    sym_nc = se_shape_err.create_unbacked_symint()
+    torch._check(sym_a >= 1)
+    torch._check(sym_a <= 2)
+    torch._check(sym_b >= 1)
+    torch._check(sym_b <= 2)
+    torch._check(sym_bad >= 4)
+    torch._check(sym_bad <= 6)
+    torch._check(sym_nc >= 2)
+    torch._check(sym_nc <= 4)
+    with FakeTensorMode(shape_env=se_shape_err):
+        g3_bases = torch.empty((q_g3.world_size,), dtype=torch.int64, device=dev0)
+        g3_slots = torch.empty((q_g3.rows, q_g3.topk), dtype=torch.int32, device=dev0)
+        g3_counts = torch.empty((q_g3.rows,), dtype=torch.int32, device=dev0)
+        g3_out = torch.empty(
+            (q_g3.rows, q_g3.topk, q_g3.record_bytes), dtype=torch.uint8, device=dev0
+        )
+        sum_owners = torch.empty(
+            (sym_a + sym_b, q_g3.topk), dtype=torch.int32, device=dev0
+        )
+        assert (
+            peer_record_gather.gather(
+                p_g3, g3_bases, sum_owners, g3_slots, g3_counts, g3_out
+            )
+            is g3_out
+        )
+        with pytest.raises(ValueError, match="shape"):
+            peer_record_gather.gather(
+                p_g3,
+                g3_bases,
+                torch.empty((sym_bad, q_g3.topk), dtype=torch.int32, device=dev0),
+                g3_slots,
+                g3_counts,
+                g3_out,
+            )
+        with pytest.raises(ValueError, match="shape"):
+            peer_record_gather.gather(
+                p_g3,
+                g3_bases,
+                torch.empty((sym_nc,), dtype=torch.int32, device=dev0),
+                g3_slots,
+                g3_counts,
+                g3_out,
+            )
+        nc_buf = torch.empty((4, q_g3.topk * 2), dtype=torch.int32, device=dev0)
+        with pytest.raises(ValueError, match="contiguous"):
+            peer_record_gather.gather(
+                p_g3,
+                g3_bases,
+                nc_buf[:sym_nc, : q_g3.topk],
+                g3_slots,
+                g3_counts,
+                g3_out,
+            )
+
+    # 2) Undecidable shared-storage overlap: owners at [0, 32), 512-byte out at 4*s (4 <= s <= 12).
+    # s=8 is adjacent and valid; s=7 overlaps and is rejected by the deferred check.
+    se_ov = ShapeEnv()
+    sym_off = se_ov.create_unbacked_symint()
+    off_sym = sym_off.node.expr
+    torch._check(sym_off >= 4)
+    torch._check(sym_off <= 12)
+    with FakeTensorMode(shape_env=se_ov):
+        g_bases = torch.empty((q_g.world_size,), dtype=torch.int64, device=dev0)
+        g_slots = torch.empty((q_g.rows, q_g.topk), dtype=torch.int32, device=dev0)
+        g_counts = torch.empty((q_g.rows,), dtype=torch.int32, device=dev0)
+        ov_pool = torch.empty(4096, dtype=torch.uint8, device=dev0)
+        ov_owners = ov_pool[:32].view(torch.int32).view(q_g.rows, q_g.topk)
+        ov_out = ov_pool.as_strided(
+            (q_g.rows, q_g.topk, q_g.record_bytes),
+            (q_g.topk * q_g.record_bytes, q_g.record_bytes, 1),
+            storage_offset=sym_off * 4,
+        )
+        assert (
+            peer_record_gather.gather(
+                p_g, g_bases, ov_owners, g_slots, g_counts, ov_out
+            )
+            is ov_out
+        )
+    ov_asserts = se_ov.deferred_runtime_asserts[off_sym]
+    assert all(bool(ra.expr.subs(off_sym, 8)) for ra in ov_asserts)
+    assert not all(bool(ra.expr.subs(off_sym, 7)) for ra in ov_asserts)
+
+    # Symmetric direction: owners at [544, 576), 512-byte out at [4*s, 4*s + 512) (s=8 valid, s=9 overlaps).
+    se_ov_rev = ShapeEnv()
+    sym_rev = se_ov_rev.create_unbacked_symint()
+    rev_sym = sym_rev.node.expr
+    torch._check(sym_rev >= 4)
+    torch._check(sym_rev <= 12)
+    with FakeTensorMode(shape_env=se_ov_rev):
+        g_bases = torch.empty((q_g.world_size,), dtype=torch.int64, device=dev0)
+        g_slots = torch.empty((q_g.rows, q_g.topk), dtype=torch.int32, device=dev0)
+        g_counts = torch.empty((q_g.rows,), dtype=torch.int32, device=dev0)
+        rev_pool = torch.empty(4096, dtype=torch.uint8, device=dev0)
+        rev_owners = rev_pool[544:576].view(torch.int32).view(q_g.rows, q_g.topk)
+        rev_out = rev_pool.as_strided(
+            (q_g.rows, q_g.topk, q_g.record_bytes),
+            (q_g.topk * q_g.record_bytes, q_g.record_bytes, 1),
+            storage_offset=sym_rev * 4,
+        )
+        assert (
+            peer_record_gather.gather(
+                p_g, g_bases, rev_owners, g_slots, g_counts, rev_out
+            )
+            is rev_out
+        )
+    rev_asserts = se_ov_rev.deferred_runtime_asserts[rev_sym]
+    assert all(bool(ra.expr.subs(rev_sym, 8)) for ra in rev_asserts)
+    assert not all(bool(ra.expr.subs(rev_sym, 9)) for ra in rev_asserts)
+
+    # Stage op undecidable overlap and provably overlapping symbolic ranges.
+    se_ov_stage = ShapeEnv()
+    sym_soff = se_ov_stage.create_unbacked_symint()
+    soff_sym = sym_soff.node.expr
+    sym_always_ov = se_ov_stage.create_unbacked_symint()
+    torch._check(sym_soff >= 4)
+    torch._check(sym_soff <= 12)
+    torch._check(sym_always_ov >= 4)
+    torch._check(sym_always_ov <= 7)
+    with FakeTensorMode(shape_env=se_ov_stage):
+        s_peers = torch.empty((q_s.world_size,), dtype=torch.int64, device=dev0)
+        s_table = torch.empty((q_s.table_columns,), dtype=torch.int32, device=dev0)
+        s_end = torch.empty((1,), dtype=torch.int64, device=dev0)
+        s_slots = torch.empty((q_s.rows, q_s.topk), dtype=torch.int32, device=dev0)
+        s_counts = torch.empty((q_s.rows,), dtype=torch.int32, device=dev0)
+        s_pool = torch.empty(4096, dtype=torch.uint8, device=dev0)
+        s_tok = s_pool[:32].view(torch.int32).view(q_s.rows, q_s.topk)
+        s_ov_out = s_pool.as_strided(
+            (q_s.capacity, q_s.record_bytes),
+            (q_s.record_bytes, 1),
+            storage_offset=sym_soff * 4,
+        )
+        assert (
+            peer_record_gather.stage_interleaved_records(
+                p_s,
+                s_peers,
+                s_table,
+                s_end,
+                s_tok,
+                s_slots,
+                s_counts,
+                s_ov_out,
+                first=True,
+            )
+            is s_ov_out
+        )
+        s_bad_out = s_pool.as_strided(
+            (q_s.capacity, q_s.record_bytes),
+            (q_s.record_bytes, 1),
+            storage_offset=sym_always_ov * 4,
+        )
+        with pytest.raises(ValueError, match="must not overlap"):
+            peer_record_gather.stage_interleaved_records(
+                p_s,
+                s_peers,
+                s_table,
+                s_end,
+                s_tok,
+                s_slots,
+                s_counts,
+                s_bad_out,
+                first=True,
+            )
+    soff_asserts = se_ov_stage.deferred_runtime_asserts[soff_sym]
+    assert all(bool(ra.expr.subs(soff_sym, 8)) for ra in soff_asserts)
+    assert not all(bool(ra.expr.subs(soff_sym, 7)) for ra in soff_asserts)
 
 
 def test_offline_sm120_compilation_bounds_and_no_pointer_div16():
@@ -1206,3 +1575,245 @@ def test_cuda_stage_non_pow2_world_and_4byte_sliced_output():
             with pytest.raises(RuntimeError, match="must not require grad"):
                 compiled_gather(grad_dst)
             assert torch.equal(grad_dst.detach().view(torch.uint8), before)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_compiled_fresh_plan_and_deferred_symbolic_checks():
+    device = torch.device("cuda", 0)
+
+    # 1) Fresh unprepared gather and stage plans trace without preparing, then succeed on first compiled real call.
+    q_g = _make_gather_query(
+        rows=2, topk=4, world_size=2, peer_records=4, record_bytes=64
+    )
+    g_src = torch.randint(0, 256, (2, 4, 64), dtype=torch.uint8, device=device)
+    g_bases = torch.tensor(
+        [g_src[0].data_ptr(), g_src[1].data_ptr()], dtype=torch.int64, device=device
+    )
+    g_owners = torch.tensor(
+        [[0, 1, 0, -1], [1, 0, 1, 0]], dtype=torch.int32, device=device
+    )
+    g_slots = torch.tensor(
+        [[1, 2, 3, 0], [0, 3, 2, 1]], dtype=torch.int32, device=device
+    )
+    g_counts = torch.tensor([3, 2], dtype=torch.int32, device=device)
+    g_out = torch.empty((2, 4, 64), dtype=torch.uint8, device=device)
+    p_fresh_g = peer_record_gather.plan(q_g, device=device)
+
+    with FakeTensorMode():
+        peer_record_gather.gather(
+            p_fresh_g,
+            torch.empty((2,), dtype=torch.int64, device=device),
+            torch.empty((2, 4), dtype=torch.int32, device=device),
+            torch.empty((2, 4), dtype=torch.int32, device=device),
+            torch.empty((2,), dtype=torch.int32, device=device),
+            torch.empty((2, 4, 64), dtype=torch.uint8, device=device),
+        )
+    assert p_fresh_g._prepared is None
+
+    # Capture guard still rejects lazy preparation during real execution while tracing leaves plan unprepared.
+    p_capture_g = peer_record_gather.plan(q_g, device=device)
+    torch._dynamo.reset()
+    compiled_capture_g = torch.compile(
+        lambda: peer_record_gather.gather(
+            p_capture_g, g_bases, g_owners, g_slots, g_counts, g_out
+        ),
+        fullgraph=True,
+    )
+    with kernel_resolution_guard("capture"):
+        with pytest.raises(RuntimeError, match="kernel resolution is frozen"):
+            compiled_capture_g()
+    assert p_capture_g._prepared is None
+
+    torch._dynamo.reset()
+    compiled_fresh_g = torch.compile(
+        lambda: peer_record_gather.gather(
+            p_fresh_g, g_bases, g_owners, g_slots, g_counts, g_out
+        ),
+        fullgraph=True,
+    )
+    compiled_fresh_g()
+    torch.cuda.synchronize(device)
+    assert p_fresh_g._prepared is not None
+    exp_g = torch.zeros((2, 4, 64), dtype=torch.uint8)
+    exp_g[0, 0] = g_src[0, 1].cpu()
+    exp_g[0, 1] = g_src[1, 2].cpu()
+    exp_g[0, 2] = g_src[0, 3].cpu()
+    exp_g[1, 0] = g_src[1, 0].cpu()
+    exp_g[1, 1] = g_src[0, 3].cpu()
+    assert torch.equal(g_out.cpu(), exp_g)
+
+    q_s = _make_stage_query(
+        rows=2,
+        topk=4,
+        world_size=2,
+        page_size=4,
+        table_columns=2,
+        peer_pages=2,
+        capacity=8,
+        record_bytes=36,
+    )
+    s_src = torch.randint(0, 256, (2, 8, 36), dtype=torch.uint8, device=device)
+    s_peers = torch.tensor(
+        [s_src[0].data_ptr(), s_src[1].data_ptr()], dtype=torch.int64, device=device
+    )
+    s_table = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    s_end = torch.tensor([6], dtype=torch.int64, device=device)
+    s_tokens = torch.zeros((2, 4), dtype=torch.int32, device=device)
+    s_slots = torch.zeros((2, 4), dtype=torch.int32, device=device)
+    s_counts = torch.tensor([4, 4], dtype=torch.int32, device=device)
+    s_out = torch.full((8, 36), 55, dtype=torch.uint8, device=device)
+    p_fresh_s = peer_record_gather.plan_interleaved_stage(q_s, device=device)
+
+    with FakeTensorMode():
+        peer_record_gather.stage_interleaved_records(
+            p_fresh_s,
+            torch.empty((2,), dtype=torch.int64, device=device),
+            torch.empty((2,), dtype=torch.int32, device=device),
+            torch.empty((1,), dtype=torch.int64, device=device),
+            torch.empty((2, 4), dtype=torch.int32, device=device),
+            torch.empty((2, 4), dtype=torch.int32, device=device),
+            torch.empty((2,), dtype=torch.int32, device=device),
+            torch.empty((8, 36), dtype=torch.uint8, device=device),
+            first=True,
+        )
+    assert p_fresh_s._prepared is None
+
+    torch._dynamo.reset()
+    compiled_fresh_s = torch.compile(
+        lambda: peer_record_gather.stage_interleaved_records(
+            p_fresh_s,
+            s_peers,
+            s_table,
+            s_end,
+            s_tokens,
+            s_slots,
+            s_counts,
+            s_out,
+            first=True,
+        ),
+        fullgraph=True,
+    )
+    compiled_fresh_s()
+    torch.cuda.synchronize(device)
+    assert p_fresh_s._prepared is not None
+    for pos in range(6):
+        assert torch.equal(s_out[pos].cpu(), s_src[pos % 2, pos // 2].cpu())
+
+    # 2) Deferred unbacked shape check under torch.compile(fullgraph=True): 3 rows admitted, 4 rejected.
+    q_g3 = _make_gather_query(
+        rows=3, topk=4, world_size=2, peer_records=4, record_bytes=64
+    )
+    g3_owners_pool = torch.tensor(
+        [[0, 1, 0, 1], [1, 0, 1, 0], [0, 0, 1, 1], [1, 1, 0, 0]],
+        dtype=torch.int32,
+        device=device,
+    )
+    g3_slots = torch.tensor(
+        [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2]], dtype=torch.int32, device=device
+    )
+    g3_counts = torch.tensor([4, 3, 2], dtype=torch.int32, device=device)
+    g3_out = torch.empty((3, 4, 64), dtype=torch.uint8, device=device)
+    p_g3 = peer_record_gather.plan(q_g3, device=device)
+
+    # 3) Deferred unbacked shared-storage overlap check under torch.compile(fullgraph=True): s=8 valid, s=7 rejected.
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0
+    ) as session:
+        session.prepare(
+            (
+                p_g3.request(
+                    name="sym_shape_3",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(
+                            g_bases, g3_owners_pool[:3], g3_slots, g3_counts, g3_out
+                        ),
+                        owners=(
+                            g_src,
+                            g_bases,
+                            g3_owners_pool,
+                            g3_slots,
+                            g3_counts,
+                            g3_out,
+                        ),
+                    ),
+                ),
+            )
+        )
+        with torch._dynamo.config.patch(capture_scalar_outputs=True):
+            torch._dynamo.reset()
+
+            def compiled_sym_shape(n_tensor):
+                n = n_tensor.item()
+                torch._check(n >= 2)
+                torch._check(n <= 4)
+                owners = g3_owners_pool[:n]
+                return peer_record_gather.gather(
+                    p_g3, g_bases, owners, g3_slots, g3_counts, g3_out
+                )
+
+            c_shape = torch.compile(compiled_sym_shape, fullgraph=True)
+            n_t = torch.tensor([3], dtype=torch.int64)
+            c_shape(n_t)
+            torch.cuda.synchronize(device)
+            assert torch.equal(g3_out[0, 0].cpu(), g_src[0, 0].cpu())
+            assert torch.equal(g3_out[2, 1].cpu(), g_src[0, 3].cpu())
+            assert (g3_out[2, 2:].cpu() == 0).all()
+
+            n_t.fill_(4)
+            with pytest.raises((RuntimeError, ValueError)):
+                c_shape(n_t)
+
+            torch._dynamo.reset()
+            shared_buf = torch.zeros(4096, dtype=torch.uint8, device=device)
+            shared_buf[:32].view(torch.int32).view(2, 4).copy_(g_owners)
+            owners_snapshot = shared_buf[:32].clone()
+
+            def compiled_sym_overlap(s_tensor):
+                s = s_tensor.item()
+                torch._check(s >= 4)
+                torch._check(s <= 12)
+                owners = shared_buf[:32].view(torch.int32).view(2, 4)
+                out = shared_buf[4 * s : 4 * s + 512].view(2, 4, 64)
+                return peer_record_gather.gather(
+                    p_fresh_g, g_bases, owners, g_slots, g_counts, out
+                )
+
+            c_overlap = torch.compile(
+                compiled_sym_overlap, fullgraph=True, backend="aot_eager"
+            )
+            s_t = torch.tensor([8], dtype=torch.int64)
+            out_valid = c_overlap(s_t)
+            torch.cuda.synchronize(device)
+            assert torch.equal(out_valid.cpu(), exp_g)
+            assert torch.equal(shared_buf[:32], owners_snapshot)
+
+            s_t.fill_(7)
+            with pytest.raises(RuntimeError, match="Runtime assertion failed"):
+                c_overlap(s_t)
+            assert torch.equal(shared_buf[:32], owners_snapshot)
+
+        # Real session.release(p) clears _prepared; tracing leaves it unprepared and next compiled call lazily re-prepares.
+        session.release(p_g3)
+        assert p_g3._prepared is None
+        with FakeTensorMode():
+            peer_record_gather.gather(
+                p_g3,
+                torch.empty((2,), dtype=torch.int64, device=device),
+                torch.empty((3, 4), dtype=torch.int32, device=device),
+                torch.empty((3, 4), dtype=torch.int32, device=device),
+                torch.empty((3,), dtype=torch.int32, device=device),
+                torch.empty((3, 4, 64), dtype=torch.uint8, device=device),
+            )
+        assert p_g3._prepared is None
+        torch._dynamo.reset()
+        compiled_reprep = torch.compile(
+            lambda: peer_record_gather.gather(
+                p_g3, g_bases, g3_owners_pool[:3], g3_slots, g3_counts, g3_out
+            ),
+            fullgraph=True,
+        )
+        g3_out.zero_()
+        compiled_reprep()
+        torch.cuda.synchronize(device)
+        assert p_g3._prepared is not None
+        assert torch.equal(g3_out[0, 0].cpu(), g_src[0, 0].cpu())

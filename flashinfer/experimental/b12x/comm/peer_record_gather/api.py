@@ -20,6 +20,7 @@ from ._preparation import (
     PeerRecordGatherQuery,
     _check_autograd_contract,
     _validate,
+    _validate_plan_device,
     plan,
 )
 from ._stage import InterleavedStageQuery, _validate_stage, plan_interleaved_stage
@@ -47,21 +48,38 @@ def is_supported(device=None) -> bool:
     return True
 
 
-def _resolve_fake_plan(handle: int, component_id: str, out_device: torch.device):
+def _resolve_fake_plan(
+    handle: int,
+    component_id: str,
+    out_device: torch.device,
+    expected_query_type: type,
+):
     resolved_plan = plan_from_handle(int(handle))
     if resolved_plan.component_id != component_id:
         raise ValueError(
             f"plan belongs to {resolved_plan.component_id}, not {component_id}"
         )
+    if not isinstance(resolved_plan.query, expected_query_type):
+        raise TypeError(f"{component_id} plan requires {expected_query_type.__name__}")
     prepared = resolved_plan._prepared
-    if prepared is None:
-        raise RuntimeError(f"{component_id} plan is not prepared")
-    if prepared.closed:
-        raise RuntimeError(f"{component_id} plan resources have been released")
+    if prepared is not None:
+        if prepared.closed:
+            raise RuntimeError(f"{component_id} plan resources have been released")
+        actual = torch.device(out_device)
+        if actual.type != "cuda" or actual.index != prepared.device.ordinal:
+            raise ValueError("plan and tensor device differ")
+        return resolved_plan.query, torch.device("cuda", prepared.device.ordinal)
     actual = torch.device(out_device)
-    if actual.type != "cuda" or actual.index != prepared.device.ordinal:
+    if actual.type != "cuda":
         raise ValueError("plan and tensor device differ")
-    return resolved_plan.query, torch.device("cuda", prepared.device.ordinal)
+    plan_device = getattr(resolved_plan, "_device", None)
+    if plan_device is not None:
+        target = _validate_plan_device(plan_device, component_id)
+        if target.index is not None:
+            if actual.index != target.index:
+                raise ValueError("plan and tensor device differ")
+            return resolved_plan.query, torch.device("cuda", target.index)
+    return resolved_plan.query, actual
 
 
 @torch.library.custom_op("b12x::peer_record_gather", mutates_args=("out",))
@@ -81,7 +99,9 @@ def _gather(
 
 @_gather.register_fake
 def _fake(handle, peer_bases, owners, slots, counts, out):
-    query, device = _resolve_fake_plan(handle, "comm.peer_record_gather", out.device)
+    query, device = _resolve_fake_plan(
+        handle, "comm.peer_record_gather", out.device, PeerRecordGatherQuery
+    )
     _validate(
         query,
         device,
@@ -154,7 +174,7 @@ def _stage_interleaved_records(
 @_stage_interleaved_records.register_fake
 def _fake_stage(handle, peer_bases, table, end, tokens, slots, counts, out, first):
     query, device = _resolve_fake_plan(
-        handle, "comm.interleaved_record_stage", out.device
+        handle, "comm.interleaved_record_stage", out.device, InterleavedStageQuery
     )
     _validate_stage(
         query,

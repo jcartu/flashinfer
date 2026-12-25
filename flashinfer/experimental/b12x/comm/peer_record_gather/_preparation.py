@@ -100,64 +100,59 @@ def _check_autograd_contract(
                 )
 
 
-def _tensor_byte_span(tensor: torch.Tensor):
-    if tensor.numel() == 0:
-        return 0
-    max_elem_offset = sum(
-        (size - 1) * stride
-        for size, stride in zip(tensor.shape, tensor.stride())
-        if size > 1
-    )
-    return (max_elem_offset + 1) * int(tensor.element_size())
-
-
-def _fake_overlaps(left: torch.Tensor, right: torch.Tensor) -> bool:
-    if left.numel() == 0 or right.numel() == 0:
-        return False
-    if left is right:
-        return True
-    if left.device != right.device:
-        return False
-    if left.untyped_storage()._cdata != right.untyped_storage()._cdata:
-        return False
+def _check_fake_disjoint(left: torch.Tensor, right: torch.Tensor, message: str) -> None:
     l_elem = int(left.element_size())
     r_elem = int(right.element_size())
+    l_span = left.numel() * l_elem
+    r_span = right.numel() * r_elem
+    if statically_known_true(l_span == 0) or statically_known_true(r_span == 0):
+        return
+    if left is right:
+        if statically_known_true(l_span > 0):
+            raise ValueError(message)
+        torch._check(l_span == 0, lambda: message)
+        return
+    if left.device != right.device:
+        return
+    if left.untyped_storage()._cdata != right.untyped_storage()._cdata:
+        return
     l_lo = left.storage_offset() * l_elem
     r_lo = right.storage_offset() * r_elem
-    l_hi = l_lo + _tensor_byte_span(left)
-    r_hi = r_lo + _tensor_byte_span(right)
+    l_hi = l_lo + l_span
+    r_hi = r_lo + r_span
     if statically_known_true(l_hi <= r_lo) or statically_known_true(r_hi <= l_lo):
-        return False
+        return
     if statically_known_true(l_lo < r_hi) and statically_known_true(r_lo < l_hi):
-        return True
-    try:
-        return bool(l_lo < r_hi and r_lo < l_hi)
-    except Exception:
-        return True
+        raise ValueError(message)
+    disjoint = (l_span == 0) | (r_span == 0) | (l_hi <= r_lo) | (r_hi <= l_lo)
+    if statically_known_false(disjoint):
+        raise ValueError(message)
+    if not statically_known_true(disjoint):
+        torch._check(disjoint, lambda: message)
 
 
 def _check_alias_contract(
     *,
-    mutable: tuple[tuple[str, object], ...],
-    read_only: tuple[tuple[str, object], ...],
+    mutable: tuple[tuple[str, torch.Tensor], ...],
+    read_only: tuple[tuple[str, torch.Tensor], ...],
     fake: bool = False,
 ) -> None:
     tensors = tuple(t for _, t in (*mutable, *read_only))
     if fake or any(_is_fake_or_meta(t) for t in tensors):
         for index, (left_name, left) in enumerate(mutable):
-            if not isinstance(left, torch.Tensor):
-                continue
             for right_name, right in mutable[index + 1 :]:
-                if isinstance(right, torch.Tensor) and _fake_overlaps(left, right):
-                    raise ValueError(
-                        f"mutable buffers {left_name} and {right_name} must not overlap"
-                    )
+                _check_fake_disjoint(
+                    left,
+                    right,
+                    f"mutable buffers {left_name} and {right_name} must not overlap",
+                )
             for right_name, right in read_only:
-                if isinstance(right, torch.Tensor) and _fake_overlaps(left, right):
-                    raise ValueError(
-                        f"mutable buffer {left_name} must not overlap read-only "
-                        f"tensor {right_name}"
-                    )
+                _check_fake_disjoint(
+                    left,
+                    right,
+                    f"mutable buffer {left_name} must not overlap read-only "
+                    f"tensor {right_name}",
+                )
         return
 
     from b12x.sequence.ple_hash._contracts import _require_mutation_alias_contract
@@ -209,88 +204,73 @@ def _need(
     name, tensor, shape, dtypes, device, *, align_bytes: int = 0, fake: bool = False
 ):
     if not isinstance(tensor, torch.Tensor):
-        if not all(
-            hasattr(tensor, attr)
-            for attr in (
-                "shape",
-                "dtype",
-                "device",
-                "is_contiguous",
-                "data_ptr",
-                "view",
-            )
-        ):
-            raise TypeError(f"{name} must be a torch.Tensor")
-    else:
-        if tensor.layout != torch.strided or tensor.is_nested:
-            raise ValueError(f"{name} must be a strided non-nested tensor")
-        if tensor.is_neg() or tensor.is_conj():
-            raise ValueError(f"{name} must not be a lazy negated or conjugated view")
+        raise TypeError(f"{name} must be a torch.Tensor")
+    if tensor.layout != torch.strided or tensor.is_nested:
+        raise ValueError(f"{name} must be a strided non-nested tensor")
+    if tensor.is_neg() or tensor.is_conj():
+        raise ValueError(f"{name} must not be a lazy negated or conjugated view")
 
-    if tuple(tensor.shape) != shape:
+    if len(tensor.shape) != len(shape):
         raise ValueError(f"{name} must have shape {shape}")
+    for actual_dim, expected_dim in zip(tensor.shape, shape):
+        dim_matches = actual_dim == expected_dim
+        if statically_known_false(dim_matches):
+            raise ValueError(f"{name} must have shape {shape}")
+        if not statically_known_true(dim_matches):
+            torch._check(dim_matches, lambda: f"{name} must have shape {shape}")
     if tensor.dtype not in dtypes:
         raise TypeError(f"{name} must have dtype in {dtypes}")
     if tensor.device != device or not tensor.is_contiguous():
         raise ValueError(f"{name} must be contiguous on {device}")
 
-    if isinstance(tensor, torch.Tensor):
-        elem_size = int(tensor.element_size())
-        required_align = max(align_bytes, elem_size)
-        offset = tensor.storage_offset()
-        if align_bytes > 1:
-            byte_offset = offset * elem_size
-            status = _symbolic_divisibility_status(byte_offset, align_bytes)
-            if status is False:
+    elem_size = int(tensor.element_size())
+    required_align = max(align_bytes, elem_size)
+    offset = tensor.storage_offset()
+    if align_bytes > 1:
+        byte_offset = offset * elem_size
+        status = _symbolic_divisibility_status(byte_offset, align_bytes)
+        if status is False:
+            raise ValueError(f"{name} must be {align_bytes}-byte aligned")
+        if status is None:
+            aligned = (byte_offset % align_bytes) == 0
+            if statically_known_false(aligned):
                 raise ValueError(f"{name} must be {align_bytes}-byte aligned")
-            if status is None:
-                aligned = (byte_offset % align_bytes) == 0
-                if statically_known_false(aligned):
-                    raise ValueError(f"{name} must be {align_bytes}-byte aligned")
-                if not statically_known_true(aligned):
-                    torch._check(
-                        aligned,
-                        lambda: f"{name} must be {align_bytes}-byte aligned",
-                    )
-        if not tensor.is_meta:
-            span_bytes = _tensor_byte_span(tensor)
-            nbytes = tensor.untyped_storage().nbytes()
-            if not statically_known_true(span_bytes == 0):
-                in_bounds = offset * elem_size + span_bytes <= nbytes
-                if statically_known_false(in_bounds):
-                    raise ValueError(f"{name} exceeds its backing storage bounds")
-                if not statically_known_true(in_bounds):
-                    torch._check(
-                        in_bounds,
-                        lambda: f"{name} exceeds its backing storage bounds",
-                    )
-        if not fake and not _is_fake_or_meta(tensor):
-            if (
-                required_align > 1
-                and tensor.numel() > 0
-                and tensor.data_ptr() % required_align != 0
-            ):
-                raise ValueError(f"{name} must be {required_align}-byte aligned")
-    elif align_bytes > 1 and tensor.data_ptr() % align_bytes != 0:
-        raise ValueError(f"{name} must be {align_bytes}-byte aligned")
+            if not statically_known_true(aligned):
+                torch._check(
+                    aligned,
+                    lambda: f"{name} must be {align_bytes}-byte aligned",
+                )
+    if not tensor.is_meta:
+        span_bytes = tensor.numel() * elem_size
+        nbytes = tensor.untyped_storage().nbytes()
+        if not statically_known_true(span_bytes == 0):
+            in_bounds = offset * elem_size + span_bytes <= nbytes
+            if statically_known_false(in_bounds):
+                raise ValueError(f"{name} exceeds its backing storage bounds")
+            if not statically_known_true(in_bounds):
+                torch._check(
+                    in_bounds,
+                    lambda: f"{name} exceeds its backing storage bounds",
+                )
+    if not fake and not _is_fake_or_meta(tensor):
+        if (
+            required_align > 1
+            and tensor.numel() > 0
+            and tensor.data_ptr() % required_align != 0
+        ):
+            raise ValueError(f"{name} must be {required_align}-byte aligned")
 
 
-def _as_word_view(tensor):
-    if isinstance(tensor, torch.Tensor):
-        return tensor.reshape(-1).view(torch.int32)
-    return tensor.view(torch.int32)
+def _as_word_view(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.reshape(-1).view(torch.int32)
 
 
-def _as_int64_view(tensor):
-    if isinstance(tensor, torch.Tensor):
-        return tensor.reshape(-1).view(torch.int64)
-    return tensor.view(torch.int64)
+def _as_int64_view(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.reshape(-1).view(torch.int64)
 
 
-def _as_uint8_view(tensor):
-    if isinstance(tensor, torch.Tensor):
-        return tensor.reshape(-1).view(torch.uint8)
-    return tensor.view(torch.uint8)
+def _as_uint8_view(tensor: torch.Tensor) -> torch.Tensor:
+    return tensor.reshape(-1).view(torch.uint8)
 
 
 def _validate(
