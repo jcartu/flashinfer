@@ -74,8 +74,7 @@ def ue8m0_from_amax_cpu(amax: float) -> int:
     raw_sb = biased_exp + (1 if mant > 0x600000 else 0)
     if raw_sb <= 8:
         return 0
-    sb = raw_sb - 8
-    return 254 if sb > 254 else sb
+    return raw_sb - 8
 
 
 def inv_scale_from_ue8m0_cpu(scale_byte: int) -> float:
@@ -277,6 +276,8 @@ def test_ue8m0_exact_subnormal_and_swizzle_contracts_cpu() -> None:
     assert inv_scale_from_ue8m0_cpu(254) == 2.0**-127
 
     # Swizzle 128x4 shape + padding (UE8M0 1.0 = 0x7F) + dequantize round-trip.
+    assert mxfp8_scale_shape(0, 192) == (1, 0, 2, 32, 4, 4)
+    assert mxfp8_scale_shape(0, 192, scale_layout="linear") == (0, 6)
     assert mxfp8_scale_shape(1, 64, scale_layout="swizzled_128x4") == (
         1,
         1,
@@ -313,9 +314,10 @@ def test_ast_pdl_x_load_is_coherent_cpu() -> None:
         and ast.unparse(node.test) == "cutlass.const_expr(self.use_pdl)"
         and node.orelse
     )
-    for branch, expected in (
-        (dispatch.body, "ld_global_v2_u32"),
-        (dispatch.orelse, "ld_global_nc_v2_u32"),
+    for branch, source, expected in (
+        (dispatch.body, "x_ptr", "ld_global_v2_u32"),
+        (dispatch.orelse, "x_ptr", "ld_global_nc_v2_u32"),
+        (tree.body, "residual", "ld_global_v2_u32"),
     ):
         loads = [
             call.func.id
@@ -323,8 +325,12 @@ def test_ast_pdl_x_load_is_coherent_cpu() -> None:
             for call in ast.walk(stmt)
             if isinstance(call, ast.Call)
             and isinstance(call.func, ast.Name)
+            and call.func.id.startswith("ld_global")
             and call.args
-            and ast.unparse(call.args[0]) == "x_ptr"
+            and any(
+                isinstance(arg, ast.Name) and arg.id == source
+                for arg in ast.walk(call.args[0])
+            )
         ]
         assert loads == [expected]
 
@@ -413,6 +419,12 @@ def test_reference_oracle_and_compile_guards_cpu(
 ) -> None:
     """Verify CPU reference oracle, frozen/capture guards, and Prepared handle validation."""
     import b12x.quantization.mxfp8._fused_rmsnorm_mxfp8 as mod
+    from b12x._lib.compile_plan import (
+        DeferredCuTeKernel,
+        ProgramKey,
+        _planning_artifacts,
+        load_programs,
+    )
     from b12x._lib.runtime_control import (
         KernelResolutionFrozenError,
         kernel_resolution_guard,
@@ -445,6 +457,7 @@ def test_reference_oracle_and_compile_guards_cpu(
 
     class _DummyRaw:
         __b12x_programs__ = ()
+        __b12x_dependencies__ = ()
 
     def _fake_compile(kernel, *args, compile_spec, **kwargs):
         seen_specs.append(
@@ -489,10 +502,18 @@ def test_reference_oracle_and_compile_guards_cpu(
         0, 2048, scale_layout="swizzled_128x4", use_pdl=False
     )
     assert not p0.fp64_norm
+    assert load_programs(p0) is p0
     compile_fused_rmsnorm_mxfp8(0, 2048, scale_layout="swizzled_128x4", use_pdl=True)
     compile_fused_rmsnorm_mxfp8(0, 2048, scale_layout="linear", use_pdl=True)
     assert len(seen_specs) == 3
     assert len({s[2] for s in seen_specs}) == 3
+
+    key = ProgramKey("cute", "fused_rmsnorm_mxfp8")
+    monkeypatch.setattr(
+        mod, "b12x_compile", lambda *args, **kwargs: DeferredCuTeKernel(key, (key,))
+    )
+    planned = compile_fused_rmsnorm_mxfp8(0, 64, use_pdl=False)
+    assert tuple(_planning_artifacts(planned)) == (key,)
 
     # Prepared handle rejects wrong device/shape/dtype and redundant linear scale_rows.
     with pytest.raises(ValueError, match="does not match prepared cuda:0"):

@@ -73,7 +73,6 @@ _THREADS = 256
 _WARPS = _THREADS // 32  # 8 warps = 32 block-32 groups = 1024 elements/iter
 _ELEMS_PER_ITER = _THREADS * 4  # 1024
 _FP8_E4M3_MAX = 448.0
-_INV_FP8_E4M3_MAX = 1.0 / _FP8_E4M3_MAX
 _UE8M0_ONE = 127
 _UE8M0_ONE_X4 = 0x7F7F7F7F
 # Grid-strided CTA cap. Safe up to FUSED_RMSNORM_MXFP8_MAX_M because both the
@@ -345,8 +344,8 @@ def _ue8m0_from_amax_exact(block_amax: Float32, has_nan: Int32) -> Uint32:
         if raw_sb <= Uint32(8):
             scale_byte = Uint32(0)
         else:
-            sb = raw_sb - Uint32(8)
-            scale_byte = Uint32(254) if sb > Uint32(254) else sb
+            # Finite FP32: biased_exp <= 254 and bump <= 1, so sb <= 247.
+            scale_byte = raw_sb - Uint32(8)
     return scale_byte
 
 
@@ -856,15 +855,14 @@ def mxfp8_scale_shape(
             f"k must be in [{FUSED_RMSNORM_MXFP8_MIN_K}, {FUSED_RMSNORM_MXFP8_MAX_K}] "
             f"and divisible by {FUSED_RMSNORM_MXFP8_K_ALIGN}, got {k}"
         )
-    groups_k = k_i // FUSED_RMSNORM_MXFP8_BLOCK_SIZE
     if scale_layout == "linear":
-        return (m_i, groups_k)
+        return (m_i, k_i // FUSED_RMSNORM_MXFP8_BLOCK_SIZE)
     if scale_layout == "swizzled_128x4":
-        row_tiles = (
-            m_i + FUSED_RMSNORM_MXFP8_ROW_TILE - 1
-        ) // FUSED_RMSNORM_MXFP8_ROW_TILE
-        k_tiles = (groups_k + 3) // 4
-        return (1, row_tiles, k_tiles, 32, 4, 4)
+        if m_i == 0:
+            return (1, 0, (k_i + 127) // 128, 32, 4, 4)
+        from .api import dense_rows_storage_shapes
+
+        return dense_rows_storage_shapes(m_i, k_i, k_alignment=64)[2]
     raise ValueError(
         f"scale_layout must be in {FUSED_RMSNORM_MXFP8_SCALE_LAYOUTS}, got {scale_layout!r}"
     )
@@ -1212,6 +1210,10 @@ class PreparedFusedRmsNormMxfp8:
     def __b12x_programs__(self):
         return getattr(self._compiled, "__b12x_programs__", ())
 
+    @property
+    def __b12x_dependencies__(self):
+        return (self._compiled,)
+
     def run(
         self,
         x: torch.Tensor,
@@ -1258,9 +1260,7 @@ class PreparedFusedRmsNormMxfp8:
             emit_scale_rows=self.emit_scale_rows,
             runtime_m=runtime_m,
             outputs=outputs,
-            fp64_norm=self.fp64_norm,
-            use_pdl=self.use_pdl,
-            compiled_fn=self._compiled,
+            prepared=self,
         )
 
 
@@ -1314,29 +1314,21 @@ def _validate_and_launch_fused_rmsnorm_mxfp8(
     x: torch.Tensor,
     weight: torch.Tensor,
     *,
-    residual: torch.Tensor | None = None,
-    eps: float = 1e-6,
-    weight_offset: float = 0.0,
-    min_amax: float = 0.0,
-    scale_layout: ScaleLayout = "swizzled_128x4",
-    scale_dtype: torch.dtype = torch.uint8,
-    emit_normed: bool = False,
-    emit_scale_rows: bool = False,
-    runtime_m: int | None = None,
-    outputs: FusedRmsNormMxfp8Outputs | None = None,
+    residual: torch.Tensor | None,
+    eps: float,
+    weight_offset: float,
+    min_amax: float,
+    scale_layout: ScaleLayout,
+    scale_dtype: torch.dtype,
+    emit_normed: bool,
+    emit_scale_rows: bool,
+    runtime_m: int | None,
+    outputs: FusedRmsNormMxfp8Outputs | None,
+    prepared: PreparedFusedRmsNormMxfp8 | None = None,
     fp64_norm: bool = False,
     use_pdl: bool | None = None,
-    compiled_fn: object | None = None,
 ) -> FusedRmsNormMxfp8Outputs:
-    """Run SM120 single-launch fused [Residual-Add] + RMSNorm + MXFP8 quantization.
-
-    CUDA-graph safe with zero host sync and zero dynamic allocation once
-    ``outputs`` are preallocated and the exact specialization is warmed/compiled
-    before stream capture. Supports sub-capacity execution ``runtime_m <= max_m``
-    and clean early return when ``runtime_m == 0``.
-    """
-    if x.ndim != 2:
-        raise ValueError(f"x must be 2D [M, K], got {tuple(x.shape)}")
+    """Validate runtime operands and launch the prepared or cached specialization."""
     max_m, k = (int(s) for s in x.shape)
     if not 0 <= max_m <= FUSED_RMSNORM_MXFP8_MAX_M:
         raise ValueError(
@@ -1382,9 +1374,8 @@ def _validate_and_launch_fused_rmsnorm_mxfp8(
     )
     if tuple(weight.shape) != (k,):
         raise ValueError(f"weight must have shape ({k},), got {tuple(weight.shape)}")
-    if device.type != "cuda":
+    if prepared is None and device.type != "cuda":
         raise ValueError(f"fused_rmsnorm_mxfp8 requires CUDA tensors, got {device}")
-    ordinal = int(device.index)
 
     fuse_residual = residual is not None
     if fuse_residual:
@@ -1394,11 +1385,6 @@ def _validate_and_launch_fused_rmsnorm_mxfp8(
             raise ValueError(
                 f"residual must have shape {(max_m, k)}, got {tuple(residual.shape)}"
             )
-
-    groups_k = k // FUSED_RMSNORM_MXFP8_BLOCK_SIZE
-    expected_scale_shape = mxfp8_scale_shape(max_m, k, scale_layout=scale_layout)
-    expected_scale_numel = math.prod(expected_scale_shape)
-    scale_align = 4 if (scale_layout == "swizzled_128x4" or groups_k % 4 == 0) else 1
 
     if outputs is None:
         outputs = allocate_fused_rmsnorm_mxfp8_outputs(
@@ -1420,6 +1406,10 @@ def _validate_and_launch_fused_rmsnorm_mxfp8(
             raise ValueError(
                 f"outputs.q_out must have shape {(max_m, k)}, got {tuple(outputs.q_out.shape)}"
             )
+        groups_k = k // FUSED_RMSNORM_MXFP8_BLOCK_SIZE
+        expected_scale_shape = mxfp8_scale_shape(max_m, k, scale_layout=scale_layout)
+        expected_scale_numel = math.prod(expected_scale_shape)
+        scale_align = 4 if scale_layout == "swizzled_128x4" or groups_k % 4 == 0 else 1
         _require_tensor(
             outputs.scale_out,
             "outputs.scale_out",
@@ -1512,7 +1502,7 @@ def _validate_and_launch_fused_rmsnorm_mxfp8(
     if eff_m == 0:
         return outputs
 
-    if compiled_fn is None:
+    if prepared is None:
         act_dtype_name: ActDtypeName = (
             "bfloat16" if x.dtype == torch.bfloat16 else "float16"
         )
@@ -1524,7 +1514,7 @@ def _validate_and_launch_fused_rmsnorm_mxfp8(
             else "float32"
         )
         prepared = compile_fused_rmsnorm_mxfp8(
-            ordinal,
+            int(device.index),
             k,
             act_dtype=act_dtype_name,
             weight_dtype=weight_dtype_name,
@@ -1535,9 +1525,6 @@ def _validate_and_launch_fused_rmsnorm_mxfp8(
             fp64_norm=fp64_norm,
             use_pdl=use_pdl,
         )
-        fn = prepared._compiled
-    else:
-        fn = compiled_fn
     grid_x = min(
         max(
             eff_m,
@@ -1548,7 +1535,7 @@ def _validate_and_launch_fused_rmsnorm_mxfp8(
         ),
         _MAX_GRID_CTAS,
     )
-    fn(  # type: ignore[operator]
+    prepared._compiled(  # type: ignore[operator]
         x,
         residual,
         weight,
@@ -1590,6 +1577,8 @@ def fused_rmsnorm_mxfp8(
     before stream capture. Supports sub-capacity execution ``runtime_m <= max_m``
     and clean early return when ``runtime_m == 0``.
     """
+    if x.ndim != 2:
+        raise ValueError(f"x must be 2D [M, K], got {tuple(x.shape)}")
     return _validate_and_launch_fused_rmsnorm_mxfp8(
         x,
         weight,
@@ -1605,18 +1594,15 @@ def fused_rmsnorm_mxfp8(
         outputs=outputs,
         fp64_norm=fp64_norm,
         use_pdl=use_pdl,
-        compiled_fn=None,
     )
 
 
 __all__ = [
     "FUSED_RMSNORM_MXFP8_BLOCK_SIZE",
-    "FUSED_RMSNORM_MXFP8_K_ALIGN",
     "FUSED_RMSNORM_MXFP8_MAX_K",
     "FUSED_RMSNORM_MXFP8_MAX_M",
     "FUSED_RMSNORM_MXFP8_MIN_K",
     "FUSED_RMSNORM_MXFP8_ROW_TILE",
-    "FUSED_RMSNORM_MXFP8_SCALE_LAYOUTS",
     "FusedRmsNormMxfp8Kernel",
     "FusedRmsNormMxfp8Outputs",
     "PreparedFusedRmsNormMxfp8",
