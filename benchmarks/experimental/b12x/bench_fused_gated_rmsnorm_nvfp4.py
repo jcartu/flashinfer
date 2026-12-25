@@ -1,13 +1,15 @@
 """Cold-L2 SM120 CUDA-Graph A/B benchmark for FusedGatedRmsNormNvfp4Kernel.
 
-The fused kernel uses FP32 per-head RMSNorm with overflow/underflow rescaling
-by default (fp64_norm=False). Pass --fp64-norm to opt into FP64 normalization.
+The fused kernel uses FP32 per-head RMSNorm with FP64 overflow/underflow
+recovery by default. Pass --fp64-norm for FP64 normalization on every head.
 It combines RMSNorm, SiLU/Sigmoid gating and block-16 NVFP4 E2M1/UE4M3 128x4
-swizzled quantization with SM120 PDL (fast_math=False by default).
+swizzled quantization with configurable SM120 PDL (fast_math=False by default).
 The unfused baseline uses two kernels:
   1. Fused gated-RMSNorm kernel producing BF16 into ``out_pad[:m]``:
      - For D=128 ``norm_before_gate=True`` (GDN/KDA shapes): b12x's in-repo
-       ``b12x.sequence.gdn_decode._kernels._gated_rmsnorm_kernel`` (1 launch).
+       Triton ``b12x.sequence.gdn_decode._kernels._gated_rmsnorm_kernel`` (1 launch).
+       Qwen ratios compare against this Triton baseline, not the CuTe norm
+       selected by standard GDN decode.
      - For D=512 ``norm_before_gate=False`` (Nemotron Mamba-2): a 1-launch
        Triton fused gate-before-RMSNorm kernel.
   2. ``b12x.quantization.nvfp4._impl.Bf16ToFp4TmaKernel``
@@ -16,8 +18,10 @@ The unfused baseline uses two kernels:
 For every ``M``, the benchmark compiles a single capacity bundle
 (``max_m=align_up(max(ms), 128)``) and times three cold-L2 CUDA graphs:
   - ``2k_tma_us``: 2-kernel unfused baseline (norm on ``M`` rows + TMA on ``rows_pad`` rows).
-  - ``fused_pad``: FusedGatedRmsNormNvfp4Kernel on ``rows_pad`` rows
-    (isolates pure norm+quant fusion at identical row count: ``vs_2k_pad``).
+  - ``fused_pad``: fused normalization and quantization on ``rows_pad`` rows.
+    ``vs_2k_pad`` is ``2k_tma_us / fused_pad``. When ``M < rows_pad``, only
+    the quantizers process equal row counts: the baseline normalizes ``M``
+    rows while the padded fused kernel normalizes ``rows_pad``.
   - ``fused_m``: FusedGatedRmsNormNvfp4Kernel on ``M`` rows
     (total speedup = norm+quant fusion + removing 128-row TMA padding: ``vs_2k_m``).
 """
@@ -33,6 +37,7 @@ import torch
 import torch.nn.functional as F
 
 from b12x._lib.intrinsics.math import align_up
+from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x.quantization.nvfp4._fused_gated_rmsnorm_nvfp4 import (
     compile_fused_gated_rmsnorm_nvfp4,
     fused_gated_rmsnorm_nvfp4_scale_shape,
@@ -254,8 +259,8 @@ def run_benchmark(
     iters: int,
     l2_flush_mib: int,
     fast_math: bool,
-    use_pdl: bool,
     dry_run: bool,
+    use_pdl: bool | None = None,
     fp64_norm: bool = False,
 ) -> None:
     if dry_run:
@@ -292,6 +297,8 @@ def run_benchmark(
             f"got sm_{major}{minor}"
         )
 
+    if use_pdl is None:
+        use_pdl = sm120_consumer_pdl_enabled(device, default=True)
     props = torch.cuda.get_device_properties(device)
     l2_mib = getattr(props, "L2_cache_size", 0) // (1024 * 1024)
     eff_flush_mib = max(l2_flush_mib, 2 * max(l2_mib, 128))
@@ -306,6 +313,10 @@ def run_benchmark(
         f"Device: {props.name} (sm_{major}{minor}, L2={l2_mib} MiB) | "
         f"L2 flush: {eff_flush_mib} MiB | warmup={warmup}, iters={iters}, "
         f"fp64_norm={fp64_norm}, fast_math={fast_math}, use_pdl={use_pdl}"
+    )
+    print(
+        "vs_2k_pad = 2k_tma_us / fused_pad (norm rows: M vs tma_M; both quantize tma_M). "
+        "Qwen baseline: Triton, not standard GDN decode's CuTe norm."
     )
     print(
         f"{'shape':24s} {'M':>4s} {'tma_M':>5s} {'norm_base':>15s} "
@@ -418,7 +429,6 @@ def run_benchmark(
                     norm_before_gate=shape.norm_before_gate,
                     fp64_norm=fp64_norm,
                     fast_math=fast_math,
-                    use_pdl=use_pdl,
                     compiled=bundle,
                 )
                 if m < rows_pad:
@@ -434,7 +444,6 @@ def run_benchmark(
                         norm_before_gate=shape.norm_before_gate,
                         fp64_norm=fp64_norm,
                         fast_math=fast_math,
-                        use_pdl=use_pdl,
                         compiled=bundle,
                     )
             stream.synchronize()
@@ -458,7 +467,6 @@ def run_benchmark(
                     norm_before_gate=shape.norm_before_gate,
                     fp64_norm=fp64_norm,
                     fast_math=fast_math,
-                    use_pdl=use_pdl,
                     compiled=bundle,
                 )
 
@@ -478,7 +486,6 @@ def run_benchmark(
                         norm_before_gate=shape.norm_before_gate,
                         fp64_norm=fp64_norm,
                         fast_math=fast_math,
-                        use_pdl=use_pdl,
                         compiled=bundle,
                     )
 
@@ -589,9 +596,13 @@ def main() -> None:
     parser.add_argument(
         "--fp64-norm",
         action="store_true",
-        help="Use FP64 RMSNorm instead of adaptive FP32 in the fused kernel",
+        help="Use FP64 RMSNorm on every head instead of FP32 with FP64 recovery",
     )
-    parser.add_argument("--no-pdl", action="store_true")
+    parser.add_argument(
+        "--no-pdl",
+        action="store_true",
+        help="Disable fused PDL (default: honor B12X_SM120_CONSUMER_PDL)",
+    )
     args = parser.parse_args()
     ms = tuple(int(x.strip()) for x in args.ms.split(",") if x.strip())
     run_benchmark(
@@ -602,7 +613,7 @@ def main() -> None:
         l2_flush_mib=args.l2_flush_mib,
         fp64_norm=args.fp64_norm,
         fast_math=args.fast_math,
-        use_pdl=not args.no_pdl,
+        use_pdl=False if args.no_pdl else None,
         dry_run=args.dry_run,
     )
 

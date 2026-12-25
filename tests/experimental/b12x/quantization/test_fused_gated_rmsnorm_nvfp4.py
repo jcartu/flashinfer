@@ -606,6 +606,15 @@ def test_offline_sm120_cute_compile_variants():
             has_live_rows=True,
             use_pdl=True,
         ),
+        dict(
+            max_m=6,
+            num_heads=1,
+            head_dim=64,
+            gate_activation="sigmoid",
+            emit_normed=True,
+            dynamic_global_scale=True,
+            use_pdl=False,
+        ),
         dict(max_m=128, num_heads=33, head_dim=128, fp64_norm=True),
         dict(
             max_m=128,
@@ -1169,6 +1178,47 @@ def test_gpu_grid_stride_smem_reuse_m4105():
 
 
 @pytest.mark.skipif(not _has_sm120(), reason="Requires Blackwell SM120 GPU")
+def test_gpu_mixed_magnitude_head_and_subnormal_inverse_rms():
+    device = _current_cuda_device()
+    hidden = torch.zeros((6, 64), dtype=torch.bfloat16, device=device)
+    hidden[0, 0] = 2.0**64
+    hidden[0, 1:] = 2.0**-80
+    hidden[1].fill_(2.0**-130)  # inv_rms = 2^130 is not representable in FP32.
+    # Row 2 is all zero. NaN poisons a whole head, but +/-Inf only its coordinate.
+    hidden[3:, 1] = torch.tensor(
+        [float("nan"), float("inf"), -float("inf")], dtype=hidden.dtype, device=device
+    )
+    gate = torch.zeros_like(hidden)
+    weight = torch.full((64,), 2.0**126, dtype=hidden.dtype, device=device)
+    weight[0] = 0.0
+    opts = dict(eps=0.0, norm_before_gate=True, gate_activation="sigmoid")
+    ref_y, ref_fp4, ref_sf, ref_gs = _ref_fused_gated_rmsnorm_nvfp4(
+        hidden,
+        gate,
+        weight,
+        num_heads=1,
+        head_dim=64,
+        dynamic_global_scale=True,
+        **opts,
+    )
+    y = torch.empty_like(hidden)
+    fp4 = torch.empty_like(ref_fp4)
+    sf = torch.empty_like(ref_sf)
+    gs = torch.empty_like(ref_gs)
+    launch_fused_gated_rmsnorm_nvfp4(
+        hidden, gate, weight, fp4, sf, global_scale_out=gs, normed_out=y, **opts
+    )
+    assert y[0, 0] == 0
+    assert (y[0, 1:] == 2.0**-16).all()
+    assert gs[0] == 176160768.0
+    assert (y[1, 1:] == 2.0**125).all()
+    torch.testing.assert_close(y, ref_y, rtol=0, atol=0, equal_nan=True)
+    assert torch.equal(gs, ref_gs)
+    assert torch.equal(fp4, ref_fp4)
+    assert torch.equal(sf, ref_sf)
+
+
+@pytest.mark.skipif(not _has_sm120(), reason="Requires Blackwell SM120 GPU")
 @pytest.mark.parametrize("fp64_norm", [False, True])
 def test_gpu_nonfinite_extreme_and_zero_rows(fp64_norm: bool):
     """Check extreme, zero and nonfinite heads in both normalization modes."""
@@ -1297,6 +1347,65 @@ def test_gpu_nonfinite_extreme_and_zero_rows(fp64_norm: bool):
         torch.cuda.synchronize()
         assert int(fp4_bad.sum().item()) == 0
         assert int(sf_bad.sum().item()) == 0
+
+
+@pytest.mark.skipif(not _has_sm120(), reason="Requires Blackwell SM120 GPU")
+def test_gpu_consumer_pdl_default_and_prepared_launch(monkeypatch):
+    device = _current_cuda_device()
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    clear_fused_gated_rmsnorm_nvfp4_cache()
+    config = dict(max_m=1, num_heads=1, head_dim=64, gate_activation="sigmoid")
+    off = compile_fused_gated_rmsnorm_nvfp4(**config)
+    assert off.use_pdl is False
+
+    hidden = torch.ones((1, 64), dtype=torch.bfloat16, device=device)
+    gate = torch.zeros_like(hidden)
+    weight = torch.ones((64,), dtype=hidden.dtype, device=device)
+    gs = torch.tensor([12.0], dtype=torch.float32, device=device)
+    fp4 = torch.empty((1, 32), dtype=torch.uint8, device=device)
+    sf = torch.empty((128, 4), dtype=torch.uint8, device=device)
+
+    def run(**kwargs):
+        fp4.zero_()
+        sf.fill_(0xAA)
+        launch_fused_gated_rmsnorm_nvfp4(
+            hidden,
+            gate,
+            weight,
+            fp4,
+            sf,
+            global_scale=gs,
+            gate_activation="sigmoid",
+            **kwargs,
+        )
+        # Each value rounds to 0.5: block scale 1, E2M1 code 7 for +6.
+        assert (fp4 == 0x77).all()
+        assert (sf[0] == 0x38).all()
+        assert not sf[1:].any()
+
+    # Only the disabled specialization is warm. A default launch must reuse it.
+    with kernel_resolution_guard("consumer_pdl_off"):
+        run()
+        run(compiled=off)
+    with pytest.raises(ValueError, match="mode flags"):
+        run(compiled=off, use_pdl=True)
+    on = compile_fused_gated_rmsnorm_nvfp4(**config, use_pdl=True)
+    assert on.use_pdl is True
+    assert on.programs[0] is not off.programs[0]
+    run(use_pdl=True)
+    run(compiled=on)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+    run(compiled=off)
+    for value in ("1", None):
+        if value is None:
+            monkeypatch.delenv("B12X_SM120_CONSUMER_PDL", raising=False)
+        else:
+            monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", value)
+        clear_fused_gated_rmsnorm_nvfp4_cache()
+        warm = compile_fused_gated_rmsnorm_nvfp4(**config, use_pdl=True)
+        assert warm.use_pdl is True
+        with kernel_resolution_guard("consumer_pdl_on"):
+            run()
 
 
 @pytest.mark.skipif(not _has_sm120(), reason="Requires Blackwell SM120 GPU")
@@ -1663,12 +1772,13 @@ def test_gpu_parity_against_b12x_bf16_to_fp4_tma():
     assert int(_unswizzle_scales_128x4(sf_fused, m=m, total_k=k)[m:].sum().item()) == 0
 
 
-def test_cpu_dynamic_grid_exec_cache_and_is_supported():
+def test_cpu_dynamic_grid_exec_cache_and_is_supported(monkeypatch):
     """Verify dynamic grid_x helper, _EXEC_CACHE sharing across max_m, and is_supported()."""
     from unittest.mock import patch
 
     from b12x._lib.compile_plan import ProgramKey, program_keys
     from b12x._lib.program_cache import evict_unretained, program_cache_snapshot
+    from b12x._lib.utils import pdl
     from b12x.quantization.nvfp4 import _fused_gated_rmsnorm_nvfp4 as mod
 
     k_swz = FusedGatedRmsNormNvfp4Kernel(
@@ -1713,9 +1823,11 @@ def test_cpu_dynamic_grid_exec_cache_and_is_supported():
         return _FakeExec()
 
     mod.clear_fused_gated_rmsnorm_nvfp4_cache()
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
     try:
         with (
             patch.object(torch.cuda, "is_available", return_value=False),
+            patch.object(pdl, "get_sm_version", return_value=120),
             patch.object(mod, "b12x_compile", side_effect=_fake_compile),
             patch.object(mod, "_check_blackwell_capability"),
             patch.object(mod, "_forbid_cold_compile_during_capture"),
@@ -1724,9 +1836,15 @@ def test_cpu_dynamic_grid_exec_cache_and_is_supported():
                 max_m=16, num_heads=32, head_dim=128, device_ordinal=0
             )
             b4096 = mod.compile_fused_gated_rmsnorm_nvfp4(
-                max_m=4096, num_heads=32, head_dim=128, device_ordinal=0
+                max_m=4096, num_heads=32, head_dim=128, device_ordinal=0, use_pdl=False
             )
-        assert len(captured_specs) == 1
+            assert len(captured_specs) == 1
+            monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "1")
+            b16_on = mod.compile_fused_gated_rmsnorm_nvfp4(
+                max_m=16, num_heads=32, head_dim=128, device_ordinal=0
+            )
+        assert b16_on.use_pdl and not b16.use_pdl
+        assert b16_on.programs[0] is not b16.programs[0]
         assert '"grid_ctas"' not in captured_specs[0].json_key
         assert b16.programs[0] is b4096.programs[0]
         assert program_keys(b4096) == _FakeExec.__b12x_programs__
@@ -1743,12 +1861,17 @@ def test_cpu_dynamic_grid_exec_cache_and_is_supported():
         mod.clear_fused_gated_rmsnorm_nvfp4_cache()
 
 
-def test_cpu_cold_planning_keeps_deferred_kernels_out_of_caches(monkeypatch):
+@pytest.fixture
+def cpu_compile_plan(monkeypatch):
     from b12x._lib import compiler
-    from b12x._lib.compile_plan import DeferredCuTeKernel, plan_compilations
+    from b12x._lib.compile_plan import plan_compilations
+    from b12x._lib.utils import pdl
     from b12x.quantization.nvfp4 import _fused_gated_rmsnorm_nvfp4 as mod
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        pdl, "get_sm_version", lambda ordinal: 120 if ordinal == 0 else 80
+    )
     monkeypatch.setenv("B12X_COMPILE_DISK_CACHE", "1")
     monkeypatch.setattr(
         compiler, "_device_arch_key", lambda ordinal=None: ("cuda", (12, 0), 128)
@@ -1756,14 +1879,56 @@ def test_cpu_cold_planning_keeps_deferred_kernels_out_of_caches(monkeypatch):
     monkeypatch.setattr(mod, "_EXEC_CACHE", {})
     monkeypatch.setattr(mod, "_KERNEL_CACHE", {})
     with plan_compilations() as planned:
-        bundle = compile_fused_gated_rmsnorm_nvfp4(
-            max_m=16, num_heads=32, head_dim=128, device_ordinal=0
+        yield planned
+
+
+def test_cpu_consumer_pdl_selection_and_validation(cpu_compile_plan, monkeypatch):
+    config = dict(max_m=1, num_heads=1, head_dim=64, device_ordinal=0)
+    monkeypatch.setenv("B12X_SM120_CONSUMER_PDL", "0")
+    off = compile_fused_gated_rmsnorm_nvfp4(**config)
+    on = compile_fused_gated_rmsnorm_nvfp4(**config, use_pdl=True)
+    assert off.use_pdl is False and on.use_pdl is True
+    assert program_keys(off) != program_keys(on)
+    monkeypatch.delenv("B12X_SM120_CONSUMER_PDL")
+    assert program_keys(compile_fused_gated_rmsnorm_nvfp4(**config)) == program_keys(on)
+    assert program_keys(
+        compile_fused_gated_rmsnorm_nvfp4(**config, use_pdl=False)
+    ) == program_keys(off)
+    assert cpu_compile_plan == set(program_keys(on) + program_keys(off))
+
+    # Empty launches validate the prepared mode without accessing a GPU.
+    h = torch.empty((0, 64), dtype=torch.bfloat16)
+    weight = torch.ones(64, dtype=h.dtype)
+    fp4 = torch.empty((0, 32), dtype=torch.uint8)
+    sf = torch.empty((0, 4), dtype=torch.uint8)
+    args = (h, h, weight, fp4, sf)
+    gs = torch.ones(1)
+    launch_fused_gated_rmsnorm_nvfp4(*args, global_scale=gs, compiled=off)
+    with pytest.raises(ValueError, match="mode flags"):
+        launch_fused_gated_rmsnorm_nvfp4(
+            *args, global_scale=gs, compiled=on, use_pdl=False
         )
+    for invalid in (0, 1, "false"):
+        with pytest.raises(TypeError, match="use_pdl"):
+            compile_fused_gated_rmsnorm_nvfp4(**config, use_pdl=invalid)
+        with pytest.raises(TypeError, match="use_pdl"):
+            launch_fused_gated_rmsnorm_nvfp4(
+                *args, global_scale=gs, compiled=off, use_pdl=invalid
+            )
+
+
+def test_cpu_cold_planning_keeps_deferred_kernels_out_of_caches(cpu_compile_plan):
+    from b12x._lib.compile_plan import DeferredCuTeKernel
+    from b12x.quantization.nvfp4 import _fused_gated_rmsnorm_nvfp4 as mod
+
+    bundle = compile_fused_gated_rmsnorm_nvfp4(
+        max_m=16, num_heads=32, head_dim=128, device_ordinal=0
+    )
     (kernel,) = bundle.programs
     assert isinstance(kernel, DeferredCuTeKernel)
     assert mod._is_unresolved_deferred_kernel(kernel)
-    assert planned
-    assert planned == set(program_keys(bundle))
+    assert cpu_compile_plan
+    assert cpu_compile_plan == set(program_keys(bundle))
     assert not mod._EXEC_CACHE
     assert not mod._KERNEL_CACHE
 
