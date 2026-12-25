@@ -555,15 +555,7 @@ def _validate_reduce_norm_operands(
             output_spans.append((sm_start, sm_start + mma_nbytes, "scale_mma"))
     if fuse_swa_write:
         assert swa_cache is not None
-        if _has_real_storage(swa_cache):
-            num_pages = int(swa_cache.shape[0])
-            cache_span = (
-                ((num_pages - 1) * int(swa_cache.stride(0)) + int(swa_cache.shape[1]))
-                if num_pages > 0
-                else 0
-            )
-            c_start = int(swa_cache.data_ptr())
-            output_spans.append((c_start, c_start + cache_span, "swa_cache"))
+        output_spans.append((*_tensor_byte_span(swa_cache), "swa_cache"))
 
     _check_outputs_disjoint(
         output_spans,
@@ -755,11 +747,12 @@ def reduce_norm_partials(
 ) -> None:
     """Directly reduce ``[S, rows, 1792]`` FP32 partials and run fused Q/KV RMSNorm + MXFP8 + SWA write."""
     if (
-        partials.ndim != 3
+        not isinstance(partials, torch.Tensor)
+        or partials.ndim != 3
         or not partials.is_cuda
         or partials.dtype != torch.float32
         or not partials.is_contiguous()
-        or partials.data_ptr() % 16
+        or (_has_real_storage(partials) and partials.data_ptr() % 16)
     ):
         raise ValueError(
             "reduce_norm_partials requires 16-byte aligned contiguous CUDA FP32 [slices, rows, 1792] partials"
@@ -1098,17 +1091,18 @@ def _run_impl(
         skip_q8=skip_q8,
     )
     execution = replace(projection, core=replace(projection.core, reduction=reduction))
-    execution.run(
-        a.view(rows, columns, 1),
-        sfa,
-        b.view(_TOTAL_FEATURES, columns, 1),
-        sfb,
-        None,
-        projected.view(rows, _TOTAL_FEATURES, 1),
-        workspace.view(torch.float32),
-        torch.bfloat16,
-        None,
-    )
+    with torch.cuda.device(a.device):
+        execution.run(
+            a.view(rows, columns, 1),
+            sfa,
+            b.view(_TOTAL_FEATURES, columns, 1),
+            sfb,
+            None,
+            projected.view(rows, _TOTAL_FEATURES, 1),
+            workspace.view(torch.float32),
+            torch.bfloat16,
+            None,
+        )
 
 
 @torch.library.custom_op(

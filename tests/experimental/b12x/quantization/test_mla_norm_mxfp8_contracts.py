@@ -321,6 +321,103 @@ def test_device_scoping_across_materialize_state_run_swa_quant_and_reduce_norm(
         ("exit", torch.device("cuda", 0)),
     ]
 
+    # 5. _run_impl wraps execution.run(...) in torch.cuda.device(a.device).
+    from dataclasses import dataclass
+
+    @dataclass(frozen=True)
+    class _SpyCore:
+        lowering: object
+        reduction: object = None
+
+    @dataclass(frozen=True)
+    class _SpyProj:
+        core: _SpyCore
+
+        def run(self, *_args):
+            events.append(("gemm_run", self.core.reduction.rows))
+
+    spy_proj = _SpyProj(
+        core=_SpyCore(
+            lowering=SimpleNamespace(
+                policy=SimpleNamespace(split_k_slices=4, split_k_atomic_bf16=False)
+            )
+        )
+    )
+    spy_norm = SimpleNamespace(
+        query=mla_norm_mxfp8.Query(
+            rows=rows, query_weight_dtype="bfloat16", kv_weight_dtype="bfloat16"
+        ),
+        programmatic_serialization=False,
+    )
+    monkeypatch.setattr(rn, "plan_from_handle", lambda h: h)
+    monkeypatch.setattr(
+        rn,
+        "require_prepared",
+        lambda handle, _op, _dev: spy_proj if handle == 1 else spy_norm,
+    )
+    monkeypatch.setattr(rn, "supports_reduce_norm", lambda _p, _n: True)
+    monkeypatch.setattr(rn, "dense_scale_view_from_storage", lambda s, _m, _k: s)
+    orig_validate = rn._validate_reduce_norm_operands
+    monkeypatch.setattr(
+        rn, "_validate_reduce_norm_operands", lambda **_kw: (False, False, False)
+    )
+    monkeypatch.setattr(torch.compiler, "is_dynamo_compiling", lambda: False)
+    events.clear()
+    with FakeTensorMode():
+        fake_a = torch.empty((rows, 128), dtype=torch.float8_e4m3fn, device="cuda:0")
+        fake_as = torch.empty((1, 1, 4, 32, 4, 4), dtype=torch.uint8, device="cuda:0")
+        fake_b = torch.empty((1792, 128), dtype=torch.float8_e4m3fn, device="cuda:0")
+        fake_bs = torch.empty((14, 1, 4, 32, 4, 4), dtype=torch.uint8, device="cuda:0")
+        fake_qw = torch.empty((1280,), dtype=torch.bfloat16, device="cuda:0")
+        fake_kw = torch.empty((512,), dtype=torch.bfloat16, device="cuda:0")
+        fake_proj = torch.empty((rows, 1792), dtype=torch.bfloat16, device="cuda:0")
+        fake_ws = torch.empty(
+            (rows * 1792 * 4 * 4,), dtype=torch.uint8, device="cuda:0"
+        )
+        fake_qbf = torch.empty((rows, 1280), dtype=torch.bfloat16, device="cuda:0")
+        fake_kv = torch.empty((rows, 512), dtype=torch.bfloat16, device="cuda:0")
+        fake_enc = torch.empty(val_shape, dtype=torch.float8_e4m3fn, device="cuda:0")
+        fake_sr = torch.empty(sr_shape, dtype=torch.uint8, device="cuda:0")
+        fake_sm = torch.empty(sm_shape, dtype=torch.uint8, device="cuda:0")
+        rn._run_impl(
+            fake_a,
+            fake_as,
+            fake_b,
+            fake_bs,
+            fake_qw,
+            fake_kw,
+            fake_proj,
+            fake_ws,
+            fake_qbf,
+            fake_kv,
+            fake_enc,
+            fake_sr,
+            fake_sm,
+            1,
+            2,
+        )
+    assert events == [
+        ("enter", torch.device("cuda", 0)),
+        ("gemm_run", rows),
+        ("exit", torch.device("cuda", 0)),
+    ]
+
+    # 6. reduce_norm_partials rejects non-tensor partials with ValueError (not AttributeError)
+    #    and guards FakeTensor partials without calling data_ptr().
+    monkeypatch.setattr(rn, "_validate_reduce_norm_operands", orig_validate)
+    with pytest.raises(ValueError, match="reduce_norm_partials requires"):
+        mla_norm_mxfp8.reduce_norm_partials(
+            None, qw, kw, projected, qbf, kv, enc, sr, sm
+        )
+    with FakeTensorMode():
+        fake_partials = torch.empty(
+            (4, rows, 1792), dtype=torch.float32, device="cuda:0"
+        )
+        with pytest.raises(ValueError, match="qw device"):
+            mla_norm_mxfp8.reduce_norm_partials(
+                fake_partials, qw, kw, projected, qbf, kv, enc, sr, sm
+            )
+
 
 def test_reduce_norm_partials_and_projection_overlap_validation_on_cuda():
     if not torch.cuda.is_available():
@@ -494,7 +591,11 @@ def test_run_swa_quant_validates_geometry_outputs_cos_sin_and_interleaved_angles
     cos = torch.cos(theta).contiguous()
     sin = torch.sin(theta).contiguous()
 
-    # 1. Rejects kv_features != 512 and mismatched projected width.
+    # 1. Rejects out-of-range/unaligned q_features, kv_features != 512, and mismatched projected width.
+    with pytest.raises(ValueError, match="multiple of 128 in"):
+        mla_norm_mxfp8.run_swa_quant(projected, qw, kw, q_features=2176)
+    with pytest.raises(ValueError, match="multiple of 128 in"):
+        mla_norm_mxfp8.run_swa_quant(projected, qw, kw, q_features=64)
     with pytest.raises(ValueError, match="kv_features == 512"):
         mla_norm_mxfp8.run_swa_quant(projected, qw, kw, kv_features=256)
     with pytest.raises(ValueError, match="projected tensor with shape"):

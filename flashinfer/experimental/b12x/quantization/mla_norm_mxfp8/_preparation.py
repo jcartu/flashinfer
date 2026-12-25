@@ -3,6 +3,8 @@
 import contextlib
 from dataclasses import dataclass
 import torch
+from torch._subclasses.fake_tensor import is_fake as _is_fake_tensor
+from torch._subclasses.functional_tensor import FunctionalTensor as _FunctionalTensor
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
@@ -93,10 +95,7 @@ def _has_real_storage(tensor: torch.Tensor) -> bool:
         or tensor.is_meta
     ):
         return False
-    from torch._subclasses.fake_tensor import is_fake
-    from torch._subclasses.functional_tensor import FunctionalTensor
-
-    return not is_fake(tensor) and not isinstance(tensor, FunctionalTensor)
+    return not _is_fake_tensor(tensor) and not isinstance(tensor, _FunctionalTensor)
 
 
 def _launch_device_context(device: torch.device, *tensors: torch.Tensor):
@@ -940,7 +939,6 @@ def run_swa_quant(
     if projected_c is not projected:
         input_spans.append((*_tensor_byte_span(projected_c), "projected_c"))
     output_spans: list[tuple[int, int, str]] = []
-    active_outputs: list[torch.Tensor] = []
 
     if out_query is not None:
         _check_aligned_contiguous(
@@ -952,11 +950,9 @@ def run_swa_quant(
         )
         query_low = out_query
         output_spans.append((*_tensor_byte_span(query_low), "out_query"))
-        active_outputs.append(query_low)
     elif write_qbf:
         query_low = torch.empty((rows, q_features), dtype=torch.bfloat16, device=device)
         output_spans.append((*_tensor_byte_span(query_low), "out_query"))
-        active_outputs.append(query_low)
     else:
         query_low = projected_c[:1, :1]
 
@@ -970,11 +966,9 @@ def run_swa_quant(
         )
         kv_bf16 = out_kv
         output_spans.append((*_tensor_byte_span(kv_bf16), "out_kv"))
-        active_outputs.append(kv_bf16)
     elif write_kv_bf16:
         kv_bf16 = torch.empty((rows, kv_features), dtype=torch.bfloat16, device=device)
         output_spans.append((*_tensor_byte_span(kv_bf16), "out_kv"))
-        active_outputs.append(kv_bf16)
     else:
         kv_bf16 = projected_c
 
@@ -1061,11 +1055,9 @@ def run_swa_quant(
     if _has_real_storage(scale_mma_base):
         sm_start = int(scale_mma_base.data_ptr())
         output_spans.append((sm_start, sm_start + mma_nbytes, "scale_mma_base"))
-    active_outputs.extend([values_base, scale_mma_base])
     if write_scale_rows:
         assert scale_rows_base is not None
         output_spans.append((*_tensor_byte_span(scale_rows_base), "scale_rows_base"))
-        active_outputs.append(scale_rows_base)
 
     if out_swa_mxfp8 is not None:
         _check_aligned_contiguous(
@@ -1079,7 +1071,6 @@ def run_swa_quant(
     else:
         swa_mxfp8_u8 = torch.empty((rows, 528), dtype=torch.uint8, device=device)
     output_spans.append((*_tensor_byte_span(swa_mxfp8_u8), "out_swa_mxfp8"))
-    active_outputs.append(swa_mxfp8_u8)
 
     fuse_kv_rope = angles is not None
     if fuse_kv_rope:
