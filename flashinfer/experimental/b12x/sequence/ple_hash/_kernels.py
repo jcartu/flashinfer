@@ -21,20 +21,23 @@ def _request_ids_kernel(
     num_tokens_ptr,
     request_ids_ptr,
     MAX_TOKENS: tl.constexpr,
+    MAX_SEQS: tl.constexpr = None,
 ):
     token = tl.program_id(0)
     num_tokens = tl.load(num_tokens_ptr).to(tl.int32)
     num_seqs = tl.load(num_seqs_ptr).to(tl.int32)
-    live = token < num_tokens
+    if MAX_SEQS is not None:
+        num_seqs = tl.minimum(num_seqs, MAX_SEQS)
+    live = (token < num_tokens) & (token < MAX_TOKENS) & (num_seqs > 0)
 
     low = tl.zeros((), tl.int32)
     high = tl.maximum(num_seqs, 1)
     while low + 1 < high:
-        middle = (low + high) // 2
+        middle = low + (high - low) // 2
         start = tl.load(query_start_loc_ptr + middle, mask=live, other=0).to(tl.int32)
         low = tl.where(start <= token, middle, low)
         high = tl.where(start <= token, high, middle)
-    request = tl.where(live & (num_seqs > 0), low, -1)
+    request = tl.where(live, low, -1)
     tl.store(request_ids_ptr + token, request)
 
 
@@ -49,20 +52,25 @@ def _source_token(
     eos_token_id,
     live,
     MAX_ORDER: tl.constexpr,
+    MAX_TOKENS: tl.constexpr = None,
 ):
-    source_relative = query_relative + relative_position
+    source_relative = query_relative.to(tl.int64) + relative_position
     from_query = source_relative >= 0
-    query_index = query_start + source_relative
+    query_index = query_start.to(tl.int64) + source_relative
+    query_in_bounds = query_index >= 0
+    if MAX_TOKENS is not None:
+        query_in_bounds = query_in_bounds & (query_index < MAX_TOKENS)
     history_index = (MAX_ORDER - 1) + source_relative
+    history_in_bounds = (history_index >= 0) & (history_index < MAX_ORDER - 1)
     query_value = tl.load(
-        token_ids_ptr + query_index.to(tl.int64),
-        mask=live & from_query,
+        token_ids_ptr + query_index,
+        mask=live & from_query & query_in_bounds,
         other=eos_token_id,
     ).to(tl.int64)
-    history_offset = request.to(tl.int64) * (MAX_ORDER - 1) + history_index.to(tl.int64)
+    history_offset = request.to(tl.int64) * (MAX_ORDER - 1) + history_index
     history_value = tl.load(
         committed_history_ptr + history_offset,
-        mask=live & ~from_query & (history_index >= 0),
+        mask=live & ~from_query & history_in_bounds,
         other=eos_token_id,
     ).to(tl.int64)
     return tl.where(from_query, query_value, history_value)
@@ -84,15 +92,21 @@ def _hash_ids_kernel(
     MAX_ORDER: tl.constexpr,
     HEADS_PER_ORDER: tl.constexpr,
     HEAD_COUNT: tl.constexpr,
+    MAX_SEQS: tl.constexpr = None,
 ):
     token = tl.program_id(0)
     head = tl.program_id(1)
     num_tokens = tl.load(num_tokens_ptr).to(tl.int32)
     request = tl.load(request_ids_ptr + token).to(tl.int32)
-    live = (token < num_tokens) & (request >= 0)
-    query_start = tl.load(query_start_loc_ptr + request, mask=live, other=0).to(
+    if MAX_SEQS is not None:
+        request_valid = (request >= 0) & (request < MAX_SEQS)
+    else:
+        request_valid = request >= 0
+    token_live = (token < num_tokens) & (token < MAX_TOKENS) & request_valid
+    query_start = tl.load(query_start_loc_ptr + request, mask=token_live, other=0).to(
         tl.int32
     )
+    live = token_live & (query_start >= 0) & (query_start <= token)
     query_relative = token - query_start
     order = head // HEADS_PER_ORDER + 2
     mixed = tl.zeros((), tl.int64)
@@ -113,6 +127,7 @@ def _hash_ids_kernel(
             eos_token_id,
             live & in_order,
             MAX_ORDER=MAX_ORDER,
+            MAX_TOKENS=MAX_TOKENS,
         )
         bounded = tl.full((), True, tl.int1)
         for back in tl.static_range(1, MAX_ORDER):
@@ -126,6 +141,7 @@ def _hash_ids_kernel(
                 eos_token_id,
                 live & in_order & (back < distance_from_current),
                 MAX_ORDER=MAX_ORDER,
+                MAX_TOKENS=MAX_TOKENS,
             )
             is_boundary = (back < distance_from_current) & (
                 boundary_value == eos_token_id
@@ -142,11 +158,13 @@ def _hash_ids_kernel(
 
     prime = tl.load(prime_sizes_ptr + head).to(tl.int64)
     table_offset = tl.load(table_offsets_ptr + head).to(tl.int64)
-    remainder = mixed % prime
-    remainder = tl.where(remainder < 0, remainder + prime, remainder)
+    prime_valid = prime > 0
+    safe_prime = tl.where(prime_valid, prime, 1)
+    remainder = mixed % safe_prime
+    remainder = tl.where(remainder < 0, remainder + safe_prime, remainder)
     embedding_id = table_offset + remainder
     output_offset = token.to(tl.int64) * HEAD_COUNT + head
-    tl.store(out_ptr + output_offset, tl.where(live, embedding_id, -1))
+    tl.store(out_ptr + output_offset, tl.where(live & prime_valid, embedding_id, -1))
 
 
 @torch.library.custom_op(
@@ -197,8 +215,31 @@ def _hash_pipeline_fake(
     request_ids: torch.Tensor,
     plan_handle: int,
 ) -> None:
-    del token_ids, query_start_loc, committed_history, num_seqs, num_tokens
-    del multipliers, prime_sizes, table_offsets, out, request_ids, plan_handle
+    plan = plan_from_handle(int(plan_handle))
+    component_id = getattr(plan, "component_id", None)
+    if component_id is not None and component_id != "sequence.ple_hash":
+        raise ValueError(f"plan belongs to {component_id}, not sequence.ple_hash")
+    if getattr(plan, "_prepared", None) is None:
+        raise RuntimeError("sequence.ple_hash plan is not prepared")
+    require_prepared(
+        plan,
+        "sequence.ple_hash",
+        None if token_ids.device.type == "meta" else token_ids.device,
+    ).validate_static_tensors(
+        (
+            token_ids,
+            query_start_loc,
+            committed_history,
+            num_seqs,
+            num_tokens,
+            multipliers,
+            prime_sizes,
+            table_offsets,
+            out,
+            request_ids,
+        ),
+        allow_meta=True,
+    )
 
 
 def run_hash_kernel(binding: Binding) -> None:

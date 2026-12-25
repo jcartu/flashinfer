@@ -7,11 +7,19 @@ from dataclasses import dataclass
 
 import torch
 
+from torch._subclasses.fake_tensor import FakeTensor, is_fake
+
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
 from b12x._lib.compile_plan import load_programs
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
-from ._contracts import Caps, _bind, _materialize_layout
+from ._contracts import (
+    Caps,
+    _bind,
+    _materialize_layout,
+    _require_mutation_alias_contract,
+    _require_tensor,
+)
 from ._tuning import OPERANDS, PleHashConfig, PleHashQuery, TUNING
 from .geometry import _GeometryInputs
 
@@ -28,7 +36,18 @@ _I64 = frozenset(
 )
 
 
+def _has_real_storage(tensor) -> bool:
+    return (
+        isinstance(tensor, torch.Tensor)
+        and tensor.device.type != "meta"
+        and not isinstance(tensor, FakeTensor)
+        and not is_fake(tensor)
+    )
+
+
 def _alignment(tensor):
+    if not _has_real_storage(tensor):
+        return 16
     pointer = tensor.data_ptr()
     return min(16, pointer & -pointer) if pointer else 16
 
@@ -97,6 +116,7 @@ def compile_hash(query_payload, config_payload, ordinal):
                 p["num_tokens"],
                 p["request_ids"],
                 MAX_TOKENS=m,
+                MAX_SEQS=query.max_seqs,
                 num_warps=1,
                 grid=(m,),
             ),
@@ -115,6 +135,7 @@ def compile_hash(query_payload, config_payload, ordinal):
                 MAX_ORDER=query.max_order,
                 HEADS_PER_ORDER=query.heads_per_order,
                 HEAD_COUNT=query.head_count,
+                MAX_SEQS=query.max_seqs,
                 num_warps=1,
                 grid=(m, query.head_count),
             ),
@@ -144,26 +165,80 @@ class _HashState:
     geometry: object
     programs: tuple
 
-    def _check(self, tensors):
+    def validate_static_tensors(self, tensors, *, allow_meta: bool = False):
+        """Validate operand shapes, dtypes, devices, and contiguity without reading data_ptr."""
+        q = self.query
+        tensor_map = dict(zip(OPERANDS, tensors, strict=True))
+        token_ids = tensor_map["token_ids"]
+        expected_device = (
+            torch.device("meta")
+            if allow_meta
+            and isinstance(token_ids, torch.Tensor)
+            and token_ids.device.type == "meta"
+            else self.layout.caps.device
+        )
+        shapes = {
+            "token_ids": (q.max_tokens,),
+            "query_start_loc": (q.max_seqs + 1,),
+            "committed_history": (q.max_seqs, q.max_order - 1),
+            "num_seqs": (1,),
+            "num_tokens": (1,),
+            "multipliers": (q.max_order,),
+            "prime_sizes": (q.head_count,),
+            "table_offsets": (q.head_count,),
+            "out": (q.max_tokens, q.head_count),
+            "request_ids": (q.max_tokens,),
+        }
+        for name in OPERANDS:
+            tensor = tensor_map[name]
+            _require_tensor(
+                name,
+                tensor,
+                shape=shapes[name],
+                dtype=torch.int64 if name in _I64 else torch.int32,
+                device=expected_device,
+            )
+
+    def _check(self, tensors, *, scratch_storage=None):
+        self.validate_static_tensors(tensors)
         for name, tensor, alignment in zip(
-            OPERANDS, tensors, self.query.input_alignments
+            OPERANDS, tensors, self.query.input_alignments, strict=True
         ):
-            if tensor.device != self.layout.caps.device:
-                raise ValueError(f"PLE hash {name} device differs from preparation")
-            if tensor.numel():
-                actual = _alignment(tensor)
-                if (
-                    actual < alignment
-                    if name in ("num_seqs", "num_tokens")
-                    else actual != alignment
-                ):
+            if tensor.numel() and _has_real_storage(tensor):
+                if _alignment(tensor) < alignment:
                     raise ValueError(
                         f"PLE hash {name} alignment differs from preparation"
                     )
+        tensor_map = dict(zip(OPERANDS, tensors, strict=True))
+        mutable = (
+            (
+                ("scratch", scratch_storage),
+                ("out", tensor_map["out"]),
+            )
+            if scratch_storage is not None
+            else (
+                ("request_ids", tensor_map["request_ids"]),
+                ("out", tensor_map["out"]),
+            )
+        )
+        read_only = (
+            ("token_ids", tensor_map["token_ids"]),
+            ("query_start_loc", tensor_map["query_start_loc"]),
+            ("committed_history", tensor_map["committed_history"]),
+            ("num_seqs", tensor_map["num_seqs"]),
+            ("num_tokens", tensor_map["num_tokens"]),
+            ("multipliers", tensor_map["multipliers"]),
+            ("prime_sizes", tensor_map["prime_sizes"]),
+            ("table_offsets", tensor_map["table_offsets"]),
+            ("retained_multipliers", self.geometry.multipliers),
+            ("retained_prime_sizes", self.geometry.prime_sizes),
+            ("retained_table_offsets", self.geometry.table_offsets),
+        )
+        _require_mutation_alias_contract(mutable=mutable, read_only=read_only)
 
     def bind(self, **kwargs):
         binding = _bind(self.layout, _geometry=self.geometry, **kwargs)
-        self._check(_binding_tensors(binding))
+        self._check(_binding_tensors(binding), scratch_storage=binding.scratch)
         return binding
 
     def run(self, binding, *, token_count=None):
@@ -205,9 +280,16 @@ class _HashState:
         count = q.max_tokens if token_count is None else int(token_count)
         if not 0 <= count <= q.max_tokens:
             raise ValueError("hash launch bound exceeds prepared capacity")
+        if count == 0:
+            return
         with torch.cuda.device(self.layout.caps.device):
             p[0][(count, 1, 1)](
-                query_start_loc, num_seqs, num_tokens, request_ids, q.max_tokens
+                query_start_loc,
+                num_seqs,
+                num_tokens,
+                request_ids,
+                q.max_tokens,
+                q.max_seqs,
             )
             p[1][(count, q.head_count, 1)](
                 token_ids,
@@ -224,6 +306,7 @@ class _HashState:
                 q.max_order,
                 q.heads_per_order,
                 q.head_count,
+                q.max_seqs,
             )
 
 
@@ -295,10 +378,16 @@ def make_plan(
         )
 
     def materialize(selection, device):
-        programs = compile_hash(
-            TUNING.encode_query(query), selection.config.to_dict(), device.ordinal
-        )
-        load_programs(programs)
+        if device.ordinal is None:
+            raise ValueError("PLE hash materialization requires a CUDA device")
+        target = torch.device("cuda", device.ordinal)
+        if target != caps.device:
+            raise ValueError(f"PLE hash prepared for {caps.device}, got {target}")
+        with torch.cuda.device(target):
+            programs = compile_hash(
+                TUNING.encode_query(query), selection.config.to_dict(), device.ordinal
+            )
+            load_programs(programs)
         return _HashState(
             query,
             _materialize_layout(caps, inputs.geometry, selection.config),

@@ -61,14 +61,13 @@ def nth_prime_after(start: int, count: int) -> int:
     return current
 
 
-def ple_multipliers(
+def _ple_multipliers_values(
     *,
     vocab_size: int,
     max_order: int,
     dense_layer_ordinal: int,
     seed: int = 1234,
-) -> torch.Tensor:
-    """Generate deterministic odd multipliers with safe token products."""
+) -> tuple[int, ...]:
     vocab_size = int(vocab_size)
     max_order = int(max_order)
     dense_layer_ordinal = int(dense_layer_ordinal)
@@ -87,16 +86,32 @@ def ple_multipliers(
     for index in range(max_order):
         source = base_seed + SPLITMIX_GAMMA * (index + 1)
         values.append(2 * (splitmix64(source) % half_bound) + 1)
-    return torch.tensor(values, dtype=torch.int64)
+    return tuple(values)
 
 
-def ple_table_geometry(
+def ple_multipliers(
+    *,
+    vocab_size: int,
+    max_order: int,
+    dense_layer_ordinal: int,
+    seed: int = 1234,
+) -> torch.Tensor:
+    """Generate deterministic odd multipliers with safe token products."""
+    values = _ple_multipliers_values(
+        vocab_size=vocab_size,
+        max_order=max_order,
+        dense_layer_ordinal=dense_layer_ordinal,
+        seed=seed,
+    )
+    return torch.tensor(values, dtype=torch.int64, device="cpu")
+
+
+def _ple_table_geometry_values(
     *,
     base_size: int,
     dense_layer_ordinal: int,
     total_heads: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return distinct per-head prime sizes and cumulative offsets."""
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
     base_size = int(base_size)
     dense_layer_ordinal = int(dense_layer_ordinal)
     total_heads = int(total_heads)
@@ -117,9 +132,24 @@ def ple_table_geometry(
         sizes.append(size)
         offsets.append(offset)
         offset += size
+    return tuple(sizes), tuple(offsets)
+
+
+def ple_table_geometry(
+    *,
+    base_size: int,
+    dense_layer_ordinal: int,
+    total_heads: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return distinct per-head prime sizes and cumulative offsets."""
+    sizes, offsets = _ple_table_geometry_values(
+        base_size=base_size,
+        dense_layer_ordinal=dense_layer_ordinal,
+        total_heads=total_heads,
+    )
     return (
-        torch.tensor(sizes, dtype=torch.int64),
-        torch.tensor(offsets, dtype=torch.int64),
+        torch.tensor(sizes, dtype=torch.int64, device="cpu"),
+        torch.tensor(offsets, dtype=torch.int64, device="cpu"),
     )
 
 

@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import torch
+from torch._subclasses.fake_tensor import FakeTensor, is_fake
 
 from b12x._lib.scratch import ScratchBufferSpec, scratch_buffer_spec, scratch_tensor
 from b12x._lib.scratch_layout import (
@@ -28,7 +29,13 @@ def _canonical_device(device: torch.device | str) -> torch.device:
     return result
 
 
+_CUDA_MAX_GRID_YZ = 65_535
+_INT32_MAX = (1 << 31) - 1
+
+
 def _require_positive(name: str, value: int) -> int:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be an integer, got bool")
     value = int(value)
     if value <= 0:
         raise ValueError(f"{name} must be positive, got {value}")
@@ -43,6 +50,10 @@ def _require_tensor(
     dtype: torch.dtype,
     device: torch.device,
 ) -> None:
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+    if tensor.layout != torch.strided:
+        raise ValueError(f"{name} must have strided layout, got {tensor.layout}")
     if tuple(tensor.shape) != shape:
         raise ValueError(f"{name} must have shape {shape}, got {tuple(tensor.shape)}")
     if tensor.dtype != dtype:
@@ -53,10 +64,16 @@ def _require_tensor(
         raise ValueError(f"{name} must be contiguous")
 
 
-def _byte_interval(tensor: torch.Tensor) -> tuple[int, int]:
-    start = int(tensor.untyped_storage().data_ptr()) + int(
-        tensor.storage_offset()
-    ) * int(tensor.element_size())
+def _is_symbolic_storage(tensor: torch.Tensor) -> bool:
+    return (
+        tensor.device.type == "meta"
+        or isinstance(tensor, FakeTensor)
+        or is_fake(tensor)
+    )
+
+
+def _relative_byte_span(tensor: torch.Tensor) -> tuple[int, int]:
+    start = int(tensor.storage_offset()) * int(tensor.element_size())
     if tensor.numel() == 0:
         return start, start
     max_offset = sum(
@@ -67,7 +84,25 @@ def _byte_interval(tensor: torch.Tensor) -> tuple[int, int]:
     return start, start + (max_offset + 1) * int(tensor.element_size())
 
 
+def _byte_interval(tensor: torch.Tensor) -> tuple[int, int]:
+    base = int(tensor.untyped_storage().data_ptr())
+    rel_start, rel_end = _relative_byte_span(tensor)
+    return base + rel_start, base + rel_end
+
+
 def _overlaps(left: torch.Tensor, right: torch.Tensor) -> bool:
+    if left.numel() == 0 or right.numel() == 0:
+        return False
+    left_sym = _is_symbolic_storage(left)
+    right_sym = _is_symbolic_storage(right)
+    if left_sym or right_sym:
+        if left_sym != right_sym:
+            return False
+        if left.untyped_storage()._cdata != right.untyped_storage()._cdata:
+            return False
+        left_start, left_end = _relative_byte_span(left)
+        right_start, right_end = _relative_byte_span(right)
+        return left_start < right_end and right_start < left_end
     left_start, left_end = _byte_interval(left)
     right_start, right_end = _byte_interval(right)
     return left_start < right_end and right_start < left_end
@@ -123,16 +158,31 @@ class Caps:
             "table_alignment",
         ):
             object.__setattr__(self, name, _require_positive(name, getattr(self, name)))
+        if self.max_tokens > _INT32_MAX:
+            raise ValueError(f"max_tokens must fit signed int32, got {self.max_tokens}")
+        if self.max_seqs > _INT32_MAX:
+            raise ValueError(f"max_seqs must fit signed int32, got {self.max_seqs}")
+        if isinstance(self.max_order, bool):
+            raise TypeError("max_order must be an integer, got bool")
         max_order = int(self.max_order)
         if max_order < 2:
             raise ValueError(f"max_order must be at least 2, got {max_order}")
         object.__setattr__(self, "max_order", max_order)
+        if self.head_count > _CUDA_MAX_GRID_YZ:
+            raise ValueError(
+                f"PLE hash head_count exceeds CUDA grid.y capacity ({_CUDA_MAX_GRID_YZ}), "
+                f"got {self.head_count}"
+            )
+        if isinstance(self.dense_layer_ordinal, bool):
+            raise TypeError("dense_layer_ordinal must be an integer, got bool")
         dense_layer_ordinal = int(self.dense_layer_ordinal)
         if dense_layer_ordinal < 0:
             raise ValueError(
                 f"dense_layer_ordinal must be nonnegative, got {dense_layer_ordinal}"
             )
         object.__setattr__(self, "dense_layer_ordinal", dense_layer_ordinal)
+        if isinstance(self.eos_token_id, bool):
+            raise TypeError("eos_token_id must be an integer, got bool")
         eos_token_id = int(self.eos_token_id)
         if eos_token_id < 0 or eos_token_id >= int(self.vocab_size):
             raise ValueError(

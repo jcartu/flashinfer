@@ -14,7 +14,11 @@ import torch
 from b12x._lib.device_constants import copy_to_device_constant
 from b12x._lib.scratch_layout import align_up
 from b12x.preparation import PersistentMemory
-from .reference import is_prime_64, ple_multipliers, ple_table_geometry
+from .reference import (
+    _ple_multipliers_values,
+    _ple_table_geometry_values,
+    is_prime_64,
+)
 
 
 _SIGNED_INT64_MAX = (1 << 63) - 1
@@ -66,13 +70,13 @@ def compute_geometry(
     if (prime_sizes is None) != (table_offsets is None):
         raise ValueError("prime_sizes and table_offsets must be provided together")
     if prime_sizes is None:
-        prime_sizes, table_offsets = ple_table_geometry(
+        prime_sizes, table_offsets = _ple_table_geometry_values(
             base_size=caps.base_table_size,
             dense_layer_ordinal=caps.dense_layer_ordinal,
             total_heads=caps.head_count,
         )
     if multipliers is None:
-        multipliers = ple_multipliers(
+        multipliers = _ple_multipliers_values(
             vocab_size=caps.vocab_size,
             max_order=caps.max_order,
             dense_layer_ordinal=caps.dense_layer_ordinal,
@@ -132,7 +136,7 @@ def allocate_geometry(geometry: Geometry, *, device, allocate=None) -> GeometryT
         if allocate is None:
             return torch.tensor(value, dtype=torch.int64, device=device)
         result = allocate((len(value),), dtype=torch.int64, device=device)
-        result.copy_(torch.tensor(value, dtype=torch.int64))
+        result.copy_(torch.tensor(value, dtype=torch.int64, device="cpu"))
         return result
 
     tensors = tuple(
@@ -195,14 +199,22 @@ class _GeometryInputs:
                     raise TypeError(f"{name} must be an int64 tensor")
                 if tuple(source.shape) != (count,):
                     raise ValueError(f"{name} must have shape {(count,)}")
+                if source.device.type != "cpu" and (
+                    source.device != caps.device or not source.is_contiguous()
+                ):
+                    raise ValueError(
+                        f"{name} on non-CPU storage must be contiguous on {caps.device}"
+                    )
         self.caps = caps
         self.geometry = geometry
         self.sources = sources
         self.key = ("ple.geometry", object())
         self._storage = None
-        self._validated = False
 
     def memory(self, device):
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
         cached = None if self._storage is None else self._storage()
         if cached is not None and cached.prime_sizes.device == device:
             resident = self.geometry.nbytes
@@ -217,7 +229,10 @@ class _GeometryInputs:
         return PersistentMemory(self.key, self.geometry.nbytes, resident)
 
     def materialize(self, device):
-        if not self._validated:
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        if any(source is not None for source in self.sources):
             values = tuple(
                 expected if source is None else source
                 for source, expected in zip(
@@ -239,7 +254,6 @@ class _GeometryInputs:
                 raise ValueError(
                     "checkpoint tensors disagree with declared PLE geometry"
                 )
-            self._validated = True
         cached = None if self._storage is None else self._storage()
         if cached is not None and cached.prime_sizes.device == device:
             return cached
@@ -249,7 +263,7 @@ class _GeometryInputs:
             else copy_to_device_constant(
                 source
                 if source is not None
-                else torch.tensor(values, dtype=torch.int64),
+                else torch.tensor(values, dtype=torch.int64, device="cpu"),
                 device,
             )
             for source, values in zip(

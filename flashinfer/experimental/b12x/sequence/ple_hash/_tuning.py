@@ -48,6 +48,10 @@ class PleHashQuery:
         return (self.max_order - 1) * self.heads_per_order
 
 
+_CUDA_MAX_GRID_YZ = 65_535
+_INT32_MAX = (1 << 31) - 1
+
+
 def _validate_query(query, device):
     if not isinstance(query, PleHashQuery):
         raise TypeError("query must be PleHashQuery")
@@ -67,6 +71,10 @@ def _validate_query(query, device):
         or query.max_order < 2
     ):
         raise ValueError("invalid PLE hash dimensions")
+    if query.max_tokens > _INT32_MAX or query.max_seqs > _INT32_MAX:
+        raise ValueError("PLE hash capacities must fit signed int32")
+    if query.head_count > _CUDA_MAX_GRID_YZ:
+        raise ValueError("PLE hash head_count exceeds CUDA grid.y capacity")
     if type(query.dense_layer_ordinal) is not int or query.dense_layer_ordinal < 0:
         raise ValueError("PLE dense layer ordinal must be nonnegative")
     if (
