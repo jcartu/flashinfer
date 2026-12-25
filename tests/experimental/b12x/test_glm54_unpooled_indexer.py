@@ -1341,3 +1341,304 @@ def test_cuda_graph_capture_replay_and_torch_compile(compile_workers: int):
                 )
         finally:
             graph.reset()
+
+
+def test_unpooled_indexer_aliasing_and_self_overlap_guards_cpu():
+    """Verify CPU aliasing/self-overlap guards reject unsafe views and allow disjoint packed slices."""
+    tokens, num_heads = 4, 8
+    q = torch.empty((tokens, num_heads, 128), dtype=torch.bfloat16)
+    weights = torch.empty((tokens, num_heads), dtype=torch.float32)
+    q_fp8 = torch.empty((tokens, num_heads, 128), dtype=torch.float8_e4m3fn)
+    q_scales = torch.empty((tokens, num_heads), dtype=torch.float32)
+    weights_out = torch.empty((tokens, num_heads), dtype=torch.float32)
+    pos = torch.zeros((3, tokens), dtype=torch.int64)
+    inv_freq = torch.ones((32,), dtype=torch.float32)
+
+    # Disjoint outputs, exact in-place weights_out, and disjoint packed slices pass.
+    glm_unpooled._validate_prepare_queries_aliasing(
+        q, weights, q_fp8, q_scales, weights_out, pos, inv_freq
+    )
+    glm_unpooled._validate_prepare_queries_aliasing(
+        q, weights, q_fp8, q_scales, weights.view_as(weights), pos, inv_freq
+    )
+    packed = torch.empty((tokens, 2 * num_heads), dtype=torch.float32)
+    glm_unpooled._validate_prepare_queries_aliasing(
+        q,
+        packed[:, :num_heads],
+        q_fp8,
+        packed[:, num_heads:],
+        packed[:, :num_heads],
+        pos,
+        inv_freq,
+    )
+    # Broadcast read-only weights input is allowed when weights_out is disjoint.
+    bcast_w = torch.ones((1, num_heads), dtype=torch.float32).expand(tokens, num_heads)
+    glm_unpooled._validate_prepare_queries_aliasing(
+        q, bcast_w, q_fp8, q_scales, weights_out, pos, inv_freq
+    )
+    # Disjoint strided outputs with unequal row pitches (gcd modular check).
+    p_unequal = torch.empty((2 * tokens, 2 * num_heads), dtype=torch.float32)
+    glm_unpooled._validate_prepare_queries_aliasing(
+        q,
+        weights,
+        q_fp8,
+        p_unequal[::2, :num_heads],
+        p_unequal[:tokens, num_heads:],
+        pos,
+        inv_freq,
+    )
+    # Packed per-head storage: q (BF16, 256B) and q_fp8 (FP8, 128B) in [T, H, 384] uint8,
+    # both unpadded and with non-divisible token-row padding (3200B row pitch).
+    packed_q = torch.empty((tokens, num_heads, 384), dtype=torch.uint8)
+    glm_unpooled._validate_prepare_queries_aliasing(
+        packed_q[..., :256].view(torch.bfloat16),
+        weights,
+        packed_q[..., 256:].view(torch.float8_e4m3fn),
+        q_scales,
+        weights_out,
+        pos,
+        inv_freq,
+    )
+    padded_q_raw = torch.empty((tokens, 3200), dtype=torch.uint8)
+    padded_q_view = padded_q_raw[:, : num_heads * 384].view(tokens, num_heads, 384)
+    glm_unpooled._validate_prepare_queries_aliasing(
+        padded_q_view[..., :256].view(torch.bfloat16),
+        weights,
+        padded_q_view[..., 256:].view(torch.float8_e4m3fn),
+        q_scales,
+        weights_out,
+        pos,
+        inv_freq,
+    )
+    # Mixed-rank equal-row-pitch packing: 3D q_fp8 at [384h, 384h+128) alongside
+    # 2D q_scales at [128, 160) in the same 3200B-pitched row buffer.
+    mixed_q_fp8 = padded_q_view[..., :128].view(torch.float8_e4m3fn)
+    mixed_q_scales = padded_q_raw[:, 128 : 128 + num_heads * 4].view(torch.float32)
+    glm_unpooled._validate_prepare_queries_aliasing(
+        q,
+        weights,
+        mixed_q_fp8,
+        mixed_q_scales,
+        weights_out,
+        pos,
+        inv_freq,
+    )
+    # Overlapping mixed-rank slice into head 0's [0, 128) span must be rejected.
+    with pytest.raises(ValueError, match="q_fp8 and q_scales must not overlap"):
+        mixed_bad_scales = padded_q_raw[:, 120 : 120 + num_heads * 4].view(
+            torch.float32
+        )
+        glm_unpooled._validate_prepare_queries_aliasing(
+            q,
+            weights,
+            mixed_q_fp8,
+            mixed_bad_scales,
+            weights_out,
+            pos,
+            inv_freq,
+        )
+
+    # Self-overlapping q_fp8 (zero-stride broadcast AND nonzero-stride collision).
+    with pytest.raises(ValueError, match="q_fp8 must not self-overlap"):
+        glm_unpooled._validate_prepare_queries_aliasing(
+            q[:1, :2],
+            weights[:1, :2],
+            torch.empty((1, 1, 128), dtype=torch.float8_e4m3fn).expand(1, 2, 128),
+            q_scales[:1, :2],
+            weights_out[:1, :2],
+            None,
+            None,
+        )
+    with pytest.raises(ValueError, match="q_fp8 must not self-overlap"):
+        glm_unpooled._validate_prepare_queries_aliasing(
+            q,
+            weights,
+            torch.empty((1, num_heads, 128), dtype=torch.float8_e4m3fn).expand(
+                tokens, num_heads, 128
+            ),
+            q_scales,
+            weights_out,
+            pos,
+            inv_freq,
+        )
+    with pytest.raises(ValueError, match="q_fp8 must not self-overlap"):
+        raw_q = torch.empty(((tokens + num_heads) * 128,), dtype=torch.float8_e4m3fn)
+        colliding_q_fp8 = raw_q.as_strided((tokens, num_heads, 128), (128, 128, 1))
+        glm_unpooled._validate_prepare_queries_aliasing(
+            q, weights, colliding_q_fp8, q_scales, weights_out, pos, inv_freq
+        )
+
+    # Row-shifted overlap across distinct rows (k != 0 collision).
+    with pytest.raises(ValueError, match="q_scales and weights_out must not overlap"):
+        shifted_buf = torch.empty((tokens + 1, 2 * num_heads), dtype=torch.float32)
+        glm_unpooled._validate_prepare_queries_aliasing(
+            q,
+            weights,
+            q_fp8,
+            shifted_buf[:tokens, :num_heads],
+            shifted_buf[1 : tokens + 1, :num_heads],
+            pos,
+            inv_freq,
+        )
+
+    # Self-overlapping q_scales and weights_out (including broadcast in-place weights).
+    with pytest.raises(ValueError, match="q_scales must not self-overlap"):
+        glm_unpooled._validate_prepare_queries_aliasing(
+            q,
+            weights,
+            q_fp8,
+            torch.empty((1, num_heads), dtype=torch.float32).expand(tokens, num_heads),
+            weights_out,
+            pos,
+            inv_freq,
+        )
+    with pytest.raises(ValueError, match="weights_out must not self-overlap"):
+        glm_unpooled._validate_prepare_queries_aliasing(
+            q, bcast_w, q_fp8, q_scales, bcast_w, pos, inv_freq
+        )
+
+    # Cross-output overlap (q_scales vs weights_out) and output-input overlap.
+    with pytest.raises(ValueError, match="q_scales and weights_out must not overlap"):
+        glm_unpooled._validate_prepare_queries_aliasing(
+            q, weights, q_fp8, q_scales, q_scales.view_as(q_scales), pos, inv_freq
+        )
+    with pytest.raises(ValueError, match="q_scales and weights must not overlap"):
+        glm_unpooled._validate_prepare_queries_aliasing(
+            q, weights, q_fp8, weights.view_as(weights), weights_out, pos, inv_freq
+        )
+    with pytest.raises(ValueError, match="q_fp8 and q must not overlap"):
+        q_alias = q.view(torch.float8_e4m3fn)[..., :128]
+        glm_unpooled._validate_prepare_queries_aliasing(
+            q, weights, q_alias, q_scales, weights_out, pos, inv_freq
+        )
+    with pytest.raises(ValueError, match="q_scales and inv_freq must not overlap"):
+        glm_unpooled._validate_prepare_queries_aliasing(
+            q, weights, q_fp8, q_scales, weights_out, pos, q_scales.reshape(-1)[:32]
+        )
+
+    # write_keys aliasing checks between index_k_cache and live inputs.
+    k = torch.empty((tokens, 128), dtype=torch.bfloat16)
+    nw = torch.ones((128,), dtype=torch.float32)
+    nb = torch.zeros((128,), dtype=torch.float32)
+    cache = torch.zeros((1, 64, 132), dtype=torch.uint8)
+    slots = torch.arange(tokens, dtype=torch.int64)
+    glm_unpooled._validate_write_keys_aliasing(cache, k, nw, nb, slots, pos, inv_freq)
+
+    with pytest.raises(ValueError, match="index_k_cache and k must not overlap"):
+        k_alias = cache.view(-1)[: tokens * 256].view(torch.bfloat16).view(tokens, 128)
+        glm_unpooled._validate_write_keys_aliasing(
+            cache, k_alias, nw, nb, slots, pos, inv_freq
+        )
+    with pytest.raises(
+        ValueError, match="index_k_cache and slot_mapping must not overlap"
+    ):
+        slots_alias = cache.view(-1)[: tokens * 8].view(torch.int64)
+        glm_unpooled._validate_write_keys_aliasing(
+            cache, k, nw, nb, slots_alias, pos, inv_freq
+        )
+    # Self-overlapping broadcast index_k_cache is rejected by page_stride_bytes validation.
+    with pytest.raises(ValueError, match="page stride"):
+        glm_unpooled._validate_index_k_cache(
+            cache.expand(2, 64, 132),
+            query=glm_unpooled.UnpooledQuery(mode="write_keys"),
+        )
+
+
+@torch.no_grad()
+def test_unpooled_indexer_aliasing_guards_gpu():
+    """Verify live GPU dispatch rejects self-overlapping and cross-aliased outputs."""
+    device = require_b12x()
+    tokens, num_heads = 4, 2
+    q = torch.ones((tokens, num_heads, 128), dtype=torch.bfloat16, device=device)
+    q[:, 1].neg_()
+    weights = torch.zeros((tokens, num_heads), dtype=torch.float32, device=device)
+    q_fp8 = torch.empty(
+        (tokens, num_heads, 128), dtype=torch.float8_e4m3fn, device=device
+    )
+    q_scales = torch.empty((tokens, num_heads), dtype=torch.float32, device=device)
+    weights_out = torch.empty((tokens, num_heads), dtype=torch.float32, device=device)
+
+    k = torch.ones((tokens, 128), dtype=torch.bfloat16, device=device)
+    nw = torch.ones((128,), dtype=torch.float32, device=device)
+    nb = torch.zeros((128,), dtype=torch.float32, device=device)
+    cache = torch.zeros((1, 64, 132), dtype=torch.uint8, device=device)
+    slots = torch.arange(tokens, dtype=torch.int64, device=device)
+
+    key_plan = glm_unpooled.plan_write_keys(device, hadamard=False, apply_mrope=False)
+    query_plan = glm_unpooled.plan_prepare_queries(
+        device, hadamard=False, apply_mrope=False
+    )
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=0, prime=False
+    ) as session:
+        session.prepare(
+            (
+                key_plan.request(
+                    name="k_alias_check",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.write_keys(k, nw, nb, cache, slots)
+                    ),
+                ),
+                query_plan.request(
+                    name="q_alias_check",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.prepare_queries(
+                            q, weights, q_fp8, q_scales, weights_out
+                        )
+                    ),
+                ),
+            )
+        )
+
+        # write_unpooled_keys rejects index_k_cache overlapping live inputs on GPU.
+        k_alias = cache.view(-1)[: tokens * 256].view(torch.bfloat16).view(tokens, 128)
+        with pytest.raises(ValueError, match="index_k_cache and k must not overlap"):
+            glm_unpooled.write_unpooled_keys(
+                k_alias, nw, nb, cache, slots, plan=key_plan
+            )
+
+        bcast_out = torch.empty(
+            (tokens, 1, 128), dtype=torch.float8_e4m3fn, device=device
+        ).expand(tokens, num_heads, 128)
+        with pytest.raises(ValueError, match="q_fp8 must not self-overlap"):
+            glm_unpooled.prepare_unpooled_queries(
+                q, weights, bcast_out, q_scales, weights_out, plan=query_plan
+            )
+
+        with pytest.raises(
+            ValueError, match="q_scales and weights_out must not overlap"
+        ):
+            glm_unpooled.prepare_unpooled_queries(
+                q,
+                weights,
+                q_fp8,
+                q_scales,
+                q_scales.view_as(q_scales),
+                weight_scale=1.0,
+                plan=query_plan,
+            )
+
+        # Packed disjoint buffer for weights (in-place) and q_scales succeeds cleanly.
+        packed = torch.empty(
+            (tokens, 2 * num_heads), dtype=torch.float32, device=device
+        )
+        packed[:, :num_heads].fill_(2.0)
+        glm_unpooled.prepare_unpooled_queries(
+            q,
+            packed[:, :num_heads],
+            q_fp8,
+            packed[:, num_heads:],
+            packed[:, :num_heads],
+            weight_scale=1.0,
+            plan=query_plan,
+        )
+        torch.cuda.synchronize(device)
+        expected_scale = torch.full(
+            (tokens, num_heads), 2.0**-8, dtype=torch.float32, device=device
+        )
+        torch.testing.assert_close(
+            packed[:, num_heads:], expected_scale, rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            packed[:, :num_heads], 2.0 * expected_scale, rtol=0, atol=0
+        )

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import math
+
 import pytest
 import torch
 
@@ -948,3 +950,41 @@ def test_glm54_mrope_aliasing_guards_and_fused_qkv_cuda():
     torch.testing.assert_close(qkv[:, :, :192], q_pass, atol=0.0, rtol=0.0)
     torch.testing.assert_close(qkv[:, :q_heads, 192:256], q_ref, atol=0.0, rtol=0.0)
     torch.testing.assert_close(qkv[:, q_heads:, 192:256], k_ref, atol=0.0, rtol=0.0)
+
+
+@torch.no_grad()
+def test_glm54_mrope_large_pos_axis_stride_i64_cuda():
+    """Verify 2 * pos_axis_stride >= 2**31 uses 64-bit addressing instead of wrapping int32."""
+    device = _require_cuda()
+    free_bytes, _total_bytes = torch.cuda.mem_get_info(device)
+    needed_bytes = (2**32 + 1) * 4 + (256 * 1024 * 1024)
+    if free_bytes < needed_bytes:
+        pytest.skip(
+            f"requires >= {needed_bytes / (1024**3):.1f} GiB free VRAM, "
+            f"got {free_bytes / (1024**3):.1f} GiB"
+        )
+
+    buf = torch.empty(2**32 + 1, device=device, dtype=torch.int32)
+    pos = None
+    try:
+        # Place pos[0, 0] at element 2**31 with axis stride 2**30 so 2 * axis_stride
+        # equals 2**31 (wraps to -2**31 in signed int32 and would read buf[0] = -1).
+        pos = buf.as_strided((3, 1), (2**30, 1), storage_offset=2**31)
+        buf[0] = -1
+        pos[0, 0] = 0
+        pos[1, 0] = 0
+        pos[2, 0] = 1
+
+        q = torch.tensor([[1.0, 0.0]], device=device, dtype=torch.float32)
+        freq = torch.ones((1,), device=device, dtype=torch.float32)
+        q_ref = torch.tensor(
+            [[math.cos(1.0), math.sin(1.0)]], device=device, dtype=torch.float32
+        )
+        q_out, _ = apply_interleaved_mrope_qk(
+            q, None, pos, freq, mrope_section=(0, 0, 1), mrope_interleaved=True
+        )
+        torch.cuda.synchronize(device)
+        torch.testing.assert_close(q_out, q_ref, atol=1e-6, rtol=1e-6)
+    finally:
+        del pos, buf
+        torch.cuda.empty_cache()

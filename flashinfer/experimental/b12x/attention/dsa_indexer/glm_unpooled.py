@@ -42,7 +42,11 @@ from b12x.preparation import (
 )
 from b12x.preparation.types import plan_from_handle, require_prepared
 
-from .._shared.mrope import compute_mrope_axes, pack_mrope_axes_mask
+from .._shared.mrope import (
+    _check_output_no_self_overlap,
+    compute_mrope_axes,
+    pack_mrope_axes_mask,
+)
 from ._glm_pool_kernels import _fwht128, _write_pool
 
 INDEX_HEAD_DIM = 128
@@ -81,11 +85,13 @@ def _apply_interleaved_mrope(
 ):
     half_rope: tl.constexpr = ROPE_DIM // 2
     pair = tl.arange(0, half_rope)
-    base = token * pos_token_stride
+    tok_stride = pos_token_stride.to(tl.int64)
+    base = token.to(tl.int64) * tok_stride
     if POSITION_AXES == 3:
+        axis_stride = pos_axis_stride.to(tl.int64)
         p0 = tl.load(position_ids_ptr + base).to(tl.float32)
-        p1 = tl.load(position_ids_ptr + pos_axis_stride + base).to(tl.float32)
-        p2 = tl.load(position_ids_ptr + 2 * pos_axis_stride + base).to(tl.float32)
+        p1 = tl.load(position_ids_ptr + axis_stride + base).to(tl.float32)
+        p2 = tl.load(position_ids_ptr + 2 * axis_stride + base).to(tl.float32)
         axis = _decode_mrope_axis(pair, half_rope, AXES_MASK)
         pos = tl.where(axis == 0, p0, tl.where(axis == 1, p1, p2))
     else:
@@ -554,26 +560,213 @@ def _byte_span(tensor: torch.Tensor) -> tuple[int, int]:
     if tensor.numel() == 0:
         return start, start
     span_elems = 1 + sum(
-        (size - 1) * stride
+        (int(size) - 1) * int(stride)
         for size, stride in zip(tensor.shape, tensor.stride(), strict=True)
     )
     return start, start + span_elems * tensor.element_size()
 
 
+def _row_pitched_layout(tensor: torch.Tensor) -> tuple[int, int, int, int] | None:
+    """Return ``(base_bytes, rows, row_stride_bytes, row_span_bytes)`` for rank-2/3 views."""
+    if tensor.ndim not in (2, 3) or tensor.numel() == 0:
+        return None
+    elem = tensor.element_size()
+    rows = int(tensor.shape[0])
+    row_stride = int(tensor.stride(0)) * elem if rows > 1 else 0
+    row_span = elem * (
+        1
+        + sum(
+            (int(size) - 1) * int(stride)
+            for size, stride in zip(tensor.shape[1:], tensor.stride()[1:], strict=True)
+        )
+    )
+    return int(tensor.data_ptr()), rows, row_stride, row_span
+
+
+def _inner_row_spec(tensor: torch.Tensor, row_span: int) -> tuple[int, int, int] | None:
+    """Return ``(count, stride_bytes, width_bytes)`` within one row for rank-2/3 views."""
+    if tensor.ndim == 2:
+        return 1, 0, row_span
+    if tensor.ndim == 3 and tensor.stride(2) == 1:
+        heads = int(tensor.shape[1])
+        width = int(tensor.shape[2]) * tensor.element_size()
+        stride = int(tensor.stride(1)) * tensor.element_size() if heads > 1 else 0
+        if heads == 1 or stride >= width:
+            return heads, stride, width
+    return None
+
+
+def _inner_intervals_disjoint(
+    diff: int,
+    spec_a: tuple[int, int, int],
+    spec_b: tuple[int, int, int],
+) -> bool:
+    """Return True if ``{i * s_a + [0, w_a)}`` and ``{diff + j * s_b + [0, w_b)}`` are proven disjoint."""
+    h_a, s_a, w_a = spec_a
+    h_b, s_b, w_b = spec_b
+    if h_a == 1 and h_b == 1:
+        return not (-w_b < diff < w_a)
+    if h_a == 1 and s_b >= max(w_a, w_b):
+        kh0 = (-diff) // s_b
+        for kh in (kh0, kh0 + 1):
+            if 0 <= kh < h_b and -w_b < diff + kh * s_b < w_a:
+                return False
+        return True
+    if h_b == 1 and s_a >= max(w_a, w_b):
+        kh0 = diff // s_a
+        for kh in (kh0, kh0 + 1):
+            if 0 <= kh < h_a and -w_b < diff - kh * s_a < w_a:
+                return False
+        return True
+    if s_a == s_b and s_a >= max(w_a, w_b):
+        kh0 = (-diff) // s_a
+        for kh in (kh0, kh0 + 1):
+            if -(h_a - 1) <= kh <= h_b - 1 and -w_b < diff + kh * s_a < w_a:
+                return False
+        return True
+    return False
+
+
+def _tensors_disjoint(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True when addressed byte intervals of ``a`` and ``b`` are proven disjoint.
+
+    Uses O(1) bounding-span, modular-GCD, and equal-pitch interval checks; returns
+    conservative False when disjointness is not proven in O(1).
+    """
+    if a.numel() == 0 or b.numel() == 0:
+        return True
+    if any(int(s) < 0 for s in a.stride()) or any(int(s) < 0 for s in b.stride()):
+        return False
+    a0, a1 = _byte_span(a)
+    b0, b1 = _byte_span(b)
+    if a1 <= b0 or b1 <= a0:
+        return True
+    # When both tensors have contiguous innermost dimensions, every offset
+    # difference between addressed inner vectors is congruent to
+    # (base_b - base_a) modulo g = gcd(all outer strides of dims with size > 1).
+    # If w_a <= ((base_b - base_a) % g) <= g - w_b, overlap is impossible across
+    # arbitrary ranks, unequal pitches, and packed per-head storage.
+    if a.stride(-1) == 1 and b.stride(-1) == 1:
+        w_a = int(a.shape[-1]) * a.element_size()
+        w_b = int(b.shape[-1]) * b.element_size()
+        outer = [
+            int(stride) * t.element_size()
+            for t in (a, b)
+            for size, stride in zip(t.shape[:-1], t.stride()[:-1], strict=True)
+            if int(size) > 1
+        ]
+        g = math.gcd(*outer) if outer else 0
+        if g > 0:
+            rem = (int(b.data_ptr()) - int(a.data_ptr())) % g
+            if w_a <= rem <= g - w_b:
+                return True
+    la = _row_pitched_layout(a)
+    lb = _row_pitched_layout(b)
+    if la is None or lb is None:
+        return False
+    base_a, n_a, rs_a, span_a = la
+    base_b, n_b, rs_b, span_b = lb
+    if n_a == n_b and n_a > 1 and rs_a == rs_b and rs_a >= max(span_a, span_b):
+        inner_a = _inner_row_spec(a, span_a)
+        inner_b = _inner_row_spec(b, span_b)
+        offset = base_b - base_a
+        k0 = (-offset) // rs_a
+        for k in (k0, k0 + 1):
+            if -(n_a - 1) <= k <= n_b - 1:
+                diff = offset + k * rs_a
+                if -span_b < diff < span_a:
+                    if inner_a is None or inner_b is None:
+                        return False
+                    if not _inner_intervals_disjoint(diff, inner_a, inner_b):
+                        return False
+        return True
+    return False
+
+
+def _same_exact_layout(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a is b:
+        return True
+    if a.data_ptr() != b.data_ptr() or a.shape != b.shape or a.dtype != b.dtype:
+        return False
+    eff_a = tuple(
+        0 if size == 1 else int(stride)
+        for size, stride in zip(a.shape, a.stride(), strict=True)
+    )
+    eff_b = tuple(
+        0 if size == 1 else int(stride)
+        for size, stride in zip(b.shape, b.stride(), strict=True)
+    )
+    return eff_a == eff_b
+
+
 def _check_weights_aliasing(weights: torch.Tensor, weights_out: torch.Tensor) -> None:
-    if weights_out is weights:
+    if _same_exact_layout(weights, weights_out):
         return
-    if (
-        weights.data_ptr() == weights_out.data_ptr()
-        and weights.shape == weights_out.shape
-        and weights.stride() == weights_out.stride()
-        and weights.dtype == weights_out.dtype
-    ):
-        return
-    a0, a1 = _byte_span(weights)
-    b0, b1 = _byte_span(weights_out)
-    if a0 < b1 and b0 < a1:
+    if not _tensors_disjoint(weights, weights_out):
         raise ValueError("weights and weights_out must not partially overlap")
+
+
+def _validate_write_keys_aliasing(
+    index_k_cache: torch.Tensor,
+    k: torch.Tensor,
+    norm_weight: torch.Tensor,
+    norm_bias: torch.Tensor,
+    slot_mapping: torch.Tensor,
+    position_ids: torch.Tensor | None,
+    inv_freq: torch.Tensor | None,
+) -> None:
+    """Reject aliasing between ``index_k_cache`` and live key-write inputs."""
+    inputs: list[tuple[str, torch.Tensor]] = [
+        ("k", k),
+        ("norm_weight", norm_weight),
+        ("norm_bias", norm_bias),
+        ("slot_mapping", slot_mapping),
+    ]
+    if position_ids is not None:
+        inputs.append(("position_ids", position_ids))
+    if inv_freq is not None:
+        inputs.append(("inv_freq", inv_freq))
+    for name, src in inputs:
+        if not _tensors_disjoint(index_k_cache, src):
+            raise ValueError(f"index_k_cache and {name} must not overlap")
+
+
+def _validate_prepare_queries_aliasing(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    q_fp8: torch.Tensor,
+    q_scales: torch.Tensor,
+    weights_out: torch.Tensor,
+    position_ids: torch.Tensor | None,
+    inv_freq: torch.Tensor | None,
+) -> None:
+    """Reject self-overlapping outputs, cross-output aliasing, and output-input overlap."""
+    _check_output_no_self_overlap(q_fp8, "q_fp8")
+    _check_output_no_self_overlap(q_scales, "q_scales")
+    _check_output_no_self_overlap(weights_out, "weights_out")
+    _check_weights_aliasing(weights, weights_out)
+
+    outputs: tuple[tuple[str, torch.Tensor], ...] = (
+        ("q_fp8", q_fp8),
+        ("q_scales", q_scales),
+        ("weights_out", weights_out),
+    )
+    for i, (name_a, out_a) in enumerate(outputs):
+        for name_b, out_b in outputs[i + 1 :]:
+            if not _tensors_disjoint(out_a, out_b):
+                raise ValueError(f"{name_a} and {name_b} must not overlap")
+
+    inputs: list[tuple[str, torch.Tensor]] = [("q", q), ("weights", weights)]
+    if position_ids is not None:
+        inputs.append(("position_ids", position_ids))
+    if inv_freq is not None:
+        inputs.append(("inv_freq", inv_freq))
+    for out_name, out_tensor in outputs:
+        for in_name, in_tensor in inputs:
+            if out_name == "weights_out" and in_name == "weights":
+                continue
+            if not _tensors_disjoint(out_tensor, in_tensor):
+                raise ValueError(f"{out_name} and {in_name} must not overlap")
 
 
 @dataclass(frozen=True)
@@ -654,6 +847,9 @@ class _State:
         _check_aligned((slot_mapping,), device, 8)
         pos, freq, pos_axis_stride, pos_token_stride = _validate_mrope_inputs(
             position_ids, inv_freq, tokens=tokens, query=q, device=device
+        )
+        _validate_write_keys_aliasing(
+            index_k_cache, k, norm_weight, norm_bias, slot_mapping, pos, freq
         )
         cache_fp8 = index_k_cache.view(torch.float8_e4m3fn)
         cache_fp32 = index_k_cache.view(torch.float32)
@@ -746,7 +942,6 @@ class _State:
         device = q.device
         _check_aligned((q, q_fp8), device, 16)
         _check_aligned((weights, q_scales, target_weights), device, 4)
-        _check_weights_aliasing(weights, target_weights)
         if weight_scale is None:
             resolved_weight_norm = float((num_heads * spec.head_dim) ** -0.5)
         else:
@@ -755,6 +950,9 @@ class _State:
                 raise ValueError(f"weight_scale must be finite, got {weight_scale}")
         pos, freq, pos_axis_stride, pos_token_stride = _validate_mrope_inputs(
             position_ids, inv_freq, tokens=tokens, query=spec, device=device
+        )
+        _validate_prepare_queries_aliasing(
+            q, weights, q_fp8, q_scales, target_weights, pos, freq
         )
         # Unused pointer arguments are statically elided when APPLY_MROPE is False.
         pos_arg = q if pos is None else pos

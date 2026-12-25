@@ -288,16 +288,18 @@ def _mrope_qk_kernel(
     p = tl.arange(0, HALF)
 
     if POSITION_AXES == 1:
-        pos0 = tl.load(pos_ptr + tok64 * pos_tok_stride).to(tl.int64)
+        tok_stride = pos_tok_stride.to(tl.int64)
+        pos0 = tl.load(pos_ptr + tok64 * tok_stride).to(tl.int64)
         if pos0 < 0:
             return
         pos = tl.full((HALF,), 0.0, tl.float32) + pos0.to(tl.float32)
     else:
-        pos_t = tl.load(pos_ptr + tok64 * pos_tok_stride).to(tl.int64)
-        pos_h = tl.load(pos_ptr + pos_axis_stride + tok64 * pos_tok_stride).to(tl.int64)
-        pos_w = tl.load(pos_ptr + 2 * pos_axis_stride + tok64 * pos_tok_stride).to(
-            tl.int64
-        )
+        axis_stride = pos_axis_stride.to(tl.int64)
+        tok_stride = pos_tok_stride.to(tl.int64)
+        tok_off = tok64 * tok_stride
+        pos_t = tl.load(pos_ptr + tok_off).to(tl.int64)
+        pos_h = tl.load(pos_ptr + axis_stride + tok_off).to(tl.int64)
+        pos_w = tl.load(pos_ptr + 2 * axis_stride + tok_off).to(tl.int64)
         if (pos_t < 0) | (pos_h < 0) | (pos_w < 0):
             return
         if HALF <= 32:
