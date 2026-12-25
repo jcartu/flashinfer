@@ -21,7 +21,8 @@ from b12x.preparation import (
 )
 
 _MAX_INT32_INDEX = 2**31 - 1
-_SCAN_STRIDE = 4096
+_SCAN_THREADS_PER_CTA = 1024
+_MAX_SCAN_WIDTH = _MAX_INT32_INDEX - (_SCAN_THREADS_PER_CTA - 1)
 _MAX_CUDA_DEVICE_INDEX = 127
 
 
@@ -39,7 +40,7 @@ class RowTopKQuery:
             raise ValueError("row top-k supports K=512, 1024, or 2048")
         if (
             max(self.rows * self.width, self.rows * self.topk) >= 2**31
-            or self.width > _MAX_INT32_INDEX - _SCAN_STRIDE
+            or self.width > _MAX_SCAN_WIDTH
         ):
             raise ValueError("row top-k extents exceed int32 indexing")
 
@@ -136,29 +137,32 @@ def _check_autograd_contract(
 
 
 def _tensor_byte_span(tensor: torch.Tensor):
-    if statically_known_true(tensor.numel() == 0):
-        return 0
-    if tensor.is_contiguous():
-        return tensor.numel() * int(tensor.element_size())
-    max_elem_offset = sum(
-        (size - 1) * stride
-        for size, stride in zip(tensor.shape, tensor.stride())
-        if not statically_known_true(size == 1)
-    )
-    return (max_elem_offset + 1) * int(tensor.element_size())
+    return tensor.numel() * int(tensor.element_size())
 
 
-def _fake_overlaps(left: torch.Tensor, right: torch.Tensor) -> bool:
+def _check_fake_disjoint(
+    left_name: str,
+    left: torch.Tensor,
+    right_name: str,
+    right: torch.Tensor,
+    *,
+    read_only: bool,
+) -> None:
     if statically_known_true(left.numel() == 0) or statically_known_true(
         right.numel() == 0
     ):
-        return False
+        return
+    msg = (
+        f"mutable buffer {left_name} must not overlap read-only tensor {right_name}"
+        if read_only
+        else f"mutable buffers {left_name} and {right_name} must not overlap"
+    )
     if left is right:
-        return True
+        raise ValueError(msg)
     if left.device != right.device:
-        return False
+        return
     if left.untyped_storage()._cdata != right.untyped_storage()._cdata:
-        return False
+        return
     l_elem = int(left.element_size())
     r_elem = int(right.element_size())
     l_lo = left.storage_offset() * l_elem
@@ -166,13 +170,15 @@ def _fake_overlaps(left: torch.Tensor, right: torch.Tensor) -> bool:
     l_hi = l_lo + _tensor_byte_span(left)
     r_hi = r_lo + _tensor_byte_span(right)
     if statically_known_true(l_hi <= r_lo) or statically_known_true(r_hi <= l_lo):
-        return False
+        return
     if statically_known_true(l_lo < r_hi) and statically_known_true(r_lo < l_hi):
-        return True
-    try:
-        return bool(l_lo < r_hi and r_lo < l_hi)
-    except Exception:
-        return True
+        raise ValueError(msg)
+    disjoint = (l_hi <= r_lo) | (r_hi <= l_lo)
+    if isinstance(disjoint, torch.SymBool) and disjoint.node.has_hint():
+        if not bool(disjoint):
+            raise ValueError(msg)
+        return
+    torch._check(disjoint, lambda _msg=msg: _msg)
 
 
 def _check_alias_contract(
@@ -187,15 +193,14 @@ def _check_alias_contract(
             if not isinstance(left, torch.Tensor):
                 continue
             for right_name, right in mutable[index + 1 :]:
-                if isinstance(right, torch.Tensor) and _fake_overlaps(left, right):
-                    raise ValueError(
-                        f"mutable buffers {left_name} and {right_name} must not overlap"
+                if isinstance(right, torch.Tensor):
+                    _check_fake_disjoint(
+                        left_name, left, right_name, right, read_only=False
                     )
             for right_name, right in read_only:
-                if isinstance(right, torch.Tensor) and _fake_overlaps(left, right):
-                    raise ValueError(
-                        f"mutable buffer {left_name} must not overlap read-only "
-                        f"tensor {right_name}"
+                if isinstance(right, torch.Tensor):
+                    _check_fake_disjoint(
+                        left_name, left, right_name, right, read_only=True
                     )
         return
 
@@ -385,6 +390,7 @@ def plan(query: RowTopKQuery, *, device, invocation=FrozenMapping(), override=No
     if invocation:
         raise ValueError("row top-k invocation is fully described by RowTopKQuery")
     resolved_device = _validate_plan_device(device)
+    plan_device = None if resolved_device.index is None else resolved_device
 
     def materialize(selection, detected):
         ordinal = _resolve_cuda_ordinal(getattr(detected, "ordinal", None))
@@ -402,7 +408,7 @@ def plan(query: RowTopKQuery, *, device, invocation=FrozenMapping(), override=No
         contract=TUNING,
         query=query,
         override=override,
-        _device=resolved_device,
+        _device=plan_device,
         _compile_jobs=lambda config, detected: (
             CompileJob.create(
                 "b12x.attention.row_topk._preparation:compile_row_topk",

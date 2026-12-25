@@ -144,6 +144,18 @@ def _assert_pair_multiset_match(
     )
 
 
+def _supported_cuda_ordinal() -> int | None:
+    if not torch.cuda.is_available():
+        return None
+    cur = torch.cuda.current_device()
+    if row_topk_api.is_supported(cur):
+        return cur
+    for idx in range(torch.cuda.device_count()):
+        if row_topk_api.is_supported(idx):
+            return idx
+    return None
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -154,7 +166,8 @@ def _assert_pair_multiset_match(
         {"rows": 2, "width": -5, "topk": 512},
         {"rows": 2, "width": 512, "topk": 256},
         {"rows": 1, "width": 2**31 - 1, "topk": 512},
-        {"rows": 1, "width": 2**31 - 4096, "topk": 512},
+        {"rows": 1, "width": 2**31 - 1023, "topk": 512},
+        {"rows": 2, "width": 2**30, "topk": 512},
         {"rows": 1048576, "width": 1, "topk": 2048},
     ],
 )
@@ -167,8 +180,8 @@ def test_query_accepts_supported_k_and_max_safe_width():
     for k in (512, 1024, 2048):
         q = row_topk_api.RowTopKQuery(rows=4, width=16, topk=k)
         assert q.topk == k
-    q_edge = row_topk_api.RowTopKQuery(rows=1, width=2**31 - 1 - 4096, topk=512)
-    assert q_edge.width == 2**31 - 1 - 4096
+    q_edge = row_topk_api.RowTopKQuery(rows=1, width=2**31 - 1024, topk=512)
+    assert q_edge.width == 2**31 - 1024
 
 
 def test_is_supported_validates_device_and_delegates_to_default_gating(monkeypatch):
@@ -254,7 +267,9 @@ def test_plan_device_and_query_validation():
     p = row_topk_api.plan(q, device="cuda:0")
     assert p._device == torch.device("cuda", 0)
     p_unindexed = row_topk_api.plan(q, device="cuda")
-    assert p_unindexed._device == torch.device("cuda")
+    assert p_unindexed._device is None
+    p_unindexed_dev = row_topk_api.plan(q, device=torch.device("cuda"))
+    assert p_unindexed_dev._device is None
 
 
 def test_materialize_checks_ordinal_device_match_and_scopes_load_programs(monkeypatch):
@@ -621,31 +636,62 @@ def test_fake_op_symbolic_handles_shapes_and_offsets():
         ]
         assert sympy.Eq(u_rows_sym, 2) in deferred_exprs
 
-        # Symbolic same-storage offsets: provably disjoint passes, ambiguous fails closed
+        # Symbolic same-storage offsets:
+        # 1) provably disjoint passes without deferred assert
+        # 2) provably overlapping fails immediately with ValueError
+        # 3) unresolved (u_off in [0, 1024], valid at endpoint u_off == 1024) records
+        #    a deferred runtime check instead of rejecting valid endpoints at trace time
+        slab = torch.empty((4096,), dtype=torch.float32, device="cuda:0")
+        i_fixed = slab[:1024].view(torch.int32).view(2, 512)
+
+        u_provably_bad = env.create_unbacked_symint()
+        torch._check(u_provably_bad >= 0)
+        torch._check(u_provably_bad <= 1023)
+        v_bad = slab[u_provably_bad : u_provably_bad + 1024].view(2, 512)
+        with pytest.raises(ValueError, match="overlap"):
+            row_topk_api.topk(p, scores, lengths, gather, v_bad, i_fixed)
+
         u_off = env.create_unbacked_symint()
+        u_off_sym = u_off.node.expr
         torch._check(u_off >= 0)
         torch._check(u_off <= 1024)
-        slab = torch.empty((4096,), dtype=torch.float32, device="cuda:0")
         v_sym = slab[u_off : u_off + 1024].view(2, 512)
         i_sym_disjoint = (
             slab[u_off + 1024 : u_off + 2048].view(torch.int32).view(2, 512)
         )
-        i_fixed = slab[:1024].view(torch.int32).view(2, 512)
+        before_disjoint_ids = {
+            id(ra) for ras in env.deferred_runtime_asserts.values() for ra in ras
+        }
         row_topk_api.topk(p, scores, lengths, gather, v_sym, i_sym_disjoint)
-        with pytest.raises(ValueError, match="overlap"):
-            row_topk_api.topk(p, scores, lengths, gather, v_sym, i_fixed)
+        after_disjoint_ids = {
+            id(ra) for ras in env.deferred_runtime_asserts.values() for ra in ras
+        }
+        assert after_disjoint_ids == before_disjoint_ids
+        row_topk_api.topk(p, scores, lengths, gather, v_sym, i_fixed)
+        alias_exprs = [
+            ra.expr
+            for ras in env.deferred_runtime_asserts.values()
+            for ra in ras
+            if id(ra) not in after_disjoint_ids and u_off_sym in ra.expr.free_symbols
+        ]
+        assert alias_exprs
+        assert all(bool(expr.subs(u_off_sym, 1024)) for expr in alias_exprs)
+        assert not all(bool(expr.subs(u_off_sym, 512)) for expr in alias_exprs)
 
 
 @pytest.mark.skipif(
-    not row_topk_api.is_supported(),
+    _supported_cuda_ordinal() is None,
     reason="requires supported b12x SM12x CUDA device",
 )
 def test_cuda_is_supported_and_error_contracts():
-    device = torch.device("cuda", 0)
-    assert row_topk.is_supported() is True
-    assert row_topk.is_supported(0) is True
-    assert row_topk.is_supported("cuda") is True
-    assert row_topk.is_supported("cuda:0") is True
+    ordinal = _supported_cuda_ordinal()
+    assert ordinal is not None
+    device = torch.device("cuda", ordinal)
+    with torch.cuda.device(device):
+        assert row_topk.is_supported() is True
+        assert row_topk.is_supported("cuda") is True
+    assert row_topk.is_supported(ordinal) is True
+    assert row_topk.is_supported(f"cuda:{ordinal}") is True
     assert row_topk.is_supported(device) is True
     assert row_topk.is_supported("cpu") is False
     assert row_topk.is_supported(True) is False
@@ -660,6 +706,7 @@ def test_cuda_is_supported_and_error_contracts():
     out_v = torch.empty((2, 512), dtype=torch.float32, device=device)
     out_i = torch.empty((2, 512), dtype=torch.int32, device=device)
     p = row_topk.plan(q, device=device)
+    p_unindexed = row_topk.plan(q, device="cuda")
     with PreparationSession(
         device=device, autotune=False, compile_workers=0
     ) as session:
@@ -672,9 +719,93 @@ def test_cuda_is_supported_and_error_contracts():
                         owners=(scores, lengths, ids, out_v, out_i),
                     ),
                 ),
+                p_unindexed.request(
+                    name="contracts_unindexed",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(scores, lengths, ids, out_v, out_i),
+                        owners=(scores, lengths, ids, out_v, out_i),
+                    ),
+                ),
             )
         )
         bound = row_topk.bind(p)
+        bound_unindexed = row_topk.bind(p_unindexed)
+
+        # Public unindexed device="cuda" plan executes cleanly through PreparationSession.prepare
+        out_v_u = torch.empty_like(out_v)
+        out_i_u = torch.empty_like(out_i)
+        bound_unindexed(scores, lengths, ids, out_v_u, out_i_u)
+        bound(scores, lengths, ids, out_v, out_i)
+        torch.cuda.synchronize(device)
+        for r in range(2):
+            _assert_pair_multiset_match(out_v_u[r], out_i_u[r], out_v[r], out_i[r])
+
+        # Adjacent valid endpoint (offset=1024) succeeds; overlapping offset (offset=512) raises ValueError
+        slab_real = torch.empty((4096,), dtype=torch.float32, device=device)
+        i_fixed_real = slab_real[:1024].view(torch.int32).view(2, 512)
+        v_adj_real = slab_real[1024:2048].view(2, 512)
+        v_ovl_real = slab_real[512:1536].view(2, 512)
+        bound(scores, lengths, ids, v_adj_real, i_fixed_real)
+        torch.cuda.synchronize(device)
+        for r in range(2):
+            _assert_pair_multiset_match(
+                v_adj_real[r], i_fixed_real[r], out_v[r], out_i[r]
+            )
+        with pytest.raises(ValueError, match="overlap"):
+            bound(scores, lengths, ids, v_ovl_real, i_fixed_real)
+
+        # Compiled unresolved symbolic offset enforces deferred runtime disjointness
+        slab_compiled = torch.full((4096,), -999.0, dtype=torch.float32, device=device)
+        launcher_calls = 0
+        orig_run = row_topk_prep._State.run
+
+        def _counting_run(self, *args, **kwargs):
+            nonlocal launcher_calls
+            launcher_calls += 1
+            return orig_run(self, *args, **kwargs)
+
+        try:
+            with (
+                pytest.MonkeyPatch.context() as mp,
+                torch._dynamo.config.patch(capture_scalar_outputs=True),
+            ):
+                mp.setattr(row_topk_prep._State, "run", _counting_run)
+
+                @torch.compile(fullgraph=True, backend="aot_eager")
+                def _compiled_offset_topk(s, l, g, slab, off_t):
+                    off = (off_t + 0).item()
+                    torch._check(off >= 0)
+                    torch._check(off <= 1024)
+                    v_slice = slab[off : off + 1024].view(2, 512)
+                    i_slice = slab[:1024].view(torch.int32).view(2, 512)
+                    torch.ops.b12x.row_topk(p.handle, s, l, g, v_slice, i_slice)
+                    return v_slice, i_slice
+
+                v_c, i_c = _compiled_offset_topk(
+                    scores,
+                    lengths,
+                    ids,
+                    slab_compiled,
+                    torch.tensor(1024, dtype=torch.int64, device="cpu"),
+                )
+                torch.cuda.synchronize(device)
+                assert launcher_calls == 1
+                for r in range(2):
+                    _assert_pair_multiset_match(v_c[r], i_c[r], out_v[r], out_i[r])
+                with (
+                    torch._dynamo.config.patch(error_on_recompile=True),
+                    pytest.raises(RuntimeError, match="Runtime assertion failed"),
+                ):
+                    _compiled_offset_topk(
+                        scores,
+                        lengths,
+                        ids,
+                        slab_compiled,
+                        torch.tensor(512, dtype=torch.int64, device="cpu"),
+                    )
+                assert launcher_calls == 1
+        finally:
+            torch._dynamo.reset()
 
         # Autograd rejection on real CUDA tensors
         scores_grad = scores.clone().requires_grad_(True)
@@ -706,7 +837,7 @@ def test_cuda_is_supported_and_error_contracts():
 
 
 @pytest.mark.skipif(
-    not row_topk_api.is_supported(),
+    _supported_cuda_ordinal() is None,
     reason="requires supported b12x SM12x CUDA device",
 )
 @pytest.mark.parametrize(
@@ -719,7 +850,9 @@ def test_cuda_is_supported_and_error_contracts():
     ],
 )
 def test_cuda_exact_pair_selection_edge_cases_and_disjoint_slices(topk, width):
-    device = torch.device("cuda", 0)
+    ordinal = _supported_cuda_ordinal()
+    assert ordinal is not None
+    device = torch.device("cuda", ordinal)
     rows = 8
     q = row_topk.RowTopKQuery(rows=rows, width=width, topk=topk)
 
@@ -807,11 +940,13 @@ def test_cuda_exact_pair_selection_edge_cases_and_disjoint_slices(topk, width):
 
 
 @pytest.mark.skipif(
-    not row_topk_api.is_supported(),
+    _supported_cuda_ordinal() is None,
     reason="requires supported b12x SM12x CUDA device",
 )
 def test_cuda_torch_compile_multi_plan_symint_handle_and_graph_replay(monkeypatch):
-    device = torch.device("cuda", 0)
+    ordinal = _supported_cuda_ordinal()
+    assert ordinal is not None
+    device = torch.device("cuda", ordinal)
     q1 = row_topk.RowTopKQuery(rows=2, width=1024, topk=512)
     q2 = row_topk.RowTopKQuery(rows=2, width=1024, topk=512)
     scores = torch.randn((2, 1024), dtype=torch.float32, device=device)
@@ -866,14 +1001,20 @@ def test_cuda_torch_compile_multi_plan_symint_handle_and_graph_replay(monkeypatc
         fn(p2.handle, scores, lengths, ids, out_v, out_i)
         assert any(isinstance(h, torch.SymInt) for h in seen_handles)
 
-        with session.capture(), torch.cuda.graph(graph):
+        capture_stream = torch.cuda.Stream(device=device)
+        with (
+            torch.cuda.device(device),
+            session.capture(),
+            torch.cuda.graph(graph, stream=capture_stream),
+        ):
             fn(p2.handle, scores, lengths, ids, out_v, out_i)
         session.freeze()
         try:
             scores.mul_(-1.0)
             torch.cuda.synchronize(device)
             before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
-            graph.replay()
+            with torch.cuda.device(device):
+                graph.replay()
             torch.cuda.synchronize(device)
             assert torch.cuda.memory_stats(device)["allocation.all.allocated"] == before
             for r in range(2):
