@@ -2029,3 +2029,139 @@ def test_sm120_version_bump_corrupted_cu_and_disjoint_storage(split_kv):
             assert torch.equal(out_big, torch.zeros_like(out_big))
         else:
             assert torch.equal(out_big, torch.full_like(out_big, 3.0))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_cuda_staged_window_total_length_exceeding_window_plus_qo_len():
+    """Staged-window prefill clamps valid_lo to 0 when total KV length exceeds window_size + qo_len."""
+    if torch.cuda.get_device_capability()[0] < 12:
+        pytest.skip("requires SM120+")
+    from b12x.attention import relative_prefill as rp
+    from b12x.attention.relative_prefill._tuning import RelativePrefillConfig
+
+    torch.manual_seed(20261225)
+    device = torch.device("cuda:0")
+    hq, hkv, D, P, rel_extent = 4, 2, 128, 64, 16
+    window_left = 63
+    window_size = window_left + 1
+    T = 16
+    staged_rows = ((window_size + T + P - 1) // P) * P
+
+    cfg = RelativePrefillConfig(
+        q_tile_tokens=16,
+        grouped=True,
+        stage_rows=64,
+        bn_sub=64,
+        num_stages=2,
+        split_kv=False,
+        max_splits=1,
+        min_stages_per_split=4,
+    )
+    plan = rp.plan(
+        rp.Caps(
+            device=device,
+            num_q_heads=hq,
+            num_kv_heads=hkv,
+            head_dim=D,
+            page_size=P,
+            rel_extent=rel_extent,
+            max_batch=1,
+            max_total_q=T,
+            window_left=window_left,
+        ),
+        override=cfg,
+    )
+
+    q = torch.randn((T, hq, D), dtype=torch.bfloat16, device=device) * 0.2
+    k_cache = (
+        (
+            torch.randn((1, staged_rows, hkv, D), dtype=torch.float32, device=device)
+            * 0.5
+        )
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    v_cache = (
+        (
+            torch.randn((1, staged_rows, hkv, D), dtype=torch.float32, device=device)
+            * 0.5
+        )
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+    )
+    page_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    cu = torch.tensor([0, T], dtype=torch.int32, device=device)
+    bias = torch.randn((T, hq, rel_extent), dtype=torch.bfloat16, device=device) * 0.1
+    gate = torch.randn((T, hq, D), dtype=torch.bfloat16, device=device) * 0.2
+    sink = torch.zeros((1, hq), dtype=torch.bfloat16, device=device)
+
+    lengths = torch.tensor([window_size + T], dtype=torch.int32, device=device)
+    out_exact = torch.full(
+        (T, hq, D), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    bd_exact = rp.bind(
+        plan,
+        scratch=[],
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        lengths=lengths,
+        cu_seqlens_q=cu,
+        bias=bias,
+        gate=gate,
+        sink=sink,
+        gated=out_exact,
+    )
+    rp.run(bd_exact)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_exact).all()
+
+    # Total KV length strictly exceeding window_size + qo_len (start > window_size)
+    # must clamp valid_lo to 0, overwrite NaN-initialized gated, and match length == window_size + qo_len.
+    lengths.fill_(window_size + T + 128)
+    out_large = torch.full(
+        (T, hq, D), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    bd_large = rp.bind(
+        plan,
+        scratch=[],
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        lengths=lengths,
+        cu_seqlens_q=cu,
+        bias=bias,
+        gate=gate,
+        sink=sink,
+        gated=out_large,
+    )
+    rp.run(bd_large)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_large).all()
+    assert torch.equal(out_large, out_exact)
+
+    # Partial history (start < window_size, valid_lo > 0) must still mask out older staging slots.
+    lengths.fill_(T + 16)
+    out_partial = torch.full(
+        (T, hq, D), float("nan"), dtype=torch.bfloat16, device=device
+    )
+    bd_partial = rp.bind(
+        plan,
+        scratch=[],
+        q=q,
+        k_cache=k_cache,
+        v_cache=v_cache,
+        page_table=page_table,
+        lengths=lengths,
+        cu_seqlens_q=cu,
+        bias=bias,
+        gate=gate,
+        sink=sink,
+        gated=out_partial,
+    )
+    rp.run(bd_partial)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out_partial).all()
+    assert not torch.equal(out_partial, out_exact)

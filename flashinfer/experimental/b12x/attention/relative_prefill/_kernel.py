@@ -1176,9 +1176,11 @@ class RelativePrefillKernel:
         if const_expr(self.is_window):
             # Staged window layout: history at [window - min(start, window), window),
             # new rows at [window, window + qo_len), length = min(start, window) + qo_len.
-            valid_lo = Int32(self.window_size) + qo_len - length
-            if valid_lo < Int32(0):
-                _exit_thread()
+            valid_lo = cutlass.select_(
+                start < Int32(self.window_size),
+                Int32(self.window_size) - start,
+                Int32(0),
+            )
             seq_hi = Int32(self.window_size) + qo_len
             base_offset = Int32(self.window_size)
             min_key = base_offset + q_tile_lo - Int32(self.window_left)
