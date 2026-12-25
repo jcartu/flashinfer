@@ -171,7 +171,7 @@ class DiskTable:
     def require_complete(self) -> None:
         self._require_open()
         self._cache.require_complete()
-        if self.resident_scales:
+        if self.resident_scales and self._cache.shard_start < self._cache.shard_end:
             first = self._cache.shard_start // self._cache.shard_rows
             last = (
                 self._cache.shard_end + self._cache.shard_rows - 1

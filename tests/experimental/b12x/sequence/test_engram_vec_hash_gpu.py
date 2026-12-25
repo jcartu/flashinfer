@@ -130,6 +130,7 @@ def test_engram_hash_vec_bit_exact_with_legacy(total_tokens: int, block_t: int):
         offsets,
         out_vec,
         total_tokens,
+        num_reqs,
         PAD=7,
         BLOCK_T=block_t,
         NUM_HEADS=_HASH_VEC_NUM_HEADS,

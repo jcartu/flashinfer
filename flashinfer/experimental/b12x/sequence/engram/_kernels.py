@@ -7,10 +7,42 @@ import triton
 import triton.language as tl
 
 from ._impl import _HASH_VEC_BLOCK_T
-from ..ple_hash._kernels import _request_ids_kernel, _source_token
+from ..ple_hash._kernels import _source_token
 
 _HASH_VEC_NUM_HEADS = 24
 _HASH_VEC_NUM_WARPS = 4
+
+
+@triton.jit
+def _request_ids_kernel(
+    query_start_loc_ptr,
+    num_seqs_ptr,
+    num_tokens_ptr,
+    request_ids_ptr,
+    MAX_TOKENS: tl.constexpr,
+    MAX_SEQS: tl.constexpr,
+):
+    token = tl.program_id(0)
+    num_tokens = tl.load(num_tokens_ptr).to(tl.int32)
+    num_seqs = tl.minimum(tl.maximum(tl.load(num_seqs_ptr).to(tl.int32), 0), MAX_SEQS)
+    live = (token < num_tokens) & (token < MAX_TOKENS)
+
+    low = tl.zeros((), tl.int32)
+    high = tl.maximum(num_seqs, 1)
+    while low + 1 < high:
+        middle = low + (high - low) // 2
+        start = tl.load(query_start_loc_ptr + middle, mask=live, other=0).to(tl.int32)
+        low = tl.where(start <= token, middle, low)
+        high = tl.where(start <= token, high, middle)
+    has_seq = live & (num_seqs > 0)
+    req_start = tl.load(query_start_loc_ptr + low, mask=has_seq, other=0).to(tl.int32)
+    req_end = tl.load(query_start_loc_ptr + low + 1, mask=has_seq, other=0).to(tl.int32)
+    request = tl.where(
+        has_seq & (req_start >= 0) & (token >= req_start) & (token < req_end),
+        low,
+        -1,
+    )
+    tl.store(request_ids_ptr + token, request)
 
 
 @triton.jit
@@ -26,7 +58,7 @@ def _compress(ids, token_mask, token_map, num_tokens, compressed, V: tl.constexp
     tl.store(compressed + i, value)
 
 
-@triton.jit(do_not_specialize=["total_tokens"])
+@triton.jit(do_not_specialize=["total_tokens", "max_requests"])
 def _hash_vec(
     compressed,
     starts,
@@ -39,9 +71,11 @@ def _hash_vec(
     offsets,
     hashes,
     total_tokens,
+    max_requests,
     PAD: tl.constexpr,
     BLOCK_T: tl.constexpr = _HASH_VEC_BLOCK_T,
     NUM_HEADS: tl.constexpr = _HASH_VEC_NUM_HEADS,
+    MAX_SEQS: tl.constexpr = None,
 ):
     """Vectorized BLOCK_T=128 Engram XOR-mod hashing.
 
@@ -53,8 +87,13 @@ def _hash_vec(
     nt = tl.load(num_tokens)
     req = tl.load(request_ids + t, mask=in_bounds, other=-1)
     live = in_bounds & (t < nt) & (req >= 0)
+    if MAX_SEQS is not None:
+        live = live & (req < MAX_SEQS)
     start = tl.load(starts + req, mask=live, other=0)
-    slot = tl.load(slots + req, mask=live, other=0)
+    slot = tl.load(slots + req, mask=live, other=-1)
+    live = live & (slot >= 0) & (slot < max_requests) & (start >= 0)
+    if MAX_SEQS is not None:
+        live = live & (start <= t)
     q_rel = t - start
 
     blocked = tl.full((BLOCK_T,), False, tl.int1)
@@ -161,9 +200,24 @@ def hash_op(
     prepared_tokens: int,
 ) -> None:
     from b12x.preparation.types import plan_from_handle, require_prepared
+    from ._impl import _validate_hash_op_operands
 
     state = require_prepared(
         plan_from_handle(plan_handle), "sequence.engram", ids.device
+    )
+    _validate_hash_op_operands(
+        state,
+        ids=ids,
+        token_mask=token_mask,
+        starts=starts,
+        slots=slots,
+        history=history,
+        num_seqs=num_seqs,
+        num_tokens=num_tokens,
+        hashes=hashes,
+        compressed=compressed,
+        request_ids=request_ids,
+        prepared_tokens=prepared_tokens,
     )
     state.run(
         type(
@@ -187,7 +241,36 @@ def hash_op(
 
 
 @hash_op.register_fake
-def _hash_fake(*args, **kwargs):
+def _hash_fake(
+    plan_handle,
+    ids,
+    token_mask,
+    starts,
+    slots,
+    history,
+    num_seqs,
+    num_tokens,
+    hashes,
+    compressed,
+    request_ids,
+    prepared_tokens,
+):
+    del plan_handle
+    from ._impl import _validate_hash_fake_operands
+
+    _validate_hash_fake_operands(
+        ids=ids,
+        token_mask=token_mask,
+        starts=starts,
+        slots=slots,
+        history=history,
+        num_seqs=num_seqs,
+        num_tokens=num_tokens,
+        hashes=hashes,
+        compressed=compressed,
+        request_ids=request_ids,
+        prepared_tokens=prepared_tokens,
+    )
     return None
 
 
@@ -203,9 +286,19 @@ def lookup_op(
     clear_tail: bool,
 ) -> None:
     from b12x.preparation.types import plan_from_handle, require_prepared
+    from ._impl import _validate_lookup_op_operands
 
     state = require_prepared(
         plan_from_handle(plan_handle), "sequence.engram", weight.device
+    )
+    scale = _validate_lookup_op_operands(
+        state,
+        weight=weight,
+        scale_bytes=scale_bytes,
+        hashes=hashes,
+        num_tokens=num_tokens,
+        out=out,
+        prepared_tokens=prepared_tokens,
     )
     state.run_lookup(
         type(
@@ -213,7 +306,7 @@ def lookup_op(
             (),
             {
                 "weight": weight,
-                "scale_bytes": scale_bytes,
+                "scale_bytes": scale,
                 "hash_ids": hashes,
                 "num_tokens": num_tokens,
                 "out": out,
@@ -225,5 +318,25 @@ def lookup_op(
 
 
 @lookup_op.register_fake
-def _lookup_fake(*args, **kwargs):
+def _lookup_fake(
+    plan_handle,
+    weight,
+    scale_bytes,
+    hashes,
+    num_tokens,
+    out,
+    prepared_tokens,
+    clear_tail,
+):
+    del plan_handle, clear_tail
+    from ._impl import _validate_lookup_fake_operands
+
+    _validate_lookup_fake_operands(
+        weight=weight,
+        scale_bytes=scale_bytes,
+        hashes=hashes,
+        num_tokens=num_tokens,
+        out=out,
+        prepared_tokens=prepared_tokens,
+    )
     return None

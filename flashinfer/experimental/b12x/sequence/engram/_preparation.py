@@ -61,7 +61,6 @@ def _pointers():
 def compile_engram(query_payload, config_payload, ordinal):
     """Compile only the native operation admitted by this declaration."""
     from . import _kernels as kernels
-    from ..ple_hash import _kernels as hash_kernels
 
     query = EngramQuery(**dict(query_payload))
     TUNING.validate_query(query, None)
@@ -110,12 +109,13 @@ def compile_engram(query_payload, config_payload, ordinal):
                 num_warps=1,
                 grid=(t, 1, 1),
             ),
-            hash_kernels._request_ids_kernel.warmup(
+            kernels._request_ids_kernel.warmup(
                 p["starts"],
                 p["num_seqs"],
                 p["num_tokens"],
                 p["request_ids"],
                 MAX_TOKENS=t,
+                MAX_SEQS=query.max_seqs,
                 num_warps=1,
                 grid=(t, 1, 1),
             ),
@@ -131,9 +131,11 @@ def compile_engram(query_payload, config_payload, ordinal):
                 p["offsets"],
                 p["hashes"],
                 t,
+                1,
                 PAD=query.pad_id,
                 BLOCK_T=kernels._HASH_VEC_BLOCK_T,
                 NUM_HEADS=kernels._HASH_VEC_NUM_HEADS,
+                MAX_SEQS=query.max_seqs,
                 num_warps=kernels._HASH_VEC_NUM_WARPS,
                 grid=(
                     (t + kernels._HASH_VEC_BLOCK_T - 1) // kernels._HASH_VEC_BLOCK_T,
@@ -243,27 +245,35 @@ def make_plan(
     def materialize(selection, device):
         del device
         spec = memory(selection.config, None).scratch
-        geometry_tensors = (
-            (
-                copy_to_device_constant(
-                    torch.tensor(token_map, dtype=torch.int64), caps.device
-                ),
-                copy_to_device_constant(
-                    torch.tensor(geometry.multipliers[index], dtype=torch.int64),
-                    caps.device,
-                ),
-                copy_to_device_constant(
-                    torch.tensor(geometry.primes[index], dtype=torch.int64),
-                    caps.device,
-                ),
-                copy_to_device_constant(
-                    torch.tensor(geometry.offsets[index], dtype=torch.int64),
-                    caps.device,
-                ),
+        with torch.cuda.device(caps.device):
+            geometry_tensors = (
+                (
+                    copy_to_device_constant(
+                        torch.tensor(token_map, dtype=torch.int64), caps.device
+                    ),
+                    copy_to_device_constant(
+                        torch.tensor(geometry.multipliers[index], dtype=torch.int64),
+                        caps.device,
+                    ),
+                    copy_to_device_constant(
+                        torch.tensor(geometry.primes[index], dtype=torch.int64),
+                        caps.device,
+                    ),
+                    copy_to_device_constant(
+                        torch.tensor(geometry.offsets[index], dtype=torch.int64),
+                        caps.device,
+                    ),
+                )
+                if operation == "hash"
+                else (None, None, None, None)
             )
-            if operation == "hash"
-            else (None, None, None, None)
-        )
+            programs = load_programs(
+                compile_engram(
+                    TUNING.encode_query(query),
+                    TUNING.encode_config(selection.config),
+                    caps.device.index,
+                )
+            )
         return _State(
             caps,
             geometry if operation == "hash" else None,
@@ -276,13 +286,7 @@ def make_plan(
             operation,
             compact_rows,
             spec,
-            load_programs(
-                compile_engram(
-                    TUNING.encode_query(query),
-                    TUNING.encode_config(selection.config),
-                    caps.device.index,
-                )
-            ),
+            programs,
             query.resident_scales,
         )
 

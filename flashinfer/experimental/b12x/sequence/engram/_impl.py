@@ -52,6 +52,7 @@ class Caps:
             not 0 <= self.tp_rank < self.tp_size
             or self.max_tokens >= 2**31
             or self.max_seqs >= 2**31
+            or self.max_requests >= 2**31
         ):
             raise ValueError("invalid Engram rank or int32 capacity")
 
@@ -89,53 +90,63 @@ class _State:
     def run(self, binding, prepared):
         if self.operation != "hash":
             raise ValueError("lookup plan cannot run Engram hash")
+        prepared = operator.index(prepared)
+        if not 0 <= prepared <= self.caps.max_tokens:
+            raise ValueError("token count exceeds capacity")
         compress, requests, hashes = self.programs
         if prepared:
-            compress[(prepared, 1, 1)](
-                binding.token_ids,
-                binding.token_mask,
-                self.token_map,
-                binding.num_tokens,
-                binding.compressed,
-                self.caps.vocab_size,
-            )
-            requests[(prepared, 1, 1)](
-                binding.query_start_loc,
-                binding.num_seqs,
-                binding.num_tokens,
-                binding.request_ids,
-                self.caps.max_tokens,
-            )
-            hash_blocks = (prepared + _HASH_VEC_BLOCK_T - 1) // _HASH_VEC_BLOCK_T
-            hashes[(hash_blocks, 1, 1)](
-                binding.compressed,
-                binding.query_start_loc,
-                binding.request_slots,
-                binding.committed_history,
-                binding.num_tokens,
-                binding.request_ids,
-                self.multipliers,
-                self.primes,
-                self.offsets,
-                binding.hash_ids,
-                prepared,
-            )
+            with torch.cuda.device(self.caps.device):
+                compress[(prepared, 1, 1)](
+                    binding.token_ids,
+                    binding.token_mask,
+                    self.token_map,
+                    binding.num_tokens,
+                    binding.compressed,
+                    self.caps.vocab_size,
+                )
+                requests[(prepared, 1, 1)](
+                    binding.query_start_loc,
+                    binding.num_seqs,
+                    binding.num_tokens,
+                    binding.request_ids,
+                    self.caps.max_tokens,
+                    self.caps.max_seqs,
+                )
+                hash_blocks = (prepared + _HASH_VEC_BLOCK_T - 1) // _HASH_VEC_BLOCK_T
+                hashes[(hash_blocks, 1, 1)](
+                    binding.compressed,
+                    binding.query_start_loc,
+                    binding.request_slots,
+                    binding.committed_history,
+                    binding.num_tokens,
+                    binding.request_ids,
+                    self.multipliers,
+                    self.primes,
+                    self.offsets,
+                    binding.hash_ids,
+                    prepared,
+                    self.caps.max_requests,
+                )
         return binding.hash_ids
 
     def run_lookup(self, binding, prepared, *, clear_tail):
         if self.operation != "lookup":
             raise ValueError("hash plan cannot run Engram lookup")
-        if prepared:
-            self.programs[0][(prepared, 24, 1)](
-                binding.weight,
-                binding.scale_bytes,
-                binding.hash_ids,
-                binding.num_tokens,
-                binding.out,
-                prepared,
-            )
-        if clear_tail and prepared < self.caps.max_tokens:
-            binding.out[prepared:].zero_()
+        prepared = operator.index(prepared)
+        if not 0 <= prepared <= self.caps.max_tokens:
+            raise ValueError("token count exceeds capacity")
+        with torch.cuda.device(self.caps.device):
+            if prepared:
+                self.programs[0][(prepared, 24, 1)](
+                    binding.weight,
+                    binding.scale_bytes,
+                    binding.hash_ids,
+                    binding.num_tokens,
+                    binding.out,
+                    prepared,
+                )
+            if clear_tail and prepared < self.caps.max_tokens:
+                binding.out[prepared:].zero_()
         return binding.out
 
 
@@ -170,6 +181,210 @@ class LookupBinding:
 
 def _need(n, x, shape, dtype, device):
     _require_tensor(n, x, shape=shape, dtype=dtype, device=device)
+
+
+def _lookup_operand_shapes(p: _State):
+    if p.compact_rows:
+        weight_shape = (p.caps.max_tokens * 24, 256)
+        scale_shape = (
+            p.scale_shape if p.resident_scales else (p.caps.max_tokens * 24, 8)
+        )
+        return weight_shape, scale_shape
+    return p.weight_shape, p.scale_shape
+
+
+def _validate_hash_op_operands(
+    p: _State,
+    *,
+    ids,
+    token_mask,
+    starts,
+    slots,
+    history,
+    num_seqs,
+    num_tokens,
+    hashes,
+    compressed,
+    request_ids,
+    prepared_tokens,
+):
+    if p.operation != "hash":
+        raise ValueError("lookup plan cannot run Engram hash")
+    prepared = operator.index(prepared_tokens)
+    if not 0 <= prepared <= p.caps.max_tokens:
+        raise ValueError("token count exceeds capacity")
+    c = p.caps
+    tensors = (
+        ("token_ids", ids, (c.max_tokens,), torch.int64),
+        ("token_mask", token_mask, (c.max_tokens,), torch.bool),
+        ("query_start_loc", starts, (c.max_seqs + 1,), torch.int32),
+        ("request_slots", slots, (c.max_seqs,), torch.int32),
+        ("committed_history", history, (c.max_requests, 3), torch.int64),
+        ("num_seqs", num_seqs, (1,), torch.int32),
+        ("num_tokens", num_tokens, (1,), torch.int32),
+        ("hash_ids", hashes, (c.max_tokens, 24), torch.int64),
+        ("compressed", compressed, (c.max_tokens,), torch.int64),
+        ("request_ids", request_ids, (c.max_tokens,), torch.int32),
+    )
+    for n, x, shape, dtype in tensors:
+        _need(n, x, shape, dtype, c.device)
+    _require_mutation_alias_contract(
+        mutable=(
+            ("hash_ids", hashes),
+            ("compressed", compressed),
+            ("request_ids", request_ids),
+        ),
+        read_only=(
+            ("token_ids", ids),
+            ("token_mask", token_mask),
+            ("query_start_loc", starts),
+            ("request_slots", slots),
+            ("committed_history", history),
+            ("num_seqs", num_seqs),
+            ("num_tokens", num_tokens),
+            ("token_map", p.token_map),
+            ("multipliers", p.multipliers),
+            ("primes", p.primes),
+            ("offsets", p.offsets),
+        ),
+    )
+
+
+def _validate_lookup_op_operands(
+    p: _State,
+    *,
+    weight,
+    scale_bytes,
+    hashes,
+    num_tokens,
+    out,
+    prepared_tokens,
+):
+    if p.operation != "lookup":
+        raise ValueError("hash plan cannot run Engram lookup")
+    prepared = operator.index(prepared_tokens)
+    if not 0 <= prepared <= p.caps.max_tokens:
+        raise ValueError("token count exceeds capacity")
+    if scale_bytes.dtype not in (torch.uint8, torch.float8_e8m0fnu):
+        raise TypeError("scales must be E8M0 bytes or float8_e8m0fnu")
+    scale = scale_bytes.view(torch.uint8)
+    weight_shape, scale_shape = _lookup_operand_shapes(p)
+    c = p.caps
+    _need("weight", weight, weight_shape, torch.float8_e4m3fn, c.device)
+    _need("scales", scale, scale_shape, torch.uint8, c.device)
+    _need("hash_ids", hashes, (c.max_tokens, 24), torch.int64, c.device)
+    _need("num_tokens", num_tokens, (1,), torch.int32, c.device)
+    _need("out", out, (c.max_tokens, 6144), torch.bfloat16, c.device)
+    _require_mutation_alias_contract(
+        mutable=(("out", out),),
+        read_only=(
+            ("weight", weight),
+            ("scales", scale),
+            ("hash_ids", hashes),
+            ("num_tokens", num_tokens),
+        ),
+    )
+    return scale
+
+
+def _validate_fake_tensor(name, tensor, *, shape, dtype, device):
+    if tuple(tensor.shape) != shape:
+        raise ValueError(f"{name} must have shape {shape}, got {tuple(tensor.shape)}")
+    if tensor.dtype != dtype:
+        raise TypeError(f"{name} must have dtype {dtype}, got {tensor.dtype}")
+    if tensor.device != device:
+        raise ValueError(f"{name} must be on {device}, got {tensor.device}")
+    if not tensor.is_contiguous():
+        raise ValueError(f"{name} must be contiguous")
+
+
+def _validate_hash_fake_operands(
+    *,
+    ids,
+    token_mask,
+    starts,
+    slots,
+    history,
+    num_seqs,
+    num_tokens,
+    hashes,
+    compressed,
+    request_ids,
+    prepared_tokens,
+):
+    device = ids.device
+    if device.type not in ("cuda", "meta"):
+        raise ValueError("Engram operands must share a CUDA or Meta device")
+    if ids.ndim != 1 or starts.ndim != 1 or history.ndim != 2:
+        raise ValueError("invalid Engram hash operand ranks")
+    max_tokens = ids.shape[0]
+    max_seqs = starts.shape[0] - 1
+    max_requests = history.shape[0]
+    if max_tokens <= 0 or max_seqs <= 0 or max_requests <= 0 or history.shape[1] != 3:
+        raise ValueError("invalid Engram hash operand shapes")
+    if prepared_tokens < 0 or prepared_tokens > max_tokens:
+        raise ValueError("token count exceeds capacity")
+    for name, tensor, shape, dtype in (
+        ("token_ids", ids, (max_tokens,), torch.int64),
+        ("token_mask", token_mask, (max_tokens,), torch.bool),
+        ("query_start_loc", starts, (max_seqs + 1,), torch.int32),
+        ("request_slots", slots, (max_seqs,), torch.int32),
+        ("committed_history", history, (max_requests, 3), torch.int64),
+        ("num_seqs", num_seqs, (1,), torch.int32),
+        ("num_tokens", num_tokens, (1,), torch.int32),
+        ("hash_ids", hashes, (max_tokens, 24), torch.int64),
+        ("compressed", compressed, (max_tokens,), torch.int64),
+        ("request_ids", request_ids, (max_tokens,), torch.int32),
+    ):
+        _validate_fake_tensor(name, tensor, shape=shape, dtype=dtype, device=device)
+
+
+def _validate_lookup_fake_operands(
+    *,
+    weight,
+    scale_bytes,
+    hashes,
+    num_tokens,
+    out,
+    prepared_tokens,
+):
+    device = weight.device
+    if device.type not in ("cuda", "meta"):
+        raise ValueError("Engram operands must share a CUDA or Meta device")
+    if weight.ndim != 2 or scale_bytes.ndim != 2 or hashes.ndim != 2:
+        raise ValueError("invalid Engram lookup operand ranks")
+    if weight.shape[1] != 256 or scale_bytes.shape[1] != 8:
+        raise ValueError("invalid Engram lookup weight or scale row width")
+    max_tokens = hashes.shape[0]
+    if max_tokens <= 0 or weight.shape[0] <= 0 or scale_bytes.shape[0] <= 0:
+        raise ValueError("invalid Engram lookup capacities")
+    if prepared_tokens < 0 or prepared_tokens > max_tokens:
+        raise ValueError("token count exceeds capacity")
+    if scale_bytes.dtype not in (torch.uint8, torch.float8_e8m0fnu):
+        raise TypeError("scales must be E8M0 bytes or float8_e8m0fnu")
+    _validate_fake_tensor(
+        "weight",
+        weight,
+        shape=tuple(weight.shape),
+        dtype=torch.float8_e4m3fn,
+        device=device,
+    )
+    _validate_fake_tensor(
+        "scales",
+        scale_bytes,
+        shape=tuple(scale_bytes.shape),
+        dtype=scale_bytes.dtype,
+        device=device,
+    )
+    _validate_fake_tensor(
+        "hash_ids", hashes, shape=(max_tokens, 24), dtype=torch.int64, device=device
+    )
+    _validate_fake_tensor(
+        "num_tokens", num_tokens, shape=(1,), dtype=torch.int32, device=device
+    )
+    _validate_fake_tensor(
+        "out", out, shape=(max_tokens, 6144), dtype=torch.bfloat16, device=device
+    )
 
 
 def _bind_state(
@@ -266,15 +481,12 @@ def _bind_lookup_state(
             raise ValueError("disk layouts differ from preparation")
         disk_table.require_complete()
         weight, scales = disk_table.weight, disk_table.scale_bytes
-        weight_shape, scale_shape = (c.max_tokens * 24, 256), (c.max_tokens * 24, 8)
-        if disk_table.resident_scales:
-            scale_shape = p.scale_shape
     else:
         if p.compact_rows:
             raise ValueError("compact lookup requires a disk table")
         if weight is None or scales is None:
             raise ValueError("resident lookup requires weight and scales")
-        weight_shape, scale_shape = p.weight_shape, p.scale_shape
+    weight_shape, scale_shape = _lookup_operand_shapes(p)
     if scales.dtype not in (torch.uint8, torch.float8_e8m0fnu):
         raise TypeError("scales must be E8M0 bytes or float8_e8m0fnu")
     scale = scales.view(torch.uint8)
@@ -395,7 +607,7 @@ def run_lookups(bindings, token_counts, *, clear_tail=True):
         if not 0 <= n <= b.hash_ids.shape[0]:
             raise ValueError("token count exceeds capacity")
     disk = [i for i, b in enumerate(bindings) if b.disk_table is not None]
-    if len(disk) < 2:
+    if len(disk) < 2 or len({id(bindings[i].disk_table) for i in disk}) < len(disk):
         return tuple(
             run_lookup(b, n, clear_tail=clear_tail) for b, n in zip(bindings, counts)
         )
@@ -409,14 +621,19 @@ def run_lookups(bindings, token_counts, *, clear_tail=True):
         )
     with ExitStack() as stack:
         caches = {}
-        for i in disk:
+        # Acquire distinct table transactions in canonical address order to avoid ABBA deadlocks.
+        for i in sorted(disk, key=lambda idx: id(bindings[idx].disk_table)):
             bindings[i].disk_table._require_open()
             caches[i] = stack.enter_context(bindings[i].disk_table._cache.transaction())
+        for i in disk:
             caches[i]._stage_ids(bindings[i].hash_ids, counts[i] * 24)
-        futures = [
-            _READ_POOL.submit(caches[i]._read_staged, counts[i] * 24) for i in disk[1:]
-        ]
+        futures = []
+        errors = []
         try:
+            for i in disk[1:]:
+                futures.append(
+                    _READ_POOL.submit(caches[i]._read_staged, counts[i] * 24)
+                )
             caches[disk[0]]._read_staged(counts[disk[0]] * 24)
         finally:
             errors = [f.exception() for f in futures]
