@@ -77,6 +77,7 @@ mode, so the mode is server-static and joins the kernel compile identity.
 
 from __future__ import annotations
 
+import math
 from functools import lru_cache
 from threading import RLock
 
@@ -337,7 +338,7 @@ class ConcatAndCacheNvfp4MlaFp8RopeKernel:
         stream: cuda.CUstream,
     ):
         grid_x = (
-            (num_tokens + Int32(3)) // Int32(4)
+            ((num_tokens.to(Int64) + Int64(3)) // Int64(4)).to(Int32)
             if cutlass.const_expr(
                 self.dsv41 and not self.has_rope and not self.per_token_scale
             )
@@ -1363,6 +1364,94 @@ def _concat_and_cache_glm_next_mla_fake(
     return None
 
 
+def _base_aligned(value: torch.Tensor, alignment: int) -> bool:
+    if hasattr(value, "fake_mode") or value.is_meta:
+        return value.storage_offset() * value.element_size() % alignment == 0
+    return value.data_ptr() % alignment == 0
+
+
+def _tensor_byte_span(value: torch.Tensor) -> tuple[int, int] | None:
+    """Return the half-open byte bounds of a view with addressable elements."""
+    if hasattr(value, "fake_mode") or value.is_meta or value.numel() == 0:
+        return None
+    base = value.data_ptr()
+    elem = value.element_size()
+    min_off = max_off = 0
+    for size, stride in zip(value.shape, value.stride(), strict=True):
+        if size > 1:
+            delta = (size - 1) * stride
+            if delta < 0:
+                min_off += delta
+            else:
+                max_off += delta
+    return base + min_off * elem, base + (max_off + 1) * elem
+
+
+def _cache_operand_disjoint(
+    cache_span: tuple[int, int],
+    operand: torch.Tensor,
+    *,
+    page_stride: int,
+    written_page_bytes: int,
+) -> bool:
+    operand_span = _tensor_byte_span(operand)
+    if operand_span is None:
+        return True
+    c_start, c_end = cache_span
+    o_start, o_end = operand_span
+    if o_end <= c_start or c_end <= o_start:
+        return True
+    if not 0 < written_page_bytes < page_stride:
+        return False
+
+    if o_start >= c_start:
+        rel_start = o_start - c_start
+        rel_last = o_end - 1 - c_start
+        if (
+            rel_start // page_stride == rel_last // page_stride
+            and rel_start % page_stride >= written_page_bytes
+        ):
+            return True
+
+    if (
+        operand.ndim in (2, 3)
+        and operand.stride(-1) == 1
+        and (operand.ndim == 2 or operand.stride(1) == operand.shape[2])
+        and operand.stride(0) != 0
+    ):
+        # All row starts have the same offset from page starts modulo the
+        # pitch gcd. A row must fit between the payload and the next period.
+        elem = operand.element_size()
+        row_bytes = math.prod(operand.shape[1:]) * elem
+        pitch = abs(int(operand.stride(0)) * elem)
+        period = math.gcd(page_stride, pitch)
+        offset = (operand.data_ptr() - c_start) % period
+        return written_page_bytes <= offset <= period - row_bytes
+    return False
+
+
+def _validate_cache_operand_disjointness(
+    cache: torch.Tensor,
+    *operands: torch.Tensor,
+    page_stride: int = 0,
+    written_page_bytes: int = 0,
+    label: str = "kv_cache",
+) -> None:
+    cache_span = _tensor_byte_span(cache)
+    if cache_span is None:
+        return
+    for operand in operands:
+        if not _cache_operand_disjoint(
+            cache_span,
+            operand,
+            page_stride=page_stride,
+            written_page_bytes=written_page_bytes,
+        ):
+            raise ValueError(
+                f"{label} destination must not overlap its read-only operands"
+            )
+
+
 def _validate_glm_next_mla_cache_writer_args(
     kv_c: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -1410,7 +1499,7 @@ def _validate_glm_next_mla_cache_writer_args(
         )
     if kv_c.stride(1) != 1:
         raise ValueError("kv_c rows must be innermost-contiguous")
-    if kv_c.stride(0) % 2 != 0 or kv_c.data_ptr() % 4 != 0:
+    if kv_c.stride(0) % 2 != 0 or not _base_aligned(kv_c, 4):
         raise ValueError("kv_c rows must be 4-byte aligned (even row stride)")
     if kv_cache.stride(2) != 1 or kv_cache.stride(1) != record_bytes:
         raise ValueError("kv_cache must have packed semantic records")
@@ -1421,7 +1510,7 @@ def _validate_glm_next_mla_cache_writer_args(
             "kv_cache page stride must cover every semantic record in the page"
         )
     if (
-        kv_cache.data_ptr() % 16 != 0
+        not _base_aligned(kv_cache, 16)
         or page_stride % 16 != 0
         or kv_cache.stride(1) % 16 != 0
     ):
@@ -1429,8 +1518,15 @@ def _validate_glm_next_mla_cache_writer_args(
     slot_capacity = num_pages * page_size
     if num_tokens >= 2**31:
         raise ValueError("slot_mapping token count must fit in int32 launch geometry")
-    if slot_capacity >= 2**63:
-        raise ValueError("kv_cache slot capacity must fit in int64")
+    if slot_capacity >= 2**63 or num_pages * page_stride >= 2**63:
+        raise ValueError("kv_cache slot capacity and byte offsets must fit in int64")
+    _validate_cache_operand_disjointness(
+        kv_cache,
+        kv_c[:num_tokens],
+        slot_mapping,
+        page_stride=page_stride,
+        written_page_bytes=semantic_page_bytes,
+    )
     if not (kv_c.is_cuda and kv_cache.is_cuda and slot_mapping.is_cuda):
         raise ValueError("all tensors must be on CUDA")
     if len({kv_c.device, kv_cache.device, slot_mapping.device}) != 1:
@@ -1706,11 +1802,11 @@ def _validate_glm_nsa_mla_cache_writer_args(
         )
     if kv_c.stride(1) != 1:
         raise ValueError("kv_c rows must be innermost-contiguous")
-    if kv_c.stride(0) % 2 != 0 or kv_c.data_ptr() % 4 != 0:
+    if kv_c.stride(0) % 2 != 0 or not _base_aligned(kv_c, 4):
         raise ValueError("kv_c rows must be 4-byte aligned (even row stride)")
     if k_pe.stride(1) != 1:
         raise ValueError("k_pe rows must be innermost-contiguous")
-    if k_pe.stride(0) % 2 != 0 or k_pe.data_ptr() % 4 != 0:
+    if k_pe.stride(0) % 2 != 0 or not _base_aligned(k_pe, 4):
         raise ValueError("k_pe rows must be 4-byte aligned (even row stride)")
     if kv_cache.stride(2) != 1 or kv_cache.stride(1) != _GLM_NSA_RECORD_BYTES:
         raise ValueError("kv_cache must have packed semantic records")
@@ -1721,7 +1817,7 @@ def _validate_glm_nsa_mla_cache_writer_args(
             "kv_cache page stride must cover every semantic record in the page"
         )
     if (
-        kv_cache.data_ptr() % 16 != 0
+        not _base_aligned(kv_cache, 16)
         or page_stride % 16 != 0
         or kv_cache.stride(1) % 16 != 0
     ):
@@ -1731,6 +1827,14 @@ def _validate_glm_nsa_mla_cache_writer_args(
         raise ValueError("slot_mapping token count must fit in int32 launch geometry")
     if slot_capacity >= 2**63 or num_pages * page_stride >= 2**63:
         raise ValueError("kv_cache slot capacity and byte offsets must fit in int64")
+    _validate_cache_operand_disjointness(
+        kv_cache,
+        kv_c[:num_tokens],
+        k_pe[:num_tokens],
+        slot_mapping,
+        page_stride=page_stride,
+        written_page_bytes=semantic_page_bytes,
+    )
     if not (
         kv_c.is_cuda and k_pe.is_cuda and kv_cache.is_cuda and slot_mapping.is_cuda
     ):
@@ -2062,19 +2166,34 @@ def concat_and_cache_nvfp4_mla_fp8_rope(
         raise ValueError(
             "kv_c/k_pe rows and kv_cache records must be innermost-contiguous"
         )
-    if kv_c.stride(0) % 2 != 0 or kv_c.data_ptr() % 4 != 0:
+    if kv_c.stride(0) % 2 != 0 or not _base_aligned(kv_c, 4):
         # The group loads are 32-bit (element pairs), same as the CUDA writer.
         raise ValueError("kv_c rows must be 4-byte aligned (even row stride)")
-    if k_pe.stride(0) % 2 != 0 or k_pe.data_ptr() % 4 != 0:
+    if k_pe.stride(0) % 2 != 0 or not _base_aligned(k_pe, 4):
         raise ValueError("k_pe rows must be 4-byte aligned (even row stride)")
-    if (
-        kv_cache.data_ptr() % 16 != 0
-        or kv_cache.stride(0) % 16 != 0
-        or kv_cache.stride(1) % 16 != 0
-    ):
+    num_pages = int(kv_cache.shape[0])
+    page_size = int(kv_cache.shape[1])
+    page_stride = int(kv_cache.stride(0))
+    record_stride = int(kv_cache.stride(1))
+    if not _base_aligned(kv_cache, 16) or page_stride % 16 or record_stride % 16:
         raise ValueError("kv_cache records must be 16-byte aligned")
-    if int(kv_cache.shape[0]) * int(kv_cache.shape[1]) >= 2**63:
-        raise ValueError("kv_cache slot capacity must fit in int64")
+    if record_stride < _RECORD_BYTES:
+        raise ValueError("kv_cache record stride must cover the entire record")
+    written_page_bytes = (page_size - 1) * record_stride + _RECORD_BYTES
+    if page_stride < written_page_bytes:
+        raise ValueError("kv_cache page stride must cover every record in the page")
+    if num_tokens >= 2**31:
+        raise ValueError("slot_mapping token count must fit in int32 launch geometry")
+    if num_pages * page_size >= 2**63 or num_pages * page_stride >= 2**63:
+        raise ValueError("kv_cache slot capacity and byte offsets must fit in int64")
+    _validate_cache_operand_disjointness(
+        kv_cache,
+        kv_c[:num_tokens],
+        k_pe[:num_tokens],
+        slot_mapping,
+        page_stride=page_stride,
+        written_page_bytes=written_page_bytes,
+    )
     if not (
         kv_c.is_cuda and k_pe.is_cuda and kv_cache.is_cuda and slot_mapping.is_cuda
     ):
@@ -2155,13 +2274,13 @@ def _validate_compressed_cache_writer(
     rows = int(slot_mapping.shape[0])
     if int(kv.shape[0]) < rows:
         raise ValueError("kv must cover every slot_mapping row")
-    if kv.stride(1) != 1 or kv.stride(0) % 2 or kv.data_ptr() % 4:
+    if kv.stride(1) != 1 or kv.stride(0) % 2 or not _base_aligned(kv, 4):
         raise ValueError("kv rows must be contiguous and 4-byte aligned")
     if (
         cache.stride(1) != 1
         or cache.stride(0) < int(cache.shape[1])
         or cache.stride(0) % 16
-        or cache.data_ptr() % 16
+        or not _base_aligned(cache, 16)
     ):
         raise ValueError(
             "cache requires contiguous byte rows and 16-byte aligned pages"
@@ -2175,6 +2294,13 @@ def _validate_compressed_cache_writer(
         or int(cache.shape[0]) * int(cache.stride(0)) >= 2**63
     ):
         raise ValueError("cache capacity and byte offsets must fit in int64")
+    _validate_cache_operand_disjointness(
+        cache,
+        kv[:rows],
+        slot_mapping,
+        page_stride=int(cache.stride(0)),
+        written_page_bytes=payload_bytes,
+    )
     if not (kv.is_cuda and cache.is_cuda and slot_mapping.is_cuda):
         raise ValueError("all tensors must be on CUDA")
     if len({kv.device, cache.device, slot_mapping.device}) != 1:
@@ -2255,21 +2381,6 @@ def _compressed_cache_writer_launch(
     return kernel, args, spec
 
 
-def _tensor_byte_span(value):
-    start = value.data_ptr()
-    end = (
-        start
-        + (
-            sum(
-                (size - 1) * stride for size, stride in zip(value.shape, value.stride())
-            )
-            + 1
-        )
-        * value.element_size()
-    )
-    return start, end
-
-
 def _validate_cache_snapshot(
     history, history_rows, kv, cache, slots, *, snapshot_tokens, max_requests
 ):
@@ -2285,7 +2396,7 @@ def _validate_cache_snapshot(
         or history.stride(1) != 1
         or history.stride(0) < history.shape[1]
         or history.stride(0) % 16
-        or history.data_ptr() % 16
+        or not _base_aligned(history, 16)
     ):
         raise ValueError(
             "history requires aligned byte rows covering the snapshot prefix"
@@ -2304,13 +2415,15 @@ def _validate_cache_snapshot(
         raise ValueError("snapshot operands must share the cache device")
     if history.shape[0] * history.stride(0) >= 2**63:
         raise ValueError("history byte offsets must fit in int64")
-    cache_first, cache_last = _tensor_byte_span(cache)
-    for value in (history, history_rows, kv, slots):
-        first, last = _tensor_byte_span(value)
-        if first < cache_last and cache_first < last:
-            raise ValueError(
-                "snapshot destination must not overlap its read-only operands"
-            )
+    # Snapshots reserve the entire destination span, including page padding.
+    _validate_cache_operand_disjointness(
+        cache,
+        history,
+        history_rows,
+        kv[: int(slots.shape[0])],
+        slots,
+        label="snapshot",
+    )
 
 
 @lru_cache(maxsize=None)
