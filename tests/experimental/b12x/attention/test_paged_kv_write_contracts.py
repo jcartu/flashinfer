@@ -825,12 +825,13 @@ def test_fake_ops_validate_unprepared_plans_meta_symint_and_autograd_on_cpu():
         )
         empty_val = base_bf16.new_empty((t_maybe_empty, 2, 32), device="cuda:0")
         zero_slots = base_i64.new_empty((0,), device="cuda:0")
+        good_k_conc = base_bf16.new_empty((2, 16, 2, 32), device="cuda:0")
         good_v_conc = base_bf16.new_empty((2, 16, 2, 32), device="cuda:0")
         paged_kv_write.run(
             plan_bf16,
             key=empty_key,
             value=empty_val,
-            k_cache=good_v_conc,
+            k_cache=good_k_conc,
             v_cache=good_v_conc,
             slot_mapping=zero_slots,
         )
@@ -928,7 +929,7 @@ def test_fake_ops_validate_unprepared_plans_meta_symint_and_autograd_on_cpu():
                 plan_bf16,
                 key=bad_key_sym,
                 value=good_val_4,
-                k_cache=good_v_conc,
+                k_cache=good_k_conc,
                 v_cache=good_v_conc,
                 slot_mapping=slots_4,
             )
@@ -942,7 +943,7 @@ def test_fake_ops_validate_unprepared_plans_meta_symint_and_autograd_on_cpu():
                 plan_bf16,
                 key=bad_key_conc_stride,
                 value=good_val_4,
-                k_cache=good_v_conc,
+                k_cache=good_k_conc,
                 v_cache=good_v_conc,
                 slot_mapping=slots_4,
             )
@@ -1196,3 +1197,25 @@ def test_cuda_aliasing_rejection_autograd_detach_and_size1_strides_on_sm120():
         assert torch.equal(nv_args["v_cache"], exp_vc)
         assert torch.equal(ks_pool, exp_ks_pool)
         assert torch.equal(vs_pool, exp_vs_pool)
+
+        # Compiled calls defer cross-operand pointer overlap to runtime and still reject
+        # aliased destinations on execution without mutating destination canaries.
+        nv_args["k_cache"].fill_(0x66)
+        ks_pool.fill_(0x77)
+        vs_pool.fill_(0x88)
+        with pytest.raises(ValueError, match="overlap"):
+            _compiled_nvfp4(
+                nv_args["key"],
+                nv_args["value"],
+                nv_args["k_cache"],
+                nv_args["k_cache"],
+                nv_args["k_scales"],
+                nv_args["v_scales"],
+                nv_args["slot_mapping"],
+            )
+        torch.cuda.synchronize(device)
+        assert torch.equal(
+            nv_args["k_cache"], torch.full_like(nv_args["k_cache"], 0x66)
+        )
+        assert torch.equal(ks_pool, torch.full_like(ks_pool, 0x77))
+        assert torch.equal(vs_pool, torch.full_like(vs_pool, 0x88))

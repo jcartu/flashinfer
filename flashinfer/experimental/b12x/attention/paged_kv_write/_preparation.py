@@ -17,10 +17,12 @@ from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.device import current_cuda_stream
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
-from ..paged_decode._kv_write import compile_paged_kv_write, kv_write_operands
+from ..paged_decode._kv_write import (
+    _NVFP4_KV_FORMATS,
+    compile_paged_kv_write,
+    kv_write_operands,
+)
 from ._tuning import PagedKVWriteQuery, TUNING
-
-_NVFP4_KV_DTYPES = ("nvfp4_4o6k", "nvfp4_4o6kv")
 
 
 def _is_symbolic_int(value) -> bool:
@@ -91,23 +93,39 @@ def _bounded_sum_hits_interval(
         suf_max[idx] = suf_max[idx + 1] + high * stride
         suf_gcd[idx] = math.gcd(suf_gcd[idx + 1], stride)
 
+    failed: set[tuple[int, int]] = set()
+
     def _search(idx: int, cur: int) -> bool:
+        state = (idx, cur)
+        if state in failed:
+            return False
         rem_lo = lo - cur
         rem_hi = hi - cur
         if suf_max[idx] < rem_lo or suf_min[idx] > rem_hi:
+            failed.add(state)
             return False
         g = suf_gcd[idx]
         if g == 0:
-            return rem_lo <= 0 <= rem_hi
+            if rem_lo <= 0 <= rem_hi:
+                return True
+            failed.add(state)
+            return False
         if _ceil_div(rem_lo, g) > rem_hi // g:
+            failed.add(state)
             return False
         stride, low, high = ordered[idx]
         if idx == count - 1:
             if stride == 0:
-                return rem_lo <= 0 <= rem_hi
+                if rem_lo <= 0 <= rem_hi:
+                    return True
+                failed.add(state)
+                return False
             c_lo = max(low, _ceil_div(rem_lo, stride))
             c_hi = min(high, rem_hi // stride)
-            return c_lo <= c_hi
+            if c_lo <= c_hi:
+                return True
+            failed.add(state)
+            return False
         next_min = suf_min[idx + 1]
         next_max = suf_max[idx + 1]
         c_lo = max(low, _ceil_div(rem_lo - next_max, stride))
@@ -115,6 +133,7 @@ def _bounded_sum_hits_interval(
         for coeff in range(c_lo, c_hi + 1):
             if _search(idx + 1, cur + coeff * stride):
                 return True
+        failed.add(state)
         return False
 
     return _search(0, offset)
@@ -173,7 +192,7 @@ def _layouts_overlap(left: _ByteLayout, right: _ByteLayout) -> bool:
         return False
     if left.end <= right.base or right.end <= left.base:
         return False
-    if not left.dims and not right.dims:
+    if left.base == right.base or (not left.dims and not right.dims):
         return True
     merged: dict[int, list[int]] = {}
     for size, step in left.dims:
@@ -485,7 +504,7 @@ def validate_static_operands(
     )
     q = query
     fp8 = q.kv_dtype == "float8_e4m3fn"
-    nvfp4 = q.kv_dtype in _NVFP4_KV_DTYPES
+    nvfp4 = q.kv_dtype in _NVFP4_KV_FORMATS
     effective_dummy = fallback_dummy_scale if dummy_scale is None else dummy_scale
 
     _check_autograd_contract(
@@ -708,7 +727,7 @@ class PreparedPagedKVWrite:
         dummy_scale=None,
     ):
         q = self.query
-        nvfp4 = q.kv_dtype in _NVFP4_KV_DTYPES
+        nvfp4 = q.kv_dtype in _NVFP4_KV_FORMATS
         tensors, ops = validate_static_operands(
             q,
             self.device,
