@@ -6,12 +6,15 @@ from unittest.mock import Mock
 import pytest
 import torch
 from cutlass import Int32
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from b12x.preparation import PreparationSession, PreparedCall
 from b12x.attention.compressed_sparse_mla import cache_writer
 from b12x.attention import compressed_sparse_mla
+from b12x.attention._shared.mla import kv_cache as writer
 from b12x.attention._shared.mla.compressed_reference import (
     _decode_deepseek_v41_records,
+    pack_compressed_sparse_mla_kv_cache_reference,
     pack_deepseek_v41_cache_reference,
 )
 from b12x.attention._shared.mla.kernel import (
@@ -155,6 +158,141 @@ def test_writer_rejects_invalid_dtype_shape_device_and_layout(
         concat_and_cache_nvfp4_mla_fp8_rope(*_invalid_writer_args(case))
 
 
+_paged_writers = pytest.mark.parametrize(
+    ("op", "record_bytes", "has_rope"),
+    [
+        (torch.ops.b12x.concat_and_cache_nvfp4_mla_fp8_rope, _RECORD_BYTES, True),
+        (torch.ops.b12x.concat_and_cache_glm_nsa_mla, 656, True),
+        (torch.ops.b12x.concat_and_cache_glm_next_mla, 528, False),
+        (torch.ops.b12x.concat_and_cache_glm_next_nvfp4_mla, 304, False),
+        (concat_and_cache_nvfp4_mla_fp8_rope, _RECORD_BYTES, True),
+        (writer.concat_and_cache_glm_nsa_mla, 656, True),
+    ],
+)
+
+
+@_paged_writers
+@pytest.mark.parametrize("on_cuda", [False, True], ids=["cpu", "sm120"])
+@torch.inference_mode()
+def test_registered_writers_check_strides_and_aliases_before_launch(
+    op, record_bytes, has_rope, on_cuda, monkeypatch
+) -> None:
+    device = require_sm120() if on_cuda else torch.device("cpu")
+    launch = Mock(side_effect=AssertionError("invalid cache reached launch"))
+    for name in (
+        "_concat_and_cache_nvfp4_mla_fp8_rope_flat_launch",
+        "_concat_and_cache_glm_nsa_mla_flat_launch",
+        "_concat_and_cache_glm_next_mla_flat_launch",
+    ):
+        monkeypatch.setattr(writer, name, launch)
+    kv_c = torch.ones((2, _V_HEAD_DIM), dtype=torch.bfloat16, device=device)
+    sources = (kv_c, kv_c[:, :64]) if has_rope else (kv_c,)
+    slots = torch.tensor([1, _PAGE_SIZE], dtype=torch.int64, device=device)
+    backing = torch.full(
+        (_PAGE_SIZE + 1, 1, record_bytes), _SENTINEL, dtype=torch.uint8, device=device
+    )
+    # Slots 1 and 64 would address the same record.
+    overlapping = backing.as_strided(
+        (2, _PAGE_SIZE, record_bytes), (record_bytes, record_bytes, 1)
+    )
+    with pytest.raises(ValueError, match="page stride"):
+        op(*sources, overlapping, slots)
+    assert (backing == _SENTINEL).all()
+
+    one_page = backing[:_PAGE_SIZE].transpose(0, 1)
+    one_record = backing.as_strided(backing.shape, (record_bytes, 1, 1))
+    for cache in (one_page, one_record):
+        if not on_cuda:
+            with pytest.raises(ValueError, match="all tensors must be on CUDA"):
+                op(*sources, cache, slots[:1])
+        with pytest.raises(ValueError, match="must not overlap"):
+            op(*sources, cache, cache[-1, -1, -8:].view(torch.int64))
+        assert (backing == _SENTINEL).all()
+    launch.assert_not_called()
+
+
+@_paged_writers
+@pytest.mark.parametrize("device", ["meta", "cuda"])
+def test_writer_validates_metadata_without_storage(op, record_bytes, has_rope, device):
+    with FakeTensorMode() if device == "cuda" else torch.device("meta"):
+        kv_c = torch.empty((2, _V_HEAD_DIM), dtype=torch.bfloat16, device=device)
+        k_pe = torch.empty((2, 64), dtype=torch.bfloat16, device=device)
+        sources = (kv_c, k_pe) if has_rope else (kv_c,)
+        slots = torch.empty(2, dtype=torch.int64, device=device)
+        cache = torch.empty(
+            (1, _PAGE_SIZE, record_bytes), dtype=torch.uint8, device=device
+        )
+        op(*sources, cache, slots)
+        with pytest.raises(ValueError, match="page stride"):
+            op(*sources, cache.expand(2, -1, -1), slots)
+
+
+@_paged_writers
+def test_writer_exports_with_dynamic_symint_shapes(op, record_bytes, has_rope):
+    if has_rope:
+
+        class _Module(torch.nn.Module):
+            def forward(self, kv_c, k_pe, cache, slots):
+                op(kv_c, k_pe, cache, slots)
+                return cache
+    else:
+
+        class _Module(torch.nn.Module):
+            def forward(self, kv_c, cache, slots):
+                op(kv_c, cache, slots)
+                return cache
+
+    kv_c = torch.empty((4, _V_HEAD_DIM), dtype=torch.bfloat16)
+    k_pe = torch.empty((4, 64), dtype=torch.bfloat16)
+    cache = torch.empty((2, _PAGE_SIZE, record_bytes), dtype=torch.uint8)
+    slots = torch.empty(4, dtype=torch.int64)
+    args = (kv_c, k_pe, cache, slots) if has_rope else (kv_c, cache, slots)
+
+    n_bounded = torch.export.Dim("n", min=2, max=4096)
+    p_dyn = torch.export.Dim("p", min=1, max=128)
+    dyn_bounded = (
+        ({0: n_bounded}, {0: n_bounded}, {0: p_dyn}, {0: n_bounded})
+        if has_rope
+        else ({0: n_bounded}, {0: p_dyn}, {0: n_bounded})
+    )
+    exported = torch.export.export(_Module(), args, dynamic_shapes=dyn_bounded)
+    assert exported.graph is not None
+
+    n_unbounded = torch.export.Dim("n_unbounded")
+    dyn_unbounded = (
+        ({0: n_unbounded}, {0: n_unbounded}, None, {0: n_unbounded})
+        if has_rope
+        else ({0: n_unbounded}, None, {0: n_unbounded})
+    )
+    exported_unbounded = torch.export.export(
+        _Module(), args, dynamic_shapes=dyn_unbounded
+    )
+    assert exported_unbounded.graph is not None
+
+
+@pytest.mark.parametrize(
+    ("op", "fmt", "required", "wrong"),
+    [
+        (torch.ops.b12x.concat_and_cache_glm_next_mla, "FP8", 528, 304),
+        (torch.ops.b12x.concat_and_cache_glm_next_nvfp4_mla, "NVFP4", 304, 528),
+    ],
+)
+@pytest.mark.parametrize("on_cuda", [False, True], ids=["cpu", "sm120"])
+@torch.inference_mode()
+def test_registered_glm_next_writer_requires_its_record_format(
+    op, fmt, required, wrong, on_cuda
+):
+    device = require_sm120() if on_cuda else torch.device("cpu")
+    kv_c = torch.ones((1, _V_HEAD_DIM), dtype=torch.bfloat16, device=device)
+    backing = torch.full((1, 1, 528), _SENTINEL, dtype=torch.uint8, device=device)
+    with pytest.raises(
+        ValueError,
+        match=f"GLM_NEXT {fmt} writer requires {required}-byte records, got {wrong}",
+    ):
+        op(kv_c, backing[..., :wrong], torch.arange(1, device=device))
+    assert (backing == _SENTINEL).all()
+
+
 @pytest.mark.parametrize(
     ("axis", "stride"),
     [(1, 16), (1, -16), (0, _PAGE_SIZE * _RECORD_BYTES - 16), (0, -16)],
@@ -283,6 +421,75 @@ def test_compressed_writer_accepts_only_rows_confined_to_page_tails() -> None:
     with pytest.raises(ValueError, match="must not overlap"):
         _validate_compressed_cache_writer(
             shifted, cache, slots, _PAGE_SIZE, "swa", "deepseek_v41"
+        )
+
+
+@torch.inference_mode()
+def test_v4_writer_preserves_slot_immediately_after_footer() -> None:
+    device = require_sm120()
+    cache = torch.full((1, 1152), _SENTINEL, dtype=torch.uint8, device=device)
+    kv = torch.ones((1, _V_HEAD_DIM), dtype=torch.bfloat16, device=device)
+    footer = cache[0, 576:584].view(torch.int64)
+    tail = cache[0, 584:592].view(torch.int64)
+    tail.zero_()
+    plan = compressed_sparse_mla.plan_cache_writer(
+        compressed_sparse_mla.CacheWriterQuery(
+            max_rows=1,
+            page_size=1,
+            cache_kind="indexed",
+            cache_format="deepseek_v4",
+            slot_dtype="int64",
+        ),
+        device=kv.device,
+    )
+    with PreparationSession(
+        device=device, autotune=False, compile_workers=1
+    ) as session:
+        session.prepare(
+            (
+                plan.request(
+                    name="v4-tail",
+                    prepare_call=lambda state: PreparedCall(
+                        run=lambda: state.run(kv, cache, tail)
+                    ),
+                ),
+            )
+        )
+        session.freeze()
+        cache[:, :584].fill_(_SENTINEL)
+        expected = cache.clone()
+        with pytest.raises(ValueError, match="must not overlap"):
+            compressed_sparse_mla.write_cache(kv, cache, footer, plan=plan)
+        assert torch.equal(cache, expected)
+        expected[:, :584] = pack_compressed_sparse_mla_kv_cache_reference(
+            kv[:, :448], kv[:, 448:], page_size=1
+        )[:, :584]
+        compressed_sparse_mla.write_cache(kv, cache, tail, plan=plan)
+        assert torch.equal(cache, expected)
+
+
+@pytest.mark.parametrize("page_size", [1, 2])
+def test_v4_writer_allows_slots_after_the_last_footer_only(page_size: int) -> None:
+    page_bytes = compressed_sparse_mla.page_nbytes(
+        page_size, cache_kind="indexed", cache_format="deepseek_v4"
+    )
+    cache = torch.empty((2, page_bytes), dtype=torch.uint8)
+    kv = torch.empty((1, _V_HEAD_DIM), dtype=torch.bfloat16)
+    end = page_size * (576 + 8)
+    footer = cache[0, end - 8 : end].view(torch.int64)
+    tail = cache[0, end : end + 8].view(torch.int64)
+    for dst in (cache, cache.as_strided((1, page_bytes), (1, 1))):
+        with pytest.raises(ValueError, match="all tensors must be on CUDA"):
+            _validate_compressed_cache_writer(
+                kv, dst, tail, page_size, "indexed", "deepseek_v4"
+            )
+        with pytest.raises(ValueError, match="must not overlap"):
+            _validate_compressed_cache_writer(
+                kv, dst, footer, page_size, "indexed", "deepseek_v4"
+            )
+    with pytest.raises(ValueError, match="cache must have shape"):
+        _validate_compressed_cache_writer(
+            kv, cache[:, :end], tail, page_size, "indexed", "deepseek_v4"
         )
 
 
@@ -457,6 +664,53 @@ def _dequantize_records(
     )
     rope = rope_q * rope_scales.unsqueeze(-1)
     return nope, group_scales, rope, rope_scales
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        concat_and_cache_nvfp4_mla_fp8_rope,
+        torch.ops.b12x.concat_and_cache_nvfp4_mla_fp8_rope,
+    ],
+    ids=["wrapper", "direct"],
+)
+@pytest.mark.parametrize("on_cuda", [False, True], ids=["cpu", "sm120"])
+@torch.inference_mode()
+def test_writer_ignores_unused_singleton_strides(op, on_cuda: bool) -> None:
+    device = require_sm120() if on_cuda else torch.device("cpu")
+    kv_c, k_pe, packed, group_scales, rope_scales = _make_exactly_quantizable_inputs(
+        num_tokens=3, dtype=torch.bfloat16, device=device
+    )
+    slots = torch.tensor([0, 1, _PAGE_SIZE - 1], dtype=torch.int64, device=device)
+    backing = torch.empty(
+        (_PAGE_SIZE, 1, _RECORD_BYTES), dtype=torch.uint8, device=device
+    )
+    one_page = backing.transpose(0, 1)
+    one_record = backing.as_strided(backing.shape, (_RECORD_BYTES, 1, 1))
+    if on_cuda:
+        expected = torch.full_like(backing[:, 0], _SENTINEL)
+        expected[slots, :_NOPE_BYTES] = packed
+        expected[slots, _GROUP_SCALES_OFFSET:_ROPE_SCALE_OFFSET] = group_scales.to(
+            torch.float8_e4m3fn
+        ).view(torch.uint8)
+        expected[slots, _ROPE_SCALE_OFFSET:_PAD_OFFSET] = rope_scales[:, None].view(
+            torch.uint8
+        )
+        expected[slots, _PAD_OFFSET:_ROPE_OFFSET] = 0
+        expected[slots, _ROPE_OFFSET:] = (
+            (k_pe.float() / rope_scales[:, None])
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+    for cache in (one_page, one_record):
+        backing.fill_(_SENTINEL)
+        if not on_cuda:
+            with pytest.raises(ValueError, match="all tensors must be on CUDA"):
+                op(kv_c, k_pe, cache, slots)
+            assert (backing == _SENTINEL).all()
+        else:
+            op(kv_c, k_pe, cache, slots)
+            assert torch.equal(backing[:, 0], expected)
 
 
 @pytest.mark.parametrize("on_cuda", [False, True], ids=["cpu", "sm120"])
