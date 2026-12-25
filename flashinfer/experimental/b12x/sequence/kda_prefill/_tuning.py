@@ -176,10 +176,18 @@ def _validate_query(query: KdaPrefillQuery, device) -> None:
         )
 
 
+def _validate_integer_fields(config: KdaPrefillConfig) -> None:
+    for name in ("v_split", "k_split", "stages", "window_tiles"):
+        value = getattr(config, name)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise TypeError(f"{name} must be an integer")
+
+
 def _validate_config(query: KdaPrefillQuery, config: KdaPrefillConfig, device) -> None:
     del query, device
     if config.backend != BACKEND:
         raise ValueError(f"unsupported sequence.kda_prefill backend {config.backend!r}")
+    _validate_integer_fields(config)
     if config.v_split not in V_SPLIT_CHOICES:
         raise ValueError(
             f"unsupported sequence.kda_prefill v_split {config.v_split!r}; expected one of {V_SPLIT_CHOICES}"
@@ -196,7 +204,7 @@ def _validate_config(query: KdaPrefillQuery, config: KdaPrefillConfig, device) -
         raise ValueError(
             "sequence.kda_prefill v_split x k_split exceeds the thread limit"
         )
-    if isinstance(config.window_tiles, bool) or int(config.window_tiles) < 1:
+    if config.window_tiles < 1:
         raise ValueError("sequence.kda_prefill window_tiles must be a positive integer")
     validate_shared_memory(
         config.v_split,
