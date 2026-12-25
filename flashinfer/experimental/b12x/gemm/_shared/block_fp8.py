@@ -370,29 +370,100 @@ def _byte_interval(tensor: torch.Tensor) -> tuple[int, int]:
     )
 
 
+def _strided_1d_overlaps_contiguous_span(
+    vec: torch.Tensor, span_start: int, span_end: int
+) -> bool:
+    elem = int(vec.element_size())
+    step = int(vec.stride(0)) * elem
+    if step <= elem:
+        return True
+    v_start, _ = _byte_interval(vec)
+    v_len = int(vec.shape[0])
+    i_lo = max(0, (span_start - v_start - elem) // step + 1)
+    i_hi = min(v_len - 1, (span_end - 1 - v_start) // step)
+    return i_lo <= i_hi
+
+
+def _tensors_overlap(left: torch.Tensor, right: torch.Tensor) -> bool:
+    if left.numel() == 0 or right.numel() == 0 or left.device != right.device:
+        return False
+    left_start, left_end = _byte_interval(left)
+    right_start, right_end = _byte_interval(right)
+    if left_end <= right_start or right_end <= left_start:
+        return False
+    left_dense = left.numel() * left.element_size() == left_end - left_start
+    right_dense = right.numel() * right.element_size() == right_end - right_start
+    if left.ndim == 1 and right_dense:
+        return _strided_1d_overlaps_contiguous_span(left, right_start, right_end)
+    if right.ndim == 1 and left_dense:
+        return _strided_1d_overlaps_contiguous_span(right, left_start, left_end)
+    return True
+
+
 def _check_no_aliasing(writes, reads) -> None:
-    write_intervals = [
-        interval
-        for tensor in writes
-        if tensor is not None
-        for interval in (_byte_interval(tensor),)
-        if interval[0] != interval[1]
+    write_tensors = [
+        tensor for tensor in writes if tensor is not None and tensor.numel() > 0
     ]
-    read_intervals = [
-        interval
-        for tensor in reads
-        if tensor is not None
-        for interval in (_byte_interval(tensor),)
-        if interval[0] != interval[1]
+    read_tensors = [
+        tensor for tensor in reads if tensor is not None and tensor.numel() > 0
     ]
-    for (left_start, left_end), (right_start, right_end) in chain(
-        combinations(write_intervals, 2),
-        product(write_intervals, read_intervals),
+    for left, right in chain(
+        combinations(write_tensors, 2),
+        product(write_tensors, read_tensors),
     ):
-        if left_start < right_end and right_start < left_end:
+        if _tensors_overlap(left, right):
             raise ValueError(
                 "block-FP8 writable outputs/scratch must not overlap inputs or each other"
             )
+
+
+def _check_mxfp8_quant_dest(
+    out: MXFP8Rows,
+    *,
+    m: int,
+    k: int,
+    device: torch.device,
+) -> None:
+    _check_mxfp8_rows_storage(out, m=m, k=k, num_groups=1)
+    for name, tensor in (
+        ("out.values", out.values),
+        ("out.scale_rows", out.scale_rows),
+        ("out.scale_mma", out.scale_mma),
+    ):
+        if tensor.device != device:
+            raise ValueError(
+                f"block-FP8 {name} device {tensor.device} differs from prepared device {device}"
+            )
+        if tensor.numel() and tensor.data_ptr() % 16:
+            raise ValueError(f"block-FP8 {name} must be 16-byte aligned")
+    if not out.values.is_contiguous():
+        raise ValueError("block-FP8 out.values must be contiguous")
+    if not out.scale_rows.is_contiguous():
+        raise ValueError("block-FP8 out.scale_rows must be contiguous")
+    m_tiles = math.ceil(m / MXFP8_SCALE_ROW_TILE)
+    sf_k = k // MXFP8_SCALE_VEC_SIZE
+    k_tiles = math.ceil(sf_k / MXFP8_SCALE_K_TILE)
+    expected_mma_stride = (
+        16,
+        4,
+        k_tiles * 512,
+        1,
+        512,
+        m_tiles * k_tiles * 512,
+    )
+    if any(
+        size > 1 and actual != expected
+        for size, actual, expected in zip(
+            out.scale_mma.shape,
+            out.scale_mma.stride(),
+            expected_mma_stride,
+            strict=True,
+        )
+    ):
+        raise ValueError(
+            "block-FP8 out.scale_mma must retain the canonical permuted MMA layout "
+            f"with stride {expected_mma_stride}, got {out.scale_mma.stride()}"
+        )
 
 
 def _check_linear_buffers(source_2d, weight, x_q, output, workspace, bias) -> None:
@@ -405,7 +476,17 @@ def _check_linear_buffers(source_2d, weight, x_q, output, workspace, bias) -> No
     writes = (output, workspace)
     if x_q is not None:
         writes += (x_q.values, x_q.scale_rows, x_q.scale_mma)
-    _check_no_aliasing(writes, (source_2d, weight.values, weight.scale_mma, bias))
+    _check_no_aliasing(
+        writes,
+        (
+            source_2d,
+            weight.values,
+            weight.scale_rows,
+            weight.scale_mma,
+            weight.values_tiled,
+            bias,
+        ),
+    )
 
 
 def _check_block_fp8_linear_tensors(
@@ -416,11 +497,11 @@ def _check_block_fp8_linear_tensors(
     packed_weight: BlockFP8LinearWeight,
     output_dtype: torch.dtype | None,
 ) -> None:
-    _check_mxfp8_rows_storage(
+    _check_mxfp8_quant_dest(
         x_q,
         m=tokens,
         k=_packed_physical_mxfp8_k(packed_weight),
-        num_groups=1,
+        device=output.device,
     )
     if output.shape != (tokens, packed_weight.out_features, 1):
         raise ValueError(
@@ -502,6 +583,7 @@ def _scratch_plan(
                 "block_fp8_linear.scratch",
                 nbytes=total,
                 device=caps.device,
+                alignment=16,
             ),
         ),
         mma_tiler_mn=mma_tiler_mn,
