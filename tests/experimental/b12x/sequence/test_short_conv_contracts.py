@@ -356,25 +356,11 @@ def test_pipeline_fake_validates_static_metadata_under_fake_tensor_mode():
             plan.handle,
         )
 
-    # Non-CUDA plans must be rejected at declaration and before fake validation.
-    with pytest.raises(ValueError, match="CUDA device"):
-        short_conv.plan(
-            short_conv.Caps(
-                device="cpu",
-                mode="decode",
-                channels=32,
-                kernel_size=4,
-                dilation=1,
-                max_tokens=4,
-                max_seqs=2,
-                max_state_slots=4,
-                max_speculative_tokens=0,
-            )
-        )
-
+    # CPU plans remain constructible for host-side inspection, while fake dispatch
+    # and materialization enforce a CUDA target.
     cpu_plan = short_conv.plan(
         short_conv.Caps(
-            device="cuda:0",
+            device="cpu",
             mode="decode",
             channels=32,
             kernel_size=4,
@@ -385,7 +371,7 @@ def test_pipeline_fake_validates_static_metadata_under_fake_tensor_mode():
             max_speculative_tokens=0,
         )
     )
-    object.__setattr__(cpu_plan, "_device", torch.device("cpu"))
+    assert cpu_plan._device == torch.device("cpu")
     with FakeTensorMode():
         cpu_fake_direct = _cpu_tensors(
             channels=32, kernel_size=4, max_tokens=4, max_seqs=2, device="cpu"
@@ -1232,3 +1218,52 @@ def test_torch_compile_fullgraph_and_cudagraph_replay_on_cuda(override):
         torch.cuda.synchronize()
         assert torch.equal(b.out, eager_out_2)
         assert torch.equal(b.conv_state, eager_state_2)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        ShortConvConfig(backend="cute", block_c=32, token_block=1, num_warps=0),
+        ShortConvConfig(backend="triton", block_c=64, token_block=1, num_warps=2),
+    ],
+)
+def test_speculative_decode_skips_state_commit_when_query_start_at_or_past_eff_tokens(
+    override,
+):
+    with _prepare_cuda_case(
+        mode="decode",
+        channels=64,
+        kernel_size=4,
+        max_tokens=4,
+        max_seqs=1,
+        max_state_slots=2,
+        max_speculative_tokens=1,
+        override=override,
+    ) as b:
+        torch.manual_seed(77)
+        b.x.copy_(torch.randn_like(b.x))
+        b.conv_weight.copy_(torch.randn_like(b.conv_weight))
+        b.conv_state.copy_(torch.randn_like(b.conv_state))
+        saved_state = b.conv_state.clone()
+        b.state_slot_ids.copy_(torch.tensor([0], dtype=torch.int64))
+        b.state_is_fresh.fill_(False)
+        b.num_accepted_tokens.fill_(1)
+        b.num_seqs.fill_(1)
+
+        # Case 1: num_tokens == 0 with stale num_seqs == 1 and query_start == 0.
+        b.out.fill_(1.0)
+        b.query_start_loc.copy_(torch.tensor([0, 2], dtype=torch.int32))
+        b.num_tokens.fill_(0)
+        short_conv.run(b)
+        torch.cuda.synchronize()
+        assert torch.equal(b.conv_state, saved_state)
+        assert torch.all(b.out == 0)
+
+        # Case 2: 0 < num_tokens <= query_start < max_tokens.
+        b.out.fill_(1.0)
+        b.query_start_loc.copy_(torch.tensor([1, 3], dtype=torch.int32))
+        b.num_tokens.fill_(1)
+        short_conv.run(b)
+        torch.cuda.synchronize()
+        assert torch.equal(b.conv_state, saved_state)
+        assert torch.all(b.out[1:] == 0)

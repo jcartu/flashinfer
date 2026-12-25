@@ -267,7 +267,10 @@ def _speculative_decode_short_conv_kernel(
 
         # Commit the first query token and keep the rest as the speculative tail.
         state_update_live = (
-            live & (query_length > 0) & (query_start >= 0) & (query_start < MAX_TOKENS)
+            live
+            & (query_length > 0)
+            & (query_start >= 0)
+            & (query_start < eff_tokens.to(tl.int64))
         )
         for position in tl.static_range(STATE_LENGTH):
             if position + 1 < STATE_LENGTH:

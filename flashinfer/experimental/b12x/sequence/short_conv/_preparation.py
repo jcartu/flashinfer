@@ -158,6 +158,20 @@ def _state_num_warps(config: ShortConvConfig) -> int:
     return min(config.num_warps, max(1, config.block_c // 32))
 
 
+def _operand_dtype(q: ShortConvQuery, name: str) -> torch.dtype:
+    if name in _BOOL:
+        return torch.bool
+    if name in _I32:
+        return torch.int32
+    if name == "state_slot_ids":
+        return torch.int64
+    if name == "conv_weight":
+        return getattr(torch, q.weight_dtype)
+    if name == "conv_bias":
+        return getattr(torch, q.bias_dtype)
+    return torch.bfloat16
+
+
 @program_cache(scope="preparation")
 def compile_pipeline(payload, config_payload, ordinal):
     from .. import _short_conv as kernels
@@ -169,20 +183,7 @@ def compile_pipeline(payload, config_payload, ordinal):
     p = {
         name: None
         if name == "conv_bias" and q.bias_dtype is None
-        else _CompilePointer(
-            torch.bool
-            if name in _BOOL
-            else torch.int32
-            if name in _I32
-            else torch.int64
-            if name == "state_slot_ids"
-            else getattr(torch, q.weight_dtype)
-            if name == "conv_weight"
-            else getattr(torch, q.bias_dtype)
-            if name == "conv_bias"
-            else torch.bfloat16,
-            alignment,
-        )
+        else _CompilePointer(_operand_dtype(q, name), alignment)
         for name, alignment in zip(OPERANDS, q.input_alignments)
     }
     channel_grid = triton.cdiv(q.channels, c.block_c)
@@ -440,24 +441,11 @@ def validate_static_tensors(query, device, tensors, *, allow_meta: bool = False)
             raise ValueError(
                 f"short convolution {name} must be a tensor, got {type(tensor).__name__}"
             )
-        dtype = (
-            torch.bool
-            if name in _BOOL
-            else torch.int32
-            if name in _I32
-            else torch.int64
-            if name == "state_slot_ids"
-            else getattr(torch, q.weight_dtype)
-            if name == "conv_weight"
-            else getattr(torch, q.bias_dtype)
-            if name == "conv_bias"
-            else torch.bfloat16
-        )
         _require_tensor(
             name,
             tensor,
             shape=shapes.get(name, (q.max_seqs,)),
-            dtype=dtype,
+            dtype=_operand_dtype(q, name),
             device=expected_device,
         )
     x = tensor_map["x"]
@@ -922,9 +910,7 @@ def make_plan(caps, *, invocation=None, override=None):
         **dict(invocation),
     )
     device = torch.device(caps.device)
-    if device.type != "cuda":
-        raise ValueError("short convolution requires a CUDA device")
-    if device.index is None:
+    if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
 
     def jobs(config, detected):

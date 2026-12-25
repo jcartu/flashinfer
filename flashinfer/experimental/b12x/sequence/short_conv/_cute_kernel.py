@@ -611,7 +611,7 @@ class SpeculativeDecodeShortConvKernel:
                 live
                 and query_length > Int64(0)
                 and query_start_i64 >= Int64(0)
-                and query_start_i64 < Int64(self.max_tokens)
+                and query_start_i64 < Int64(eff_tokens)
             ):
                 if const_expr(self.direct_cap4):
                     if const_expr(self.exact_channels) or c_ok:
