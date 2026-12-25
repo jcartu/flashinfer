@@ -77,7 +77,7 @@ def test_gdn_prefill_recurrent_streaming_source_contract() -> None:
     assert "_ld_global_cs_f32" in kernel_calls
     assert "_store" in kernel_calls
 
-    assert '"sequence.gdn_prefill.recurrent_fp32", 2, key[:-1]' in src
+    assert '"sequence.gdn_prefill.recurrent_fp32", 3, key[:-1]' in src
 
 
 def _require_sm12x_gpu():

@@ -169,19 +169,20 @@ def compile_binding(binding: Binding) -> tuple:
 
     parallel = binding.parallel
     assert parallel is not None
-    return (
-        _compile_prologue(binding)[1],
-        _compile_prologue(parallel.output)[1],
-        _compile_prepare(parallel.output)[1],
-        _compile_recurrence(parallel.transfer, 2)[1],
-        _compile_recurrence(
-            parallel.local_state, 4 if parallel._state.reuse_outputs else 1
-        )[1],
-        _compile_recurrence(parallel.output, 5 if parallel._state.reuse_outputs else 0)[
-            1
-        ],
-        compile_auxiliary(binding),
-    )
+    with torch.cuda.device(binding.output.device):
+        return (
+            _compile_prologue(binding)[1],
+            _compile_prologue(parallel.output)[1],
+            _compile_prepare(parallel.output)[1],
+            _compile_recurrence(parallel.transfer, 2)[1],
+            _compile_recurrence(
+                parallel.local_state, 4 if parallel._state.reuse_outputs else 1
+            )[1],
+            _compile_recurrence(
+                parallel.output, 5 if parallel._state.reuse_outputs else 0
+            )[1],
+            compile_auxiliary(binding),
+        )
 
 
 def run(binding: Binding, *, programs: tuple, scale: float, eps: float) -> None:
@@ -189,13 +190,14 @@ def run(binding: Binding, *, programs: tuple, scale: float, eps: float) -> None:
     if parallel is None:
         raise TypeError("parallel prefill requires a segment binding")
     prologue, segment_prologue, prepare, transfer, local, output, auxiliary = programs
-    prologue(binding)
-    auxiliary.partition(binding)
-    segment_prologue(parallel.output)
-    prepare(parallel.output, scale, 0.0, eps, 0)
-    transfer(parallel.transfer, 0)
-    local(parallel.local_state, 0)
-    auxiliary.pack_transfer(binding)
-    auxiliary.boundaries(binding)
-    output(parallel.output, 0)
-    auxiliary.commit(binding)
+    with torch.cuda.device(binding.output.device):
+        prologue(binding)
+        auxiliary.partition(binding)
+        segment_prologue(parallel.output)
+        prepare(parallel.output, scale, 0.0, eps, 0)
+        transfer(parallel.transfer, 0)
+        local(parallel.local_state, 0)
+        auxiliary.pack_transfer(binding)
+        auxiliary.boundaries(binding)
+        output(parallel.output, 0)
+        auxiliary.commit(binding)

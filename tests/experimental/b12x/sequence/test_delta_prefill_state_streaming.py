@@ -126,16 +126,38 @@ def test_delta_prefill_streaming_state_ast_and_compile_spec():
     )
 
     parallel_tree = ast.parse(_PARALLEL_KERNELS_PATH.read_text())
+    compile_aux = _find_function(parallel_tree, "compile_auxiliary")
+    spec_version_dicts = [
+        {
+            k.value: v.value
+            for k, v in zip(node.value.keys, node.value.values)
+            if isinstance(k, ast.Constant) and isinstance(v, ast.Constant)
+        }
+        for node in ast.walk(compile_aux)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(t, ast.Name) and t.id == "spec_versions" for t in node.targets
+        )
+        and isinstance(node.value, ast.Dict)
+    ]
+    assert spec_version_dicts == [
+        {
+            "partition": 4,
+            "pack_transfer": 3,
+            "boundaries": 5,
+            "commit": 4,
+        }
+    ]
     bound_specs = [
         n
-        for n in ast.walk(parallel_tree)
+        for n in ast.walk(compile_aux)
         if isinstance(n, ast.Call)
         and isinstance(n.func, ast.Attribute)
         and n.func.attr == "from_key"
         and len(n.args) >= 2
-        and isinstance(n.args[1], ast.IfExp)
-        and isinstance(n.args[1].body, ast.Constant)
-        and n.args[1].body.value == 4
+        and isinstance(n.args[1], ast.Subscript)
+        and isinstance(n.args[1].value, ast.Name)
+        and n.args[1].value.id == "spec_versions"
     ]
     assert len(bound_specs) == 1
 

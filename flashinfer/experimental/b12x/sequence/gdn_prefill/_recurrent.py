@@ -238,13 +238,15 @@ class _RecurrentPrefill:
             Int32(0), cutlass.min(Int32(num_tokens[0]), token_capacity)
         )
 
-        tail = block * Int32(256) + thread
-        tail_elements = (token_capacity - live_tokens) * Int32(self.heads * 128)
+        tail = block.to(Int64) * Int64(256) + thread.to(Int64)
+        tail_elements = (token_capacity - live_tokens).to(Int64) * Int64(
+            self.heads * 128
+        )
         while tail < tail_elements:
-            token = live_tokens + tail // Int32(self.heads * 128)
-            column = tail % Int32(self.heads * 128)
-            output[token.to(Int64) * output_stride + column.to(Int64)] = BFloat16(0)
-            tail += Int32(self.ctas * 256)
+            token = live_tokens.to(Int64) + tail // Int64(self.heads * 128)
+            column = tail % Int64(self.heads * 128)
+            output[token * output_stride + column] = BFloat16(0)
+            tail += Int64(self.ctas * 256)
 
         shared = cutlass.utils.SmemAllocator()
         q_shared = shared.allocate_tensor(
@@ -405,77 +407,79 @@ def compile_binding(binding):
         _type(binding.initial_state_indices.dtype),
     )
     raise_if_kernel_resolution_frozen("cute.compile", target=kernel, cache_key=key)
-    raw = b12x_compile(
-        kernel,
-        *(_fake(BFloat16) for _ in range(5)),
-        _fake(a_type),
-        _fake(bias_type),
-        _fake(Float32),
-        _fake(BFloat16),
-        _fake(Int32),
-        *(_fake(index_type) for _ in range(3)),
-        *(_fake(Int32) for _ in range(3)),
-        Int32(1),
-        Int32(1),
-        *(Int64(1) for _ in range(9)),
-        Float32(1),
-        Float32(1),
-        current_cuda_stream(),
-        compile_spec=KernelCompileSpec.from_key(
-            "sequence.gdn_prefill.recurrent_fp32", 2, key[:-1]
-        ),
-    )
+    with torch.cuda.device(binding.output.device):
+        raw = b12x_compile(
+            kernel,
+            *(_fake(BFloat16) for _ in range(5)),
+            _fake(a_type),
+            _fake(bias_type),
+            _fake(Float32),
+            _fake(BFloat16),
+            _fake(Int32),
+            *(_fake(index_type) for _ in range(3)),
+            *(_fake(Int32) for _ in range(3)),
+            Int32(1),
+            Int32(1),
+            *(Int64(1) for _ in range(9)),
+            Float32(1),
+            Float32(1),
+            current_cuda_stream(),
+            compile_spec=KernelCompileSpec.from_key(
+                "sequence.gdn_prefill.recurrent_fp32", 3, key[:-1]
+            ),
+        )
 
     def launch(active, scale, eps):
         if _key(active) != key:
             raise ValueError("compiled FP32 GDN prefill does not match the binding")
-        raw(
-            *(
-                _pointer(value, BFloat16)
-                for value in (
-                    active.q,
-                    active.k,
-                    active.v,
-                    active.raw_g,
-                    active.raw_beta,
-                )
-            ),
-            _pointer(active.A_log, a_type),
-            _pointer(active.dt_bias, bias_type),
-            _pointer(active.recurrent_state, Float32),
-            _pointer(active.output, BFloat16),
-            _pointer(active.cu_seqlens, Int32),
-            *(
-                _pointer(value, index_type)
-                for value in (
-                    active.initial_state_indices,
-                    active.final_state_indices,
-                    active.checkpoint_state_indices,
-                )
-            ),
-            *(
-                _pointer(value, Int32)
-                for value in (
-                    active.checkpoint_offsets,
-                    active.num_seqs,
-                    active.num_tokens,
-                )
-            ),
-            active.token_capacity,
-            active.seq_capacity,
-            active.q.stride(0),
-            active.k.stride(0),
-            active.v.stride(0),
-            active.raw_g.stride(0),
-            active.raw_beta.stride(0),
-            active.raw_beta.stride(1),
-            active.recurrent_state.stride(0),
-            active.output.stride(0),
-            active.final_state_indices.stride(0),
-            float(scale),
-            float(eps),
-            current_cuda_stream(),
-        )
+        with torch.cuda.device(active.output.device):
+            raw(
+                *(
+                    _pointer(value, BFloat16)
+                    for value in (
+                        active.q,
+                        active.k,
+                        active.v,
+                        active.raw_g,
+                        active.raw_beta,
+                    )
+                ),
+                _pointer(active.A_log, a_type),
+                _pointer(active.dt_bias, bias_type),
+                _pointer(active.recurrent_state, Float32),
+                _pointer(active.output, BFloat16),
+                _pointer(active.cu_seqlens, Int32),
+                *(
+                    _pointer(value, index_type)
+                    for value in (
+                        active.initial_state_indices,
+                        active.final_state_indices,
+                        active.checkpoint_state_indices,
+                    )
+                ),
+                *(
+                    _pointer(value, Int32)
+                    for value in (
+                        active.checkpoint_offsets,
+                        active.num_seqs,
+                        active.num_tokens,
+                    )
+                ),
+                active.token_capacity,
+                active.seq_capacity,
+                active.q.stride(0),
+                active.k.stride(0),
+                active.v.stride(0),
+                active.raw_g.stride(0),
+                active.raw_beta.stride(0),
+                active.raw_beta.stride(1),
+                active.recurrent_state.stride(0),
+                active.output.stride(0),
+                active.final_state_indices.stride(0),
+                float(scale),
+                float(eps),
+                current_cuda_stream(),
+            )
 
     attach_programs(launch, raw)
     _PROGRAMS[key] = launch
