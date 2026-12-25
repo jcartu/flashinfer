@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import torch
 
+from b12x._lib.compile_plan import compile_only_launches_enabled
+from b12x._lib.runtime_control import kernel_resolution_frozen
 from b12x.preparation.types import Plan, plan_from_handle, require_prepared
 
 from .._fused_moe_combine_norm import (
@@ -28,10 +30,15 @@ def _resolve_fake_plan(plan_handle: int) -> tuple[Plan, torch.device]:
         raise RuntimeError("moe.combine_norm plan resources have been released")
     if prepared is not None:
         device = prepared.state.device
-    elif plan._device is not None:
-        device = torch.device(plan._device)
     else:
-        raise RuntimeError("moe.combine_norm plan has no target device")
+        if kernel_resolution_frozen():
+            raise RuntimeError(
+                "moe.combine_norm plan is not prepared and kernel resolution is frozen"
+            )
+        if plan._device is not None:
+            device = torch.device(plan._device)
+        else:
+            raise RuntimeError("moe.combine_norm plan has no target device")
     if device.type != "cuda":
         raise ValueError("moe.combine_norm requires a CUDA device")
     return plan, device
@@ -177,7 +184,9 @@ def _fused_moe_combine_residual_norm_adinplaceorview(
     # ADInplaceOrView owns the single output._version bump for custom-op calls;
     # PreparedMoeCombineNorm.run invokes _run_validated directly (see
     # _preparation.py) so output._version is never double-incremented.
-    _bump_output_version(output)
+    # Skip the version bump when compile-only discovery suppressed the launch.
+    if not compile_only_launches_enabled():
+        _bump_output_version(output)
 
 
 def _fused_moe_combine_residual_norm_reject_neg_or_conj(

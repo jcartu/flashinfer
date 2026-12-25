@@ -662,6 +662,9 @@ def test_caps_query_and_make_plan_contract_guards_cpu():
     with pytest.raises(ValueError, match="ordinal"):
         valid_plan._materialize(None, SimpleNamespace(ordinal=True))
 
+    from fractions import Fraction
+    import numpy as np
+
     dummy = torch.empty((2, 8), dtype=torch.bfloat16)
     with pytest.raises(TypeError, match="Plan"):
         combine_norm.run(object(), dummy, dummy, dummy, dummy)
@@ -671,8 +674,24 @@ def test_caps_query_and_make_plan_contract_guards_cpu():
         combine_norm.run(valid_plan, dummy, dummy, dummy, dummy, residual="bad")
     with pytest.raises(TypeError, match="eps"):
         combine_norm.run(valid_plan, dummy, dummy, dummy, dummy, eps=True)
+    with pytest.raises(TypeError, match="eps"):
+        combine_norm.run(valid_plan, dummy, dummy, dummy, dummy, eps=np.bool_(True))
     with pytest.raises(ValueError, match="eps"):
         combine_norm.run(valid_plan, dummy, dummy, dummy, dummy, eps=10**400)
+    with pytest.raises(ValueError, match="eps"):
+        combine_norm.run(valid_plan, dummy, dummy, dummy, dummy, eps=np.float32(-1e-6))
+    with pytest.raises(ValueError, match="eps"):
+        combine_norm.run(
+            valid_plan, dummy, dummy, dummy, dummy, eps=Fraction(-1, 10**400)
+        )
+    with pytest.raises(ValueError, match="eps"):
+        combine_norm.run(
+            valid_plan, dummy, dummy, dummy, dummy, eps=np.float32(float("nan"))
+        )
+    with pytest.raises(ValueError, match="eps"):
+        combine_norm.run(
+            valid_plan, dummy, dummy, dummy, dummy, eps=np.float32(float("inf"))
+        )
     with pytest.raises(TypeError, match="expert_outputs"):
         moe_exit.fused_moe_combine_residual_norm("bad", dummy, dummy, dummy)
     with pytest.raises(TypeError, match="unpermute_indices"):
@@ -1159,6 +1178,68 @@ def test_fake_custom_op_contract_and_symint_tracing_cpu():
         finally:
             object.__setattr__(plan, "_prepared", None)
 
+        # Unprepared plan is rejected during fake tracing once kernel resolution is frozen,
+        # whereas an already-prepared plan continues to trace under freeze.
+        from b12x._lib.runtime_control import kernel_resolution_guard
+
+        v_frozen_fake = output._version
+        with kernel_resolution_guard("freeze"):
+            with pytest.raises(
+                RuntimeError, match="not prepared and kernel resolution is frozen"
+            ):
+                combine_norm.run(
+                    plan,
+                    experts,
+                    indices,
+                    weights,
+                    output,
+                    shared_expert=shared,
+                    norm_weight=norm_w,
+                )
+        assert output._version == v_frozen_fake
+
+        object.__setattr__(
+            plan,
+            "_prepared",
+            SimpleNamespace(
+                closed=False, state=SimpleNamespace(device=torch.device("cuda", 0))
+            ),
+        )
+        try:
+            with kernel_resolution_guard("freeze"):
+                assert (
+                    combine_norm.run(
+                        plan,
+                        experts,
+                        indices,
+                        weights,
+                        output,
+                        shared_expert=shared,
+                        norm_weight=norm_w,
+                    )
+                    is output
+                )
+        finally:
+            object.__setattr__(plan, "_prepared", None)
+
+        # Finite real NumPy scalar eps values are accepted through the public wrapper.
+        import numpy as np
+
+        for real_eps in (np.float32(1e-6), np.float64(1e-5), np.int32(0)):
+            assert (
+                combine_norm.run(
+                    plan,
+                    experts,
+                    indices,
+                    weights,
+                    output,
+                    shared_expert=shared,
+                    norm_weight=norm_w,
+                    eps=real_eps,
+                )
+                is output
+            )
+
     # Meta tensors are accepted uniformly, while mixed meta + cuda tensors are rejected.
     experts_m = torch.empty((6, 16), dtype=torch.bfloat16, device="meta")
     indices_m = torch.empty((3, 2), dtype=torch.int32, device="meta")
@@ -1176,10 +1257,40 @@ def test_fake_custom_op_contract_and_symint_tracing_cpu():
             output_m,
             shared_expert=shared_m,
             norm_weight=norm_w_m,
+            eps=np.float32(1e-6),
         )
         is output_m
     )
     assert output_m._version == v_ok_meta + 1
+    with kernel_resolution_guard("freeze"):
+        v_frozen_meta = output_m._version
+        with pytest.raises(
+            RuntimeError, match="not prepared and kernel resolution is frozen"
+        ):
+            combine_norm.run(
+                plan,
+                experts_m,
+                indices_m,
+                weights_m,
+                output_m,
+                shared_expert=shared_m,
+                norm_weight=norm_w_m,
+            )
+        assert output_m._version == v_frozen_meta
+    from b12x._lib.compile_plan import compile_only_launches
+
+    v_co_meta = output_m._version
+    with compile_only_launches():
+        combine_norm.run(
+            plan,
+            experts_m,
+            indices_m,
+            weights_m,
+            output_m,
+            shared_expert=shared_m,
+            norm_weight=norm_w_m,
+        )
+    assert output_m._version == v_co_meta
     with FakeTensorMode():
         experts_fm = torch.empty((6, 16), dtype=torch.bfloat16, device="meta")
         indices_fm = torch.empty((3, 2), dtype=torch.int32, device="meta")
@@ -1654,11 +1765,108 @@ def test_sm120_autograd_version_bump_and_neg_view_rejection_cuda(tmp_path):
                     plan, inf_eo, inf_idx, inf_wt, inf_out, norm_weight=inf_nw
                 )
 
-            # Releasing a prepared plan through a real PreparationSession rejects
-            # subsequent combine_norm.run calls without mutating output._version.
+            # Finite real NumPy scalar eps works through both public wrappers on live GPU.
+            import numpy as np
+
+            eps_np = np.float32(1e-6)
+            out_np = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+            combine_norm.run(
+                plan,
+                expert_outputs,
+                indices,
+                weights,
+                out_np,
+                norm_weight=norm_weight,
+                eps=eps_np,
+            )
+            torch.testing.assert_close(
+                out_np,
+                _reference(*case, "fp32", eps=float(eps_np)),
+                rtol=0.02,
+                atol=0.02,
+            )
+            out_np_direct = torch.empty(
+                (rows, hidden), dtype=torch.bfloat16, device=device
+            )
+            moe_exit.fused_moe_combine_residual_norm(
+                expert_outputs,
+                indices,
+                weights,
+                out_np_direct,
+                norm_weight=norm_weight,
+                norm_dtype="fp32",
+                eps=eps_np,
+            )
+            torch.testing.assert_close(
+                out_np_direct,
+                _reference(*case, "fp32", eps=float(eps_np)),
+                rtol=0.02,
+                atol=0.02,
+            )
+
+            # Under compile_only_launches(), both PreparedMoeCombineNorm.run and
+            # combine_norm.run record the program without bumping output._version,
+            # so backward through a saved materialized output still succeeds.
+            from b12x._lib.compile_plan import compile_only_launches, program_keys
+
+            prepared_state = plan._prepared.state
+            expected_programs = set(program_keys(prepared_state.program))
+            assert expected_programs
+            for entry_name, runner in (
+                (
+                    "PreparedMoeCombineNorm.run",
+                    lambda dst: prepared_state.run(
+                        expert_outputs,
+                        indices,
+                        weights,
+                        dst,
+                        norm_weight=norm_weight,
+                    ),
+                ),
+                (
+                    "combine_norm.run",
+                    lambda dst: combine_norm.run(
+                        plan,
+                        expert_outputs,
+                        indices,
+                        weights,
+                        dst,
+                        norm_weight=norm_weight,
+                    ),
+                ),
+            ):
+                x_co = torch.randn(
+                    (rows, hidden),
+                    dtype=torch.bfloat16,
+                    device=device,
+                    requires_grad=True,
+                )
+                saved_co = torch.randn(
+                    (rows, hidden), dtype=torch.bfloat16, device=device
+                )
+                loss_co = (x_co * saved_co).sum()
+                v_co = saved_co._version
+                with compile_only_launches() as recorded:
+                    runner(saved_co)
+                assert expected_programs <= set(recorded), (
+                    f"{entry_name} did not record expected program keys"
+                )
+                assert saved_co._version == v_co, (
+                    f"{entry_name} bumped output._version under compile_only_launches"
+                )
+                loss_co.backward()
+                assert x_co.grad is not None
+
+            # Releasing a prepared plan through a real frozen PreparationSession rejects
+            # subsequent CUDA, Meta, and FakeTensor combine_norm.run calls without
+            # mutating output._version.
+            from torch._subclasses.fake_tensor import FakeTensorMode
+
             v_rel = out._version
             session.release(plan)
-            with pytest.raises(RuntimeError, match="not prepared"):
+            with pytest.raises(
+                RuntimeError, match="not prepared and kernel resolution is frozen"
+            ):
                 combine_norm.run(
                     plan,
                     expert_outputs,
@@ -1668,3 +1876,48 @@ def test_sm120_autograd_version_bump_and_neg_view_rejection_cuda(tmp_path):
                     norm_weight=norm_weight,
                 )
             assert out._version == v_rel
+
+            meta_eo = torch.empty(
+                (rows * top_k, hidden), dtype=torch.bfloat16, device="meta"
+            )
+            meta_idx = torch.empty((rows, top_k), dtype=torch.int32, device="meta")
+            meta_wt = torch.empty((rows, top_k), dtype=torch.float32, device="meta")
+            meta_nw = torch.empty((hidden,), dtype=torch.float32, device="meta")
+            meta_out = torch.empty((rows, hidden), dtype=torch.bfloat16, device="meta")
+            v_rel_meta = meta_out._version
+            with pytest.raises(
+                RuntimeError, match="not prepared and kernel resolution is frozen"
+            ):
+                combine_norm.run(
+                    plan,
+                    meta_eo,
+                    meta_idx,
+                    meta_wt,
+                    meta_out,
+                    norm_weight=meta_nw,
+                )
+            assert meta_out._version == v_rel_meta
+
+            with FakeTensorMode():
+                fake_eo = torch.empty(
+                    (rows * top_k, hidden), dtype=torch.bfloat16, device=device
+                )
+                fake_idx = torch.empty((rows, top_k), dtype=torch.int32, device=device)
+                fake_wt = torch.empty((rows, top_k), dtype=torch.float32, device=device)
+                fake_nw = torch.empty((hidden,), dtype=torch.float32, device=device)
+                fake_out = torch.empty(
+                    (rows, hidden), dtype=torch.bfloat16, device=device
+                )
+                v_rel_fake = fake_out._version
+                with pytest.raises(
+                    RuntimeError, match="not prepared and kernel resolution is frozen"
+                ):
+                    combine_norm.run(
+                        plan,
+                        fake_eo,
+                        fake_idx,
+                        fake_wt,
+                        fake_out,
+                        norm_weight=fake_nw,
+                    )
+                assert fake_out._version == v_rel_fake

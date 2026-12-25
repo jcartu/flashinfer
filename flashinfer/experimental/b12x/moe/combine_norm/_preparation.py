@@ -11,7 +11,11 @@ from dataclasses import dataclass
 import torch
 from cutlass import BFloat16, Float32, Float64, Int32
 
-from b12x._lib.compile_plan import attach_programs, load_programs
+from b12x._lib.compile_plan import (
+    attach_programs,
+    compile_only_launches_enabled,
+    load_programs,
+)
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.compiler import run_compiled
 from b12x._lib.program_cache import program_cache
@@ -306,7 +310,9 @@ class PreparedMoeCombineNorm:
         # Direct prepared-state execution bypasses the custom op (whose
         # ADInplaceOrView impl bumps output._version in _ops.py), so this path
         # must stay on _run_validated to preserve the single-bump invariant.
-        _bump_output_version(output)
+        # Skip the version bump when compile-only discovery suppressed the launch.
+        if not compile_only_launches_enabled():
+            _bump_output_version(output)
         return output
 
 

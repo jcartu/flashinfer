@@ -8,6 +8,7 @@ expert row. Out-of-range slots contribute zero, including on graph replay.
 from __future__ import annotations
 
 import math
+import numbers
 from threading import RLock
 
 import cuda.bindings.driver as cuda
@@ -347,8 +348,10 @@ def _check_eps(eps: object) -> float | torch.SymFloat:
     if isinstance(eps, torch.SymInt):
         torch._check(eps >= 0)
         return eps * 1.0
-    if not isinstance(eps, (int, float)):
+    if not isinstance(eps, numbers.Real):
         raise TypeError(f"eps must be a real number, got {type(eps).__name__}")
+    if eps < 0:
+        raise ValueError("eps must be finite and nonnegative")
     try:
         eps_f = float(eps)
     except OverflowError as exc:
