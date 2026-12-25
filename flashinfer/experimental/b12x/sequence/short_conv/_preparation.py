@@ -488,6 +488,121 @@ def validate_static_tensors(query, device, tensors, *, allow_meta: bool = False)
 
 
 @dataclass(frozen=True)
+class _OperandSpan:
+    name: str
+    base: int
+    end: int
+    count: int
+    step_bytes: int
+    block_bytes: int
+
+
+def _operand_span(name: str, tensor: torch.Tensor) -> _OperandSpan:
+    """Precompute an operand's bounding byte span and outer periodic block layout."""
+    elem_bytes = int(tensor.element_size())
+    base = int(tensor.data_ptr())
+    numel = int(tensor.numel())
+    if numel == 0:
+        return _OperandSpan(name, base, base, 0, 0, 0)
+    if tensor.is_contiguous() or tensor.ndim <= 1 or int(tensor.shape[0]) <= 1:
+        size_bytes = numel * elem_bytes
+        return _OperandSpan(name, base, base + size_bytes, 1, size_bytes, size_bytes)
+    # Validated non-contiguous operands in short_conv are row-padded 2D x and slot-padded 3D conv_state,
+    # both dense within each outer slice (stride(0) >= inner_numel).
+    outer_count = int(tensor.shape[0])
+    inner_numel = numel // outer_count
+    block_bytes = inner_numel * elem_bytes
+    step_bytes = int(tensor.stride(0)) * elem_bytes
+    end = base + (outer_count - 1) * step_bytes + block_bytes
+    return _OperandSpan(name, base, end, outer_count, step_bytes, block_bytes)
+
+
+def _interval_overlaps_periodic(
+    lo: int,
+    hi: int,
+    p_base: int,
+    p_count: int,
+    p_step: int,
+    p_block: int,
+) -> bool:
+    first = max(0, (lo - p_base - p_block) // p_step + 1)
+    return first < p_count and p_base + first * p_step < hi
+
+
+def _spans_overlap(left: _OperandSpan, right: _OperandSpan) -> bool:
+    if left.count == 0 or right.count == 0:
+        return False
+    if left.end <= right.base or right.end <= left.base:
+        return False
+    if left.count == 1 and right.count == 1:
+        return True
+    if right.count == 1:
+        return _interval_overlaps_periodic(
+            right.base,
+            right.end,
+            left.base,
+            left.count,
+            left.step_bytes,
+            left.block_bytes,
+        )
+    if left.count == 1:
+        return _interval_overlaps_periodic(
+            left.base,
+            left.end,
+            right.base,
+            right.count,
+            right.step_bytes,
+            right.block_bytes,
+        )
+    win_lo = max(left.base, right.base)
+    win_hi = min(left.end, right.end)
+    if win_lo >= win_hi:
+        return False
+    i_lo = max(0, (win_lo - left.base - left.block_bytes) // left.step_bytes + 1)
+    i_hi = min(left.count, (win_hi - 1 - left.base) // left.step_bytes + 1)
+    j_lo = max(0, (win_lo - right.base - right.block_bytes) // right.step_bytes + 1)
+    j_hi = min(right.count, (win_hi - 1 - right.base) // right.step_bytes + 1)
+    if i_lo >= i_hi or j_lo >= j_hi:
+        return False
+    if (i_hi - i_lo) > (j_hi - j_lo):
+        left, right = right, left
+        i_lo, i_hi = j_lo, j_hi
+    for idx in range(i_lo, i_hi):
+        lo = left.base + idx * left.step_bytes
+        if _interval_overlaps_periodic(
+            lo,
+            lo + left.block_bytes,
+            right.base,
+            right.count,
+            right.step_bytes,
+            right.block_bytes,
+        ):
+            return True
+    return False
+
+
+def _require_disjoint_operands(
+    *,
+    mutable: tuple[tuple[str, torch.Tensor], ...],
+    read_only: tuple[tuple[str, torch.Tensor], ...],
+) -> None:
+    mutable_spans = tuple(_operand_span(name, tensor) for name, tensor in mutable)
+    read_only_spans = tuple(_operand_span(name, tensor) for name, tensor in read_only)
+    for index, left in enumerate(mutable_spans):
+        for right in mutable_spans[index + 1 :]:
+            if _spans_overlap(left, right):
+                raise ValueError(
+                    f"mutable buffers {left.name} and {right.name} must not overlap"
+                )
+        for right in read_only_spans:
+            if _spans_overlap(left, right):
+                raise ValueError(
+                    f"mutable buffer {left.name} must not overlap read-only "
+                    f"tensor {right.name}"
+                )
+
+
+@dataclass(frozen=True)
 class PreparedShortConv:
     query: ShortConvQuery
     device: torch.device
@@ -499,8 +614,6 @@ class PreparedShortConv:
         validate_static_tensors(self.query, self.device, tensors, allow_meta=allow_meta)
 
     def _check(self, tensors, *, scratch_storage=None):
-        from ..ple._contracts import _require_mutation_alias_contract
-
         self.validate_static_tensors(tensors)
         for name, tensor, alignment in zip(
             OPERANDS, tensors, self.query.input_alignments, strict=True
@@ -532,7 +645,7 @@ class PreparedShortConv:
             and name not in ("conv_state", "out")
             and tensor_map[name] is not None
         )
-        _require_mutation_alias_contract(mutable=mutable, read_only=read_only)
+        _require_disjoint_operands(mutable=mutable, read_only=read_only)
 
     def bind(
         self,
@@ -809,7 +922,9 @@ def make_plan(caps, *, invocation=None, override=None):
         **dict(invocation),
     )
     device = torch.device(caps.device)
-    if device.type == "cuda" and device.index is None:
+    if device.type != "cuda":
+        raise ValueError("short convolution requires a CUDA device")
+    if device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
 
     def jobs(config, detected):

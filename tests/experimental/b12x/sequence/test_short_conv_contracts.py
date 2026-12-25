@@ -356,6 +356,51 @@ def test_pipeline_fake_validates_static_metadata_under_fake_tensor_mode():
             plan.handle,
         )
 
+    # Non-CUDA plans must be rejected at declaration and before fake validation.
+    with pytest.raises(ValueError, match="CUDA device"):
+        short_conv.plan(
+            short_conv.Caps(
+                device="cpu",
+                mode="decode",
+                channels=32,
+                kernel_size=4,
+                dilation=1,
+                max_tokens=4,
+                max_seqs=2,
+                max_state_slots=4,
+                max_speculative_tokens=0,
+            )
+        )
+
+    cpu_plan = short_conv.plan(
+        short_conv.Caps(
+            device="cuda:0",
+            mode="decode",
+            channels=32,
+            kernel_size=4,
+            dilation=1,
+            max_tokens=4,
+            max_seqs=2,
+            max_state_slots=4,
+            max_speculative_tokens=0,
+        )
+    )
+    object.__setattr__(cpu_plan, "_device", torch.device("cpu"))
+    with FakeTensorMode():
+        cpu_fake_direct = _cpu_tensors(
+            channels=32, kernel_size=4, max_tokens=4, max_seqs=2, device="cpu"
+        )
+        with pytest.raises(ValueError, match="CUDA device"):
+            torch.ops.b12x.short_conv(
+                *(cpu_fake_direct[name] for name in OPERANDS),
+                cpu_plan.handle,
+            )
+    with pytest.raises(ValueError, match="CUDA device"):
+        torch.ops.b12x.short_conv(
+            *(meta_t[name] for name in OPERANDS),
+            cpu_plan.handle,
+        )
+
     # Released prepared plans must still fail closed.
     object.__setattr__(plan, "_prepared", SimpleNamespace(closed=True))
     with pytest.raises(RuntimeError, match="released"):
@@ -363,6 +408,58 @@ def test_pipeline_fake_validates_static_metadata_under_fake_tensor_mode():
             *(meta_t[name] for name in OPERANDS),
             plan.handle,
         )
+
+
+def test_disjoint_operands_allows_padded_gap_and_rejects_element_overlap():
+    # Padded 2D BF16 input (2, 32) stride (128, 1) occupies [0, 32) and [128, 160).
+    backing = torch.zeros((256,), dtype=torch.bfloat16)
+    x_padded = backing.as_strided((2, 32), (128, 1))
+    out_in_pad = backing[32 : 32 + 64].view(2, 32)
+    assert out_in_pad.is_contiguous()
+    prep._require_disjoint_operands(
+        mutable=(("out", out_in_pad),),
+        read_only=(("x", x_padded),),
+    )
+
+    # Overlapping row 0 or row 1 elements must raise.
+    out_hit_row0 = backing[16 : 16 + 64].view(2, 32)
+    out_hit_row1 = backing[96 : 96 + 64].view(2, 32)
+    for bad_out in (out_hit_row0, out_hit_row1):
+        with pytest.raises(ValueError, match="overlap"):
+            prep._require_disjoint_operands(
+                mutable=(("out", bad_out),),
+                read_only=(("x", x_padded),),
+            )
+
+    # Interleaved 3D slot-padded conv_state and 2D row-padded x: disjoint passes, overlap fails.
+    pool = torch.zeros((512,), dtype=torch.bfloat16)
+    state_padded = pool.as_strided((2, 32, 3), (256, 3, 1))  # [0, 96) and [256, 352)
+    x_in_state_gap = pool[96:].as_strided((2, 32), (256, 1))  # [96, 128) and [352, 384)
+    prep._require_disjoint_operands(
+        mutable=(("conv_state", state_padded),),
+        read_only=(("x", x_in_state_gap),),
+    )
+    x_hits_state = pool[80:].as_strided((2, 32), (256, 1))  # [80, 112) hits [0, 96)
+    with pytest.raises(ValueError, match="overlap"):
+        prep._require_disjoint_operands(
+            mutable=(("conv_state", state_padded),),
+            read_only=(("x", x_hits_state),),
+        )
+
+    # Unequal-period views where row 0 is disjoint ([96, 128)) and row 1 collides at element 256 ([256, 288)).
+    x_hits_later = pool[96:].as_strided((2, 32), (160, 1))
+    with pytest.raises(ValueError, match="overlap"):
+        prep._require_disjoint_operands(
+            mutable=(("conv_state", state_padded),),
+            read_only=(("x", x_hits_later),),
+        )
+
+    # Zero-numel operands sharing the same base address must not report overlap.
+    empty_view = backing[:0].view(0, 32)
+    prep._require_disjoint_operands(
+        mutable=(("out", empty_view),),
+        read_only=(("x", x_padded),),
+    )
 
 
 @contextmanager
@@ -687,6 +784,7 @@ def test_out_of_range_slot_ids_preserve_canary_pool_on_cuda(mode, spec, override
         (-2, 1),
         (3, 6),
         (2**31 - 1, -(2**31) + 2),
+        (1, -(2**31)),
     ],
 )
 def test_speculative_negative_num_tokens_and_oob_qsl_preserve_out_canaries_on_cuda(
@@ -721,12 +819,14 @@ def test_speculative_negative_num_tokens_and_oob_qsl_preserve_out_canaries_on_cu
         )
         assert torch.equal(out_view, torch.zeros_like(out_view))
 
-        # 2. Out-of-bounds or int32-wrapped query_start_loc must stay inside out_view.
+        # 2. Out-of-bounds or int32-wrapped query_start_loc must stay inside out_view
+        # and leave carried history and output rows intact whenever end <= start.
         b.x.fill_(2.0)
+        b.out.fill_(5.0)
         b.conv_state.fill_(7.0)
         b.query_start_loc.copy_(torch.tensor(list(qsl_pair), dtype=torch.int32))
         b.state_slot_ids.copy_(torch.tensor([0], dtype=torch.int64))
-        b.state_is_fresh.fill_(True)
+        b.state_is_fresh.fill_(False)
         b.num_seqs.fill_(1)
         b.num_tokens.fill_(max_tokens)
         short_conv.run(b)
@@ -735,6 +835,10 @@ def test_speculative_negative_num_tokens_and_oob_qsl_preserve_out_canaries_on_cu
         assert torch.equal(
             out_arena[2 + max_tokens :], torch.full_like(out_arena[:2], 9.0)
         )
+        if qsl_pair[0] < 0 or qsl_pair[0] >= max_tokens or qsl_pair[1] <= qsl_pair[0]:
+            assert torch.equal(b.conv_state, torch.full_like(b.conv_state, 7.0))
+        if qsl_pair[1] <= qsl_pair[0]:
+            assert torch.equal(out_view, torch.full_like(out_view, 5.0))
 
         # 3. Padded rows past num_tokens must remain deterministically zero even if
         # query_start_loc[num_seqs] exceeds num_tokens.
@@ -818,6 +922,53 @@ def test_overflow_num_seqs_and_num_tokens_clamped_safely_on_cuda():
     assert torch.equal(out_ovf, out_ref)
     assert torch.equal(state_ovf, state_ref)
 
+    # Plain decode: oversized num_tokens > request span with distinct padded inputs must
+    # commit only row 0 into slot 0 history and zero all non-owned output rows.
+    with _prepare_cuda_case(
+        mode="decode", channels=64, kernel_size=4, max_tokens=4, max_seqs=1
+    ) as b_pad:
+        for row_idx in range(4):
+            b_pad.x[row_idx].fill_(float(row_idx + 1))
+        b_pad.out.fill_(9.0)
+        b_pad.conv_state.fill_(7.0)
+        b_pad.query_start_loc.copy_(torch.tensor([0, 1], dtype=torch.int32))
+        b_pad.state_slot_ids.copy_(torch.tensor([0], dtype=torch.int64))
+        b_pad.state_is_fresh.fill_(True)
+        b_pad.num_seqs.fill_(1)
+        b_pad.num_tokens.fill_(5)
+        out_pad = short_conv.run(b_pad).clone()
+        state_pad = b_pad.conv_state.clone()
+        torch.cuda.synchronize()
+        assert torch.equal(out_pad[0], out_ref[0])
+        assert torch.equal(out_pad[1:], torch.zeros_like(out_pad[1:]))
+        assert torch.equal(
+            state_pad[0, :, -1],
+            torch.full_like(state_pad[0, :, -1], 1.0),
+        )
+        assert torch.equal(state_pad[0], state_ref[0])
+
+    # Plain decode with an empty trailing request [0, 1, 1] and oversized num_tokens must
+    # leave the empty request's slot untouched and zero its output row.
+    with _prepare_cuda_case(
+        mode="decode", channels=64, kernel_size=4, max_tokens=4, max_seqs=2
+    ) as b_empty:
+        for row_idx in range(4):
+            b_empty.x[row_idx].fill_(float(row_idx + 1))
+        b_empty.out.fill_(9.0)
+        b_empty.conv_state.fill_(7.0)
+        b_empty.query_start_loc.copy_(torch.tensor([0, 1, 1], dtype=torch.int32))
+        b_empty.state_slot_ids.copy_(torch.tensor([0, 1], dtype=torch.int64))
+        b_empty.state_is_fresh.fill_(True)
+        b_empty.num_seqs.fill_(2)
+        b_empty.num_tokens.fill_(5)
+        out_empty = short_conv.run(b_empty).clone()
+        state_empty = b_empty.conv_state.clone()
+        torch.cuda.synchronize()
+        assert torch.equal(out_empty[0], out_ref[0])
+        assert torch.equal(out_empty[1:], torch.zeros_like(out_empty[1:]))
+        assert torch.equal(state_empty[0], state_ref[0])
+        assert torch.equal(state_empty[1], torch.full_like(state_empty[1], 7.0))
+
     # Tiled prefill with max_tokens not divisible by token_block, poisoned trailing
     # QSL entries, and num_seqs/num_tokens > caps must match the in-range reference.
     qsl_pre_backing = torch.tensor(
@@ -863,9 +1014,9 @@ def test_overflow_num_seqs_and_num_tokens_clamped_safely_on_cuda():
         assert torch.equal(out_ovf, out_ref)
         assert torch.equal(state_ovf, state_ref)
 
-        # Malformed negative query_start or inverted query_end < query_start must
-        # not overwrite carried history or read negative gathered-state indices.
-        for bad_qsl in ([-3, 2, 2], [2, 1, 1]):
+        # Malformed negative query_start or inverted query_end < query_start (including
+        # int32 wrap start=1, end=INT32_MIN) must not overwrite carried history.
+        for bad_qsl in ([-3, 2, 2], [2, 1, 1], [1, -(2**31), -(2**31)]):
             b_ref.conv_state.fill_(6.0)
             b_ref.query_start_loc.copy_(torch.tensor(bad_qsl, dtype=torch.int32))
             b_ref.state_is_fresh.fill_(False)
@@ -902,6 +1053,76 @@ def test_run_rejects_aliased_binding_and_short_out_before_state_mutation_on_cuda
                 b.plan.handle,
             )
         assert torch.equal(b.conv_state, torch.full_like(b.conv_state, 5.0))
+
+    # Disjoint out inside row-padded x storage must succeed on both run and direct short_conv_out,
+    # while overlapping an active element of x must fail before mutating conv_state.
+    device = require_b12x()
+    shared = torch.zeros((256,), dtype=torch.bfloat16, device=device)
+    x_pad = shared.as_strided((2, 32), (128, 1))
+    out_gap = shared[32 : 32 + 64].view(2, 32)
+    out_hit = shared[96 : 96 + 64].view(2, 32)
+    with _prepare_cuda_case(
+        mode="prefill",
+        channels=32,
+        kernel_size=2,
+        max_tokens=2,
+        max_seqs=1,
+        x=x_pad,
+        out=out_gap,
+    ) as b_gap:
+        b_gap.x[0].fill_(1.5)
+        b_gap.x[1].fill_(2.5)
+        b_gap.conv_state.fill_(5.0)
+        b_gap.query_start_loc.copy_(torch.tensor([0, 2], dtype=torch.int32))
+        b_gap.state_slot_ids.copy_(torch.tensor([0], dtype=torch.int64))
+        b_gap.state_is_fresh.fill_(True)
+        b_gap.num_seqs.fill_(1)
+        b_gap.num_tokens.fill_(2)
+        out_via_run = short_conv.run(b_gap).clone()
+        state_via_run = b_gap.conv_state.clone()
+
+        b_gap.conv_state.fill_(5.0)
+        b_gap.out.zero_()
+        short_conv.short_conv_out(
+            *(getattr(b_gap, name) for name in OPERANDS),
+            b_gap.plan.handle,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(b_gap.out, out_via_run)
+        assert torch.equal(b_gap.conv_state, state_via_run)
+        assert torch.equal(
+            b_gap.conv_state[0, :, -1],
+            torch.full_like(b_gap.conv_state[0, :, -1], 2.5),
+        )
+
+        b_gap.conv_state.fill_(5.0)
+        with pytest.raises(ValueError, match="overlap"):
+            short_conv.short_conv_out(
+                *(
+                    out_hit if name == "out" else getattr(b_gap, name)
+                    for name in OPERANDS
+                ),
+                b_gap.plan.handle,
+            )
+        assert torch.equal(b_gap.conv_state, torch.full_like(b_gap.conv_state, 5.0))
+
+    # Cross-check against a separate contiguous-allocation reference.
+    with _prepare_cuda_case(
+        mode="prefill", channels=32, kernel_size=2, max_tokens=2, max_seqs=1
+    ) as b_contig:
+        b_contig.x[0].fill_(1.5)
+        b_contig.x[1].fill_(2.5)
+        b_contig.conv_state.fill_(5.0)
+        b_contig.query_start_loc.copy_(torch.tensor([0, 2], dtype=torch.int32))
+        b_contig.state_slot_ids.copy_(torch.tensor([0], dtype=torch.int64))
+        b_contig.state_is_fresh.fill_(True)
+        b_contig.num_seqs.fill_(1)
+        b_contig.num_tokens.fill_(2)
+        out_contig = short_conv.run(b_contig).clone()
+        state_contig = b_contig.conv_state.clone()
+        torch.cuda.synchronize()
+        assert torch.equal(out_via_run, out_contig)
+        assert torch.equal(state_via_run, state_contig)
 
 
 @pytest.mark.parametrize(

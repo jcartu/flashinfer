@@ -461,11 +461,12 @@ class SpeculativeDecodeShortConvKernel:
                 rollback = accepted - Int32(1)
             if rollback > Int32(self.max_speculative):
                 rollback = Int32(self.max_speculative)
-            query_length = query_end - query_start
+            query_start_i64 = Int64(query_start)
+            query_length = Int64(query_end) - query_start_i64
             full_q = (
-                query_length == Int32(self.max_q_len)
-                and query_start >= Int32(0)
-                and query_start <= eff_tokens - Int32(self.max_q_len)
+                query_length == Int64(self.max_q_len)
+                and query_start_i64 >= Int64(0)
+                and query_start_i64 <= Int64(eff_tokens) - Int64(self.max_q_len)
             )
 
             hist = cute.make_rmem_tensor(
@@ -543,11 +544,11 @@ class SpeculativeDecodeShortConvKernel:
                     ) * Int64(2)
                     for rel in cutlass.range_constexpr(self.max_q_len):
                         qx = Uint32(0)
-                        tok_i = query_start + Int32(rel)
+                        tok_i = query_start_i64 + Int64(rel)
                         if (
-                            Int32(rel) < query_length
-                            and tok_i >= Int32(0)
-                            and tok_i < Int32(self.max_tokens)
+                            Int64(rel) < query_length
+                            and tok_i >= Int64(0)
+                            and tok_i < Int64(self.max_tokens)
                             and (const_expr(self.exact_channels) or c_ok)
                         ):
                             qx = _ld_global_nc_b16(
@@ -558,7 +559,7 @@ class SpeculativeDecodeShortConvKernel:
                         query[rel] = qx
                 elif not full_q:
                     for rel in cutlass.range_constexpr(self.max_q_len):
-                        if Int32(rel) >= query_length:
+                        if Int64(rel) >= query_length:
                             query[rel] = Uint32(0)
             else:
                 q_row_base = (
@@ -578,11 +579,11 @@ class SpeculativeDecodeShortConvKernel:
                 else:
                     for rel in cutlass.range_constexpr(self.max_q_len):
                         qval = Uint32(0)
-                        tok_i = query_start + Int32(rel)
+                        tok_i = query_start_i64 + Int64(rel)
                         if (
-                            Int32(rel) < query_length
-                            and tok_i >= Int32(0)
-                            and tok_i < Int32(self.max_tokens)
+                            Int64(rel) < query_length
+                            and tok_i >= Int64(0)
+                            and tok_i < Int64(self.max_tokens)
                             and (const_expr(self.exact_channels) or c_ok)
                         ):
                             qval = _ld_global_nc_b16(
@@ -608,9 +609,9 @@ class SpeculativeDecodeShortConvKernel:
             scval = Uint32(0)
             if (
                 live
-                and query_length > Int32(0)
-                and query_start >= Int32(0)
-                and query_start < Int32(self.max_tokens)
+                and query_length > Int64(0)
+                and query_start_i64 >= Int64(0)
+                and query_start_i64 < Int64(self.max_tokens)
             ):
                 if const_expr(self.direct_cap4):
                     if const_expr(self.exact_channels) or c_ok:
@@ -739,11 +740,11 @@ class SpeculativeDecodeShortConvKernel:
                         )
             else:
                 for rel in cutlass.range_constexpr(self.max_q_len):
-                    tok_o = query_start + Int32(rel)
+                    tok_o = query_start_i64 + Int64(rel)
                     if (
-                        Int32(rel) < query_length
-                        and tok_o >= Int32(0)
-                        and tok_o < eff_tokens
+                        Int64(rel) < query_length
+                        and tok_o >= Int64(0)
+                        and tok_o < Int64(eff_tokens)
                         and (const_expr(self.exact_channels) or c_ok)
                     ):
                         acc = Float32(0.0)

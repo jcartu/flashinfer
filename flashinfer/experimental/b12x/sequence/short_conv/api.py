@@ -192,6 +192,8 @@ def _pipeline_fake(
         device = torch.device(plan._device)
     else:
         raise RuntimeError("sequence.short_conv plan has no target device")
+    if device.type != "cuda":
+        raise ValueError("short convolution requires a CUDA device")
     validate_static_tensors(
         plan.query,
         device,

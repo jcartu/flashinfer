@@ -41,13 +41,20 @@ def _decode_short_conv_kernel(
         start = tl.load(query_start_loc_ptr + middle, mask=token_live, other=0)
         low = tl.where(start <= token, middle, low)
         high = tl.where(start <= token, high, middle)
+    req_start = tl.load(query_start_loc_ptr + low, mask=token_live, other=0).to(
+        tl.int64
+    )
+    req_end = tl.load(query_start_loc_ptr + low + 1, mask=token_live, other=0).to(
+        tl.int64
+    )
+    token_owned = (token.to(tl.int64) == req_start) & (req_end > req_start)
     slot = tl.load(state_slot_ids_ptr + low, mask=token_live, other=-1).to(tl.int64)
     fresh = tl.load(state_is_fresh_ptr + low, mask=token_live, other=True).to(tl.int1)
     if MAX_STATE_SLOTS is not None:
         slot_valid = (slot >= 0) & (slot < MAX_STATE_SLOTS)
     else:
         slot_valid = slot >= 0
-    live = token_live & slot_valid
+    live = token_live & token_owned & slot_valid
     STATE_LENGTH: tl.constexpr = DILATION * (KERNEL_SIZE - 1)
     state_offsets = slot * STATE_SLOT_STRIDE + channels.to(tl.int64) * STATE_LENGTH
 
@@ -172,13 +179,11 @@ def _speculative_decode_short_conv_kernel(
         )
         query_start = tl.load(
             query_start_loc_ptr + request, mask=request_live, other=0
-        ).to(tl.int32)
-        query_length = (
-            tl.load(query_start_loc_ptr + request + 1, mask=request_live, other=0).to(
-                tl.int32
-            )
-            - query_start
-        )
+        ).to(tl.int64)
+        query_end = tl.load(
+            query_start_loc_ptr + request + 1, mask=request_live, other=0
+        ).to(tl.int64)
+        query_length = query_end - query_start
         state_base = (
             slot * stride_state_slot + channels.to(tl.int64) * stride_state_channel
         )
@@ -252,7 +257,7 @@ def _speculative_decode_short_conv_kernel(
                 request_live
                 & (relative < query_length)
                 & (token_index >= 0)
-                & (token_index < eff_tokens)
+                & (token_index < eff_tokens.to(tl.int64))
             )
             tl.store(
                 out_ptr + token_index.to(tl.int64) * CHANNELS + channels.to(tl.int64),
@@ -437,8 +442,8 @@ def _short_conv_kernel(
         query_start_loc_ptr + request,
         mask=live,
         other=0,
-    ).to(tl.int32)
-    query_relative = token - query_start
+    ).to(tl.int64)
+    query_relative = token.to(tl.int64) - query_start
 
     accumulator = tl.zeros((BLOCK_C,), tl.float32)
     for tap in tl.static_range(0, KERNEL_SIZE):
@@ -545,15 +550,21 @@ def _short_conv_tiled_kernel(
         slot_valid = slot >= 0
     live = token_live & (request >= 0) & slot_valid
     query_start = tl.load(query_start_loc_ptr + request, mask=live, other=0).to(
-        tl.int32
+        tl.int64
     )
-    query_relative = tokens - query_start
+    query_relative = tokens.to(tl.int64) - query_start
 
     accumulator = tl.zeros((BLOCK_T, BLOCK_C), tl.float32)
     # Only tokens within the first taps of their request read carried history;
     # tiles without such a token skip that gather.
     history_reach = (KERNEL_SIZE - 1) * DILATION
-    if tl.min(tl.where(live, query_relative, history_reach), axis=0) < history_reach:
+    if (
+        tl.min(
+            tl.where(live, query_relative, tl.full((), history_reach, tl.int64)),
+            axis=0,
+        )
+        < history_reach
+    ):
         for tap in tl.static_range(0, KERNEL_SIZE):
             history_distance = (KERNEL_SIZE - 1 - tap) * DILATION
             source_relative = query_relative - history_distance
@@ -664,11 +675,11 @@ def _update_state_kernel(
         slot_valid = slot >= 0
     live = request_live & slot_valid
     query_start = tl.load(query_start_loc_ptr + request, mask=request_live, other=0).to(
-        tl.int32
+        tl.int64
     )
     query_end = tl.load(
         query_start_loc_ptr + request + 1, mask=request_live, other=0
-    ).to(tl.int32)
+    ).to(tl.int64)
     query_length = query_end - query_start
     start_valid = query_start >= 0
     if MAX_TOKENS is not None:
@@ -683,7 +694,7 @@ def _update_state_kernel(
     else:
         request_decode = request_live & DECODE
 
-    query_length_i64 = query_length.to(tl.int64)
+    query_length_i64 = query_length
     for position in tl.static_range(0, STATE_LENGTH):
         if DECODE or MIXED:
             commit_current = tl.where(query_length > 0, 1, 0).to(tl.int64)
