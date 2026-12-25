@@ -33,7 +33,9 @@ def streaming_reference(
     """Return fixed-row outputs and mutate a CPU-oracle state dictionary.
 
     ``state`` maps stable IDs to (absolute_even_position, value, gate). Starts
-    and the other metadata are host lists of the live packed request rows.
+    and the other metadata are host lists of the live packed request rows. The
+    native ratio-2 commit kernel executes one CTA per request in parallel, so
+    active ``state_ids`` in a native batch must be unique.
     """
     out = torch.zeros(values.shape, dtype=torch.bfloat16, device=values.device)
     emitted = torch.zeros(values.shape[0], dtype=torch.bool, device=values.device)

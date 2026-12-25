@@ -1,7 +1,7 @@
 """Prepared public API for native CSA compression."""
 
 from b12x.preparation import Plan
-from b12x._lib.gating import has_cutlass_dsl
+from b12x._lib.gating import default_is_supported
 from . import reference
 from ._impl import (
     SUPPORTS_STRIDED_VG,
@@ -18,8 +18,7 @@ from ._tuning import MlaCompressQuery, TUNING
 
 
 def is_supported(device=None):
-    del device
-    return has_cutlass_dsl()
+    return default_is_supported(device=device)
 
 
 __all__ = [

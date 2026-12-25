@@ -158,7 +158,7 @@ class _Compress:
                 low = Int32(0)
                 high = nr
                 while low < high:
-                    mid = (low + high) // 2
+                    mid = low + (high - low) // 2
                     if Int32(starts[mid + 1]) <= token:
                         low = mid + 1
                     else:
@@ -169,10 +169,12 @@ class _Compress:
                     state_id = Int64(state_ids[low])
                     start_position = Int64(positions[low])
                     if first >= 0 and first <= token and end <= nt and token < end:
+                        span = Int64(end - first - 1)
                         if (
                             state_id >= 0
                             and state_id < Int64(self.max_states)
                             and start_position >= 0
+                            and start_position <= Int64(9223372036854775807) - span
                         ):
                             position = start_position + Int64(token - first)
                             valid = Boolean(True)
@@ -430,12 +432,14 @@ class _Compress:
                 sid = Int64(state_ids[request])
                 start_position = Int64(positions[request])
                 if first >= 0 and end > first and end <= nt:
+                    span = Int64(end - first - 1)
                     if (
                         sid >= 0
                         and sid < Int64(self.max_states)
                         and start_position >= 0
+                        and start_position <= Int64(9223372036854775807) - span
                     ):
-                        last_position = start_position + Int64(end - first - 1)
+                        last_position = start_position + span
                         tag = Int64(-1)
                         if last_position % Int64(2) == 0:
                             tag = last_position
@@ -638,7 +642,7 @@ def _compile_compress_no_commit(
             Int32(512),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.mla_compress.cute_no_commit", 3, key
+                "attention.mla_compress.cute_no_commit", 4, key
             ),
         )
 
@@ -666,7 +670,7 @@ def compile_compress(ratio, max_tokens, max_requests, max_states, device_index):
             Int32(512),
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "attention.mla_compress.cute", 4, key
+                "attention.mla_compress.cute", 5, key
             ),
         )
     if ratio != 2:

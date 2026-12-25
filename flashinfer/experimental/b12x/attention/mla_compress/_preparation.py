@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import torch
+
 from b12x._lib.program_cache import program_cache
 from b12x._lib.utils.pdl import sm120_small_grid_pdl_enabled
 from ._tuning import MlaCompressQuery, TUNING
@@ -27,6 +29,8 @@ def compile_mla_compress(query_payload, device_ordinal):
 
 
 def make_plan(caps: Caps, *, invocation=FrozenMapping(), override=None):
+    if not isinstance(caps, Caps):
+        raise TypeError("caps must be mla_compress.Caps")
     invocation = FrozenMapping(invocation)
     if invocation:
         raise ValueError("MLA compression has no invocation metadata")
@@ -52,8 +56,22 @@ def make_plan(caps: Caps, *, invocation=FrozenMapping(), override=None):
         return MemoryRequirements()
 
     def materialize(selection, device):
-        compiled = compile_mla_compress(TUNING.encode_query(query), device.ordinal)
-        load_programs(compiled)
+        del selection
+        ordinal = device.ordinal
+        if ordinal is None:
+            raise RuntimeError("MLA compression requires a CUDA device")
+        if isinstance(ordinal, bool) or not isinstance(ordinal, int) or ordinal < 0:
+            raise ValueError(
+                f"MLA compression requires a non-negative integer CUDA ordinal, got {ordinal!r}"
+            )
+        if ordinal != caps.device.index:
+            raise ValueError(
+                f"MLA compression plan targets {caps.device}, got CUDA ordinal {ordinal}"
+            )
+        cuda_device = torch.device("cuda", ordinal)
+        with torch.cuda.device(cuda_device):
+            compiled = compile_mla_compress(TUNING.encode_query(query), ordinal)
+            load_programs(compiled)
         return _State(caps, compiled)
 
     return Plan(
