@@ -222,6 +222,39 @@ def _run_fake(
     workspace,
     handle,
 ):
+    from ._tuning import CHUNK_TOKENS
+
+    query = query_from_call(
+        x,
+        dt,
+        A,
+        B,
+        C,
+        D,
+        dt_bias,
+        state,
+        cu_seqlens,
+        initial_state_indices,
+        final_state_indices,
+        state_is_fresh,
+        num_seqs,
+        num_tokens,
+        out=out,
+    )
+    if query.max_tokens >= CHUNK_TOKENS:
+        from ._chunked import workspace_elements
+
+        required_workspace = workspace_elements(query) * 4
+        if (
+            not isinstance(workspace, torch.Tensor)
+            or workspace.device != x.device
+            or workspace.dtype != torch.uint8
+            or not workspace.is_contiguous()
+            or workspace.numel() < required_workspace
+        ):
+            raise ValueError(
+                f"Mamba requires {required_workspace} bytes of aligned caller-owned CUDA scratch"
+            )
     return None
 
 

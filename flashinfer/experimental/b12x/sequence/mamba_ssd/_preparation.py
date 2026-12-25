@@ -86,7 +86,7 @@ class _State:
         _validate_aliases(operands)
         if self.required_workspace:
             if (
-                workspace is None
+                not isinstance(workspace, torch.Tensor)
                 or workspace.device != self.device
                 or workspace.dtype != torch.uint8
                 or not workspace.is_contiguous()
@@ -147,12 +147,16 @@ def plan(query: MambaQuery, *, device, invocation=FrozenMapping(), override=None
         )
 
     def materialize(selection, detected):
-        state = compile_pipeline(
-            _compile_query_payload(query),
-            FrozenMapping(TUNING.encode_config(selection.config)),
-            detected.ordinal,
-        )
-        load_programs(state)
+        if detected.ordinal is None:
+            raise RuntimeError("Mamba requires a CUDA device")
+        target = torch.device("cuda", detected.ordinal)
+        with torch.cuda.device(target):
+            state = compile_pipeline(
+                _compile_query_payload(query),
+                FrozenMapping(TUNING.encode_config(selection.config)),
+                detected.ordinal,
+            )
+            load_programs(state)
         return state
 
     def memory(config, detected):

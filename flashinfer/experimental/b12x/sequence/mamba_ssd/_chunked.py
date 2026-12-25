@@ -71,8 +71,10 @@ class _Chunked(_Scan):
         )
 
     @cute.jit
-    def locate(self, chunk: Int32, cu: cute.Pointer, ns: cute.Pointer):
-        lo, hi = Int32(0), Int32(ns[0])
+    def locate(
+        self, chunk: Int32, cu: cute.Pointer, ns: cute.Pointer, seq_capacity: Int32
+    ):
+        lo, hi = Int32(0), cutlass.min(Int32(ns[0]), seq_capacity)
         while lo + Int32(1) < hi:
             mid = lo + (hi - lo) // Int32(2)
             if Int64(Int32(cu[mid]) // Int32(CHUNK)) + Int64(mid) <= Int64(chunk):
@@ -86,10 +88,10 @@ class _Chunked(_Scan):
         next64 = Int64(next_start)
         tile = Int32(0)
         end = Int32(0)
-        if local >= Int64(0) and tile64 < next64:
+        if start >= Int32(0) and local >= Int64(0) and tile64 < next64:
             tile = Int32(tile64)
             end = tile + Int32(cutlass.min(next64 - tile64, Int64(CHUNK)))
-        return lo, tile, end
+        return lo, start, next_start, tile, end
 
     @cute.jit
     def __call__(
@@ -132,6 +134,7 @@ class _Chunked(_Scan):
             num_seqs,
             num_tokens,
             work,
+            seq_capacity,
             token_capacity,
             slot_capacity,
             xs,
@@ -151,6 +154,7 @@ class _Chunked(_Scan):
             num_seqs,
             num_tokens,
             work,
+            seq_capacity,
             token_capacity,
             slot_capacity,
             ss,
@@ -169,6 +173,7 @@ class _Chunked(_Scan):
             num_seqs,
             num_tokens,
             work,
+            seq_capacity,
             token_capacity,
             slot_capacity,
             bs,
@@ -190,6 +195,7 @@ class _Chunked(_Scan):
             num_tokens,
             out,
             work,
+            seq_capacity,
             token_capacity,
             slot_capacity,
             xs,
@@ -215,6 +221,7 @@ class _Chunked(_Scan):
         ns: cute.Pointer,
         nt: cute.Pointer,
         work: cute.Pointer,
+        seq_capacity: Int32,
         token_capacity: Int32,
         slot_capacity: Int64,
         xs: Int64,
@@ -225,13 +232,18 @@ class _Chunked(_Scan):
         tid, _, _ = cute.arch.thread_idx()
         chunk, head, tid = Int32(chunk), Int32(head), Int32(tid)
         warp, lane = tid // 32, tid % 32
-        if ns[0] > 0:
-            seq, tile, end = self.locate(chunk, cu, ns)
+        if ns[0] > 0 and seq_capacity > 0:
+            seq, seq_start, seq_end, tile, end = self.locate(
+                chunk, cu, ns, seq_capacity
+            )
             if (
-                tile >= 0
+                seq_start >= 0
+                and seq_end > seq_start
+                and seq_end <= nt[0]
+                and seq_end <= token_capacity
+                and tile >= seq_start
                 and end > tile
-                and end <= nt[0]
-                and end <= token_capacity
+                and end <= seq_end
                 and src[seq] >= 0
                 and src[seq] < slot_capacity
                 and dst[seq] >= 0
@@ -479,6 +491,7 @@ class _Chunked(_Scan):
         ns: cute.Pointer,
         nt: cute.Pointer,
         work: cute.Pointer,
+        seq_capacity: Int32,
         token_capacity: Int32,
         slot_capacity: Int64,
         ss: Int64,
@@ -492,7 +505,7 @@ class _Chunked(_Scan):
         end = Int32(0)
         source = Int64(0)
         destination = Int64(0)
-        if seq < ns[0]:
+        if seq < ns[0] and seq < seq_capacity:
             start, end = Int32(cu[seq]), Int32(cu[seq + 1])
             source, destination = Int64(src[seq]), Int64(dst[seq])
             valid_seq = (
@@ -747,6 +760,7 @@ class _Chunked(_Scan):
         ns: cute.Pointer,
         nt: cute.Pointer,
         work: cute.Pointer,
+        seq_capacity: Int32,
         token_capacity: Int32,
         slot_capacity: Int64,
         bs: Int64,
@@ -757,13 +771,18 @@ class _Chunked(_Scan):
         chunk, group, tid = Int32(chunk), Int32(group), Int32(tid)
         warp, lane = tid // 32, tid % 32
         query_warp, value_warp = warp // 2, warp % 2
-        if ns[0] > 0:
-            seq, tile, end = self.locate(chunk, cu, ns)
+        if ns[0] > 0 and seq_capacity > 0:
+            seq, seq_start, seq_end, tile, end = self.locate(
+                chunk, cu, ns, seq_capacity
+            )
             if (
-                tile >= 0
+                seq_start >= 0
+                and seq_end > seq_start
+                and seq_end <= nt[0]
+                and seq_end <= token_capacity
+                and tile >= seq_start
                 and end > tile
-                and end <= nt[0]
-                and end <= token_capacity
+                and end <= seq_end
                 and src[seq] >= 0
                 and src[seq] < slot_capacity
                 and dst[seq] >= 0
@@ -906,6 +925,7 @@ class _Chunked(_Scan):
         nt: cute.Pointer,
         out: cute.Pointer,
         work: cute.Pointer,
+        seq_capacity: Int32,
         token_capacity: Int32,
         slot_capacity: Int64,
         xs: Int64,
@@ -940,13 +960,19 @@ class _Chunked(_Scan):
         valid_tile = Boolean(False)
         tile = Int32(0)
         end = Int32(0)
-        if ns[0] > 0:
-            seq, tile, end = self.locate(chunk, cu, ns)
+        if ns[0] > 0 and seq_capacity > 0:
+            seq, seq_start, seq_end, tile, end = self.locate(
+                chunk, cu, ns, seq_capacity
+            )
             valid_tile = (
-                tile >= 0
+                seq_start >= 0
+                and seq_end > seq_start
+                and seq_end <= nt[0]
+                and seq_end <= token_capacity
+                and tile >= seq_start
+                and end > tile
+                and end <= seq_end
                 and end - tile > half * Int32(self.output_rows)
-                and end <= nt[0]
-                and end <= token_capacity
                 and src[seq] >= 0
                 and src[seq] < slot_capacity
                 and dst[seq] >= 0
@@ -1360,7 +1386,7 @@ def compile_chunked(geometry, config_payload, ordinal):
             *[Int64(1) for _ in range(5)],
             current_cuda_stream(),
             compile_spec=KernelCompileSpec.from_key(
-                "sequence.mamba_ssd.chunked", 4, key
+                "sequence.mamba_ssd.chunked", 5, key
             ),
         )
     return attach_programs(Program(raw, types), raw)

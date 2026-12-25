@@ -120,7 +120,7 @@ def test_mamba_ssd_state_streaming_source_contract() -> None:
     assert "st_global_v4_f32" in carry_calls
 
     assert 'KernelCompileSpec.from_key("sequence.mamba_ssd", 3, key)' in ksrc
-    assert '"sequence.mamba_ssd.chunked", 4, key' in csrc
+    assert '"sequence.mamba_ssd.chunked", 5, key' in csrc
 
 
 def _require_sm12x_gpu():
