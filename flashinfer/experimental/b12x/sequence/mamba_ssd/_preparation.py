@@ -10,7 +10,7 @@ from b12x._lib.utils.pdl import sm120_consumer_pdl_enabled
 from b12x._lib.scratch import ScratchBufferSpec
 from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
 
-from ._tuning import CHUNK_TOKENS, MambaQuery, TUNING
+from ._tuning import CHUNK_TOKENS, MambaQuery, TUNING, required_workspace_bytes
 
 
 def _compile_query_payload(query: MambaQuery) -> FrozenMapping:
@@ -27,12 +27,13 @@ class _State:
 
     @property
     def required_workspace(self):
-        from ._chunked import workspace_elements
-
-        return (
-            workspace_elements(self.query) * 4
-            if self.query.max_tokens >= CHUNK_TOKENS
-            else 0
+        return required_workspace_bytes(
+            self.query.heads,
+            self.query.groups,
+            self.query.head_dim,
+            self.query.dstate,
+            self.query.max_tokens,
+            self.query.max_seqs,
         )
 
     def run(
@@ -55,7 +56,12 @@ class _State:
         out,
         workspace=None,
     ):
-        from .api import query_from_call, _overlap, _validate_aliases
+        from .api import (
+            query_from_call,
+            _overlap,
+            _validate_aliases,
+            _validate_workspace,
+        )
         from ._kernel import launch
 
         tensors = (
@@ -85,17 +91,12 @@ class _State:
         operands = (*tensors, out)
         _validate_aliases(operands)
         if self.required_workspace:
-            if (
-                not isinstance(workspace, torch.Tensor)
-                or workspace.device != self.device
-                or workspace.dtype != torch.uint8
-                or not workspace.is_contiguous()
-                or workspace.numel() < self.required_workspace
-                or workspace.data_ptr() % 4
-            ):
-                raise ValueError(
-                    f"Mamba requires {self.required_workspace} bytes of aligned caller-owned CUDA scratch"
-                )
+            _validate_workspace(
+                workspace,
+                self.required_workspace,
+                self.device,
+                check_alignment=True,
+            )
             if any(_overlap(workspace, t) for t in operands):
                 raise ValueError("Mamba scratch must not alias operands")
             operands = (*operands, workspace)
@@ -161,18 +162,24 @@ def plan(query: MambaQuery, *, device, invocation=FrozenMapping(), override=None
 
     def memory(config, detected):
         del config
-        from ._chunked import workspace_elements
-
+        req_bytes = required_workspace_bytes(
+            query.heads,
+            query.groups,
+            query.head_dim,
+            query.dstate,
+            query.max_tokens,
+            query.max_seqs,
+        )
         return MemoryRequirements(
             scratch=(
                 ScratchBufferSpec(
                     name="workspace",
-                    shape=(workspace_elements(query) * 4,),
+                    shape=(req_bytes,),
                     dtype=torch.uint8,
                     device=torch.device("cuda", detected.ordinal),
                 ),
             )
-            if query.max_tokens >= CHUNK_TOKENS
+            if req_bytes
             else ()
         )
 

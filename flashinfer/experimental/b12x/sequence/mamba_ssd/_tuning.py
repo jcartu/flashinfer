@@ -18,6 +18,29 @@ PREPARE_WARP_CHOICES = (4, 8, 16, 32)
 CARRY_ELEMENT_CHOICES = (1, 2, 4, 8, 16, 32, 64)
 OUTPUT_ROW_CHOICES = (16, 32, 64, 128)
 
+
+def chunk_capacity(max_tokens, max_seqs):
+    return max_tokens // CHUNK_TOKENS + max_seqs
+
+
+def workspace_elements_from_dims(heads, groups, head_dim, dstate, max_tokens, max_seqs):
+    return chunk_capacity(max_tokens, max_seqs) * (
+        heads * (head_dim * dstate + 2 * CHUNK_TOKENS)
+        + groups * CHUNK_TOKENS * CHUNK_TOKENS
+    )
+
+
+def required_workspace_bytes(heads, groups, head_dim, dstate, max_tokens, max_seqs):
+    if max_tokens < CHUNK_TOKENS:
+        return 0
+    return (
+        workspace_elements_from_dims(
+            heads, groups, head_dim, dstate, max_tokens, max_seqs
+        )
+        * 4
+    )
+
+
 _DEFAULT_PREPARE_WARPS = frozenset((8, 16, 32))
 _DEFAULT_CARRY_ELEMENTS = frozenset((4, 8, 16))
 _DEFAULT_OUTPUT_ROWS = frozenset((64, 128))

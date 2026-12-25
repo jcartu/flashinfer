@@ -5,8 +5,28 @@ import torch
 from b12x.preparation import plan_from_handle, require_prepared
 from ..._lib.gating import default_is_supported
 from . import META
-from ._tuning import MambaQuery, MambaConfig
+from ._tuning import MambaQuery, MambaConfig, required_workspace_bytes
 from .._shared.tensors import overlaps as _overlap
+
+
+def _validate_workspace(
+    workspace, required_bytes, device, *, check_alignment: bool = False
+):
+    if required_bytes <= 0:
+        return
+    bad = (
+        not isinstance(workspace, torch.Tensor)
+        or workspace.device != device
+        or workspace.dtype != torch.uint8
+        or not workspace.is_contiguous()
+        or workspace.numel() < required_bytes
+    )
+    if not bad and check_alignment:
+        bad = bool(workspace.data_ptr() % 4)
+    if bad:
+        raise ValueError(
+            f"Mamba requires {required_bytes} bytes of aligned caller-owned CUDA scratch"
+        )
 
 
 def _validate_aliases(tensors):
@@ -20,7 +40,23 @@ def _validate_aliases(tensors):
 
 
 def _validate(
-    x, dt, A, B, C, D, bias, state, cu, src, dst, fresh, num_seqs, num_tokens, out
+    x,
+    dt,
+    A,
+    B,
+    C,
+    D,
+    bias,
+    state,
+    cu,
+    src,
+    dst,
+    fresh,
+    num_seqs,
+    num_tokens,
+    out,
+    *,
+    allow_meta: bool = False,
 ):
     tensors = (
         x,
@@ -39,14 +75,20 @@ def _validate(
         num_tokens,
         out,
     )
-    if not x.is_cuda or any(t.device != x.device for t in tensors):
+    if allow_meta:
+        if x.device.type not in ("cuda", "meta") or any(
+            t.device != x.device for t in tensors
+        ):
+            raise ValueError("Mamba operands must share a CUDA or Meta device")
+    elif not x.is_cuda or any(t.device != x.device for t in tensors):
         raise ValueError("Mamba operands must share a CUDA device")
     if x.ndim != 3 or B.ndim != 3 or C.shape != B.shape or state.ndim != 4:
         raise ValueError(
             "Mamba requires token/head/channel inputs and slot/head/channel/state storage"
         )
     tokens, heads, dim = x.shape
-    if B.shape[0] != tokens or state.shape[1:] != (heads, dim, B.shape[2]):
+    groups, dstate = B.shape[1], B.shape[2]
+    if B.shape[0] != tokens or state.shape[1:] != (heads, dim, dstate):
         raise ValueError("Mamba token and state geometry do not match")
     if (
         dt.shape != (tokens, heads)
@@ -55,6 +97,12 @@ def _validate(
         or bias.shape != (heads,)
     ):
         raise ValueError("Mamba dt is [tokens, heads]; A, D, and bias are [heads]")
+    if tokens <= 0 or heads <= 0 or groups <= 0 or state.shape[0] <= 0:
+        raise ValueError("Mamba capacities must be positive")
+    if heads % groups or dim not in (64, 128) or dstate not in (64, 128):
+        raise ValueError(
+            "Mamba requires grouped heads and head/state dimensions of 64 or 128"
+        )
     if (
         x.dtype != torch.bfloat16
         or B.dtype != x.dtype
@@ -62,6 +110,14 @@ def _validate(
         or A.dtype != torch.float32
     ):
         raise TypeError("Mamba requires BF16 x/B/C and FP32 A")
+    for name, tensor in (
+        ("state_dtype", state),
+        ("dt_dtype", dt),
+        ("d_dtype", D),
+        ("bias_dtype", bias),
+    ):
+        if tensor.dtype not in (torch.bfloat16, torch.float32):
+            raise TypeError(f"Mamba {name} must be bfloat16 or float32")
     if out.shape != x.shape or out.dtype != x.dtype or not out.is_contiguous():
         raise ValueError("Mamba output must be contiguous BF16 with the input shape")
     for t in (x, B, C):
@@ -73,7 +129,12 @@ def _validate(
             raise ValueError(
                 "Mamba input heads and channels must be contiguous and rows nonoverlapping"
             )
-    if state.stride()[1:] != (dim * B.shape[2], B.shape[2], 1) or dt.stride(1) != 1:
+    if (
+        state.stride()[1:] != (dim * dstate, dstate, 1)
+        or state.stride(0) < heads * dim * dstate
+        or dt.stride(1) != 1
+        or dt.stride(0) < heads
+    ):
         raise ValueError("Mamba requires contiguous inner state and dt dimensions")
     if cu.ndim != 1 or cu.numel() < 2 or cu.dtype != torch.int32:
         raise ValueError(
@@ -222,9 +283,8 @@ def _run_fake(
     workspace,
     handle,
 ):
-    from ._tuning import CHUNK_TOKENS
-
-    query = query_from_call(
+    del handle
+    _validate(
         x,
         dt,
         A,
@@ -239,22 +299,18 @@ def _run_fake(
         state_is_fresh,
         num_seqs,
         num_tokens,
-        out=out,
+        out,
+        allow_meta=True,
     )
-    if query.max_tokens >= CHUNK_TOKENS:
-        from ._chunked import workspace_elements
-
-        required_workspace = workspace_elements(query) * 4
-        if (
-            not isinstance(workspace, torch.Tensor)
-            or workspace.device != x.device
-            or workspace.dtype != torch.uint8
-            or not workspace.is_contiguous()
-            or workspace.numel() < required_workspace
-        ):
-            raise ValueError(
-                f"Mamba requires {required_workspace} bytes of aligned caller-owned CUDA scratch"
-            )
+    required_workspace = required_workspace_bytes(
+        x.shape[1],
+        B.shape[1],
+        x.shape[2],
+        B.shape[2],
+        x.shape[0],
+        cu_seqlens.numel() - 1,
+    )
+    _validate_workspace(workspace, required_workspace, x.device)
     return None
 
 
@@ -281,10 +337,13 @@ def run(
     """Scan packed live requests and write final states to distinct destination slots.
 
     The caller supplies monotone boundaries within the live token count and
-    unique destination slots that do not overlap another request's source.
-    Fresh requests ignore their source bytes. Empty requests and negative
-    source/destination slots perform no writes. Unused output rows are preserved.
-    State and parameters remain alive until all captured replays have drained.
+    unique destination slots that do not overlap another request's source. On
+    the chunked path, live sequence counts are clamped to the bound sequence
+    capacity and any request with out-of-range boundaries or slot indices is
+    skipped cleanly across all stages. Fresh requests ignore their source
+    bytes. Empty requests and negative source/destination slots perform no
+    writes. Unused output rows are preserved. State and parameters remain
+    alive until all captured replays have drained.
     """
     _run(
         x,

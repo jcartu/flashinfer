@@ -7,13 +7,20 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch._dynamo.source import ConstantSource
 from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 from b12x.preparation import PreparationSession, PreparedCall
 from b12x.sequence import mamba_ssd
-from b12x.sequence.mamba_ssd import _chunked as mamba_chunked
 from b12x.sequence.mamba_ssd import _preparation as mamba_prep
-from b12x.sequence.mamba_ssd._tuning import MambaConfig, MambaQuery
+from b12x.sequence.mamba_ssd._tuning import (
+    MambaConfig,
+    MambaQuery,
+    required_workspace_bytes,
+)
+
+from ..conftest import require_b12x
 
 
 def _make_fake_mamba_operands(
@@ -161,6 +168,29 @@ def test_plan_materialize_scopes_cuda_device_and_rejects_cpu(monkeypatch):
 
 
 def test_run_fake_validates_metadata_and_chunked_workspace():
+    # Explicitly load the op registration so this test runs standalone in a fresh process.
+    import b12x.sequence.mamba_ssd.api as _mamba_api
+
+    del _mamba_api
+
+    # 1. Direct Meta dispatch preserves shape propagation while enforcing layout and workspace.
+    meta_short = _make_fake_mamba_operands(32, device="meta")
+    assert torch.ops.b12x.mamba_ssd_out(*meta_short, None, 0) is None
+
+    meta_chunked = _make_fake_mamba_operands(256, device="meta")
+    meta_req_bytes = required_workspace_bytes(8, 2, 64, 128, 256, 1)
+    meta_ws = torch.empty((meta_req_bytes,), dtype=torch.uint8, device="meta")
+    assert torch.ops.b12x.mamba_ssd_out(*meta_chunked, meta_ws, 0) is None
+    with pytest.raises(ValueError, match="aligned caller-owned CUDA scratch"):
+        torch.ops.b12x.mamba_ssd_out(*meta_chunked, None, 0)
+    with pytest.raises(ValueError, match="aligned caller-owned CUDA scratch"):
+        torch.ops.b12x.mamba_ssd_out(
+            *meta_chunked,
+            torch.empty((meta_req_bytes - 4,), dtype=torch.uint8, device="meta"),
+            0,
+        )
+
+    # 2. Concrete CUDA FakeTensor validation.
     with FakeTensorMode():
         short_ops = _make_fake_mamba_operands(32)
         assert torch.ops.b12x.mamba_ssd_out(*short_ops, None, 0) is None
@@ -179,10 +209,15 @@ def test_run_fake_validates_metadata_and_chunked_workspace():
         with pytest.raises(ValueError, match="contiguous BF16"):
             torch.ops.b12x.mamba_ssd_out(*bad_out, None, 0)
 
+        # Mixed CUDA and Meta operands fail device matching.
+        mixed_meta = list(short_ops)
+        mixed_meta[-1] = torch.empty_like(short_ops[-1], device="meta")
+        with pytest.raises(ValueError, match="CUDA or Meta device"):
+            torch.ops.b12x.mamba_ssd_out(*mixed_meta, None, 0)
+
         # Chunked path (>= 128 tokens) validates workspace presence, dtype, and capacity.
         chunked_ops = _make_fake_mamba_operands(256)
-        q_chunked = mamba_ssd.query_from_call(*chunked_ops[:-1], out=chunked_ops[-1])
-        req_bytes = mamba_chunked.workspace_elements(q_chunked) * 4
+        req_bytes = required_workspace_bytes(8, 2, 64, 128, 256, 1)
 
         valid_ws = torch.empty((req_bytes,), dtype=torch.uint8, device="cuda:0")
         assert torch.ops.b12x.mamba_ssd_out(*chunked_ops, valid_ws, 0) is None
@@ -198,10 +233,34 @@ def test_run_fake_validates_metadata_and_chunked_workspace():
         with pytest.raises(ValueError, match="aligned caller-owned CUDA scratch"):
             torch.ops.b12x.mamba_ssd_out(*chunked_ops, bad_dtype_ws, 0)
 
+    # 3. Symbolic token dimension (torch.SymInt) passes fake tracing on short and chunked paths.
+    shape_env = ShapeEnv()
+    with FakeTensorMode(shape_env=shape_env):
+        sym_short = shape_env.create_symintnode(
+            shape_env.create_symbol(32, source=ConstantSource("sym_short")),
+            hint=32,
+        )
+        assert isinstance(sym_short, torch.SymInt)
+        sym_short_ops = _make_fake_mamba_operands(sym_short)
+        assert torch.ops.b12x.mamba_ssd_out(*sym_short_ops, None, 0) is None
+
+        sym_chunked = shape_env.create_symintnode(
+            shape_env.create_symbol(256, source=ConstantSource("sym_chunked")),
+            hint=256,
+        )
+        assert isinstance(sym_chunked, torch.SymInt)
+        sym_chunked_ops = _make_fake_mamba_operands(sym_chunked)
+        sym_req_bytes = required_workspace_bytes(8, 2, 64, 128, sym_chunked, 1)
+        sym_ws = torch.empty((sym_req_bytes,), dtype=torch.uint8, device="cuda:0")
+        assert torch.ops.b12x.mamba_ssd_out(*sym_chunked_ops, sym_ws, 0) is None
+        with pytest.raises(ValueError, match="aligned caller-owned CUDA scratch"):
+            torch.ops.b12x.mamba_ssd_out(*sym_chunked_ops, None, 0)
+
 
 def test_chunked_clamps_num_seqs_to_max_seqs_without_oob_or_nan_state_on_cuda():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
+    require_b12x()
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(20261301)
 
@@ -410,6 +469,7 @@ def test_chunked_clamps_num_seqs_to_max_seqs_without_oob_or_nan_state_on_cuda():
 def test_chunked_rejects_out_of_range_and_negative_sequences_without_noncausal_writes_on_cuda():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
+    require_b12x()
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(20261302)
 
@@ -467,24 +527,28 @@ def test_chunked_rejects_out_of_range_and_negative_sequences_without_noncausal_w
         session.freeze()
 
         # Sequence [0, 256) with nt=200: carry skips it, so prepare/grouped_cb/output must too.
-        workspace.view(torch.float32).fill_(float("nan"))
+        workspace.fill_(0xA5)
+        scratch_before = workspace.clone()
         out.fill_(-31.0)
         state.copy_(state_sentinel)
         mamba_ssd.run(*args, out=out, plan=declaration, workspace=workspace)
         torch.cuda.synchronize(device)
         assert torch.all(out == -31.0)
         assert torch.all(state == 17.0)
+        assert torch.equal(workspace, scratch_before)
 
-        # Negative start [-64, 192) with nt=256: must also leave out and state untouched.
+        # Negative start [-64, 192) with nt=256: must also leave out, state, and scratch untouched.
         cu.copy_(torch.tensor([-64, 192], device=device, dtype=torch.int32))
         nt.fill_(256)
-        workspace.view(torch.float32).fill_(float("nan"))
+        workspace.fill_(0x5A)
+        scratch_before = workspace.clone()
         out.fill_(-31.0)
         state.copy_(state_sentinel)
         mamba_ssd.run(*args, out=out, plan=declaration, workspace=workspace)
         torch.cuda.synchronize(device)
         assert torch.all(out == -31.0)
         assert torch.all(state == 17.0)
+        assert torch.equal(workspace, scratch_before)
 
     # Case B: mixed batch where seq 0 [0, 160) is valid (<= 300) and seq 1 [160, 420) exceeds nt=300.
     tokens_mix = 512
@@ -566,6 +630,7 @@ def test_chunked_rejects_out_of_range_and_negative_sequences_without_noncausal_w
 def test_chunked_torch_compile_fullgraph_matches_eager_on_cuda():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
+    require_b12x()
     device = torch.device("cuda", torch.cuda.current_device())
     torch.manual_seed(20261303)
 
@@ -671,6 +736,43 @@ def test_chunked_torch_compile_fullgraph_matches_eager_on_cuda():
         compiled(state_compiled, out_compiled)
         torch.cuda.synchronize(device)
 
+        # Also trace with a symbolic token dimension matching the concrete prepared plan.
+        state_sym = state_init.clone()
+        out_sym = torch.full_like(x, -31.0)
+        x_sym = x.clone()
+        dt_sym = dt.clone()
+        B_sym = B.clone()
+        C_sym = C.clone()
+        for t in (x_sym, dt_sym, B_sym, C_sym, out_sym):
+            torch._dynamo.mark_dynamic(t, 0)
+
+        def _invoke_sym(x_in, dt_in, b_in, c_in, s, o):
+            return mamba_ssd.run(
+                x_in,
+                dt_in,
+                A,
+                b_in,
+                c_in,
+                D,
+                bias,
+                s,
+                cu,
+                src,
+                dst,
+                fresh,
+                ns,
+                nt,
+                out=o,
+                plan=declaration,
+                workspace=workspace,
+            )
+
+        compiled_sym = torch.compile(_invoke_sym, fullgraph=True)
+        compiled_sym(x_sym, dt_sym, B_sym, C_sym, state_sym, out_sym)
+        torch.cuda.synchronize(device)
+
     assert not torch.all(out_eager == -31.0)
     assert torch.equal(out_compiled, out_eager)
     assert torch.equal(state_compiled, state_eager)
+    assert torch.equal(out_sym, out_eager)
+    assert torch.equal(state_sym, state_eager)

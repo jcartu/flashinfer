@@ -37,16 +37,20 @@ from ._kernel import (
     split_f32x2_to_bf16x2_pair,
 )
 
-CHUNK = 128
+from ._tuning import (
+    CHUNK_TOKENS as CHUNK,
+    chunk_capacity as _chunk_capacity_from_dims,
+    workspace_elements_from_dims,
+)
 
 
 def chunk_capacity(q):
-    return q.max_tokens // CHUNK + q.max_seqs
+    return _chunk_capacity_from_dims(q.max_tokens, q.max_seqs)
 
 
 def workspace_elements(q):
-    return chunk_capacity(q) * (
-        q.heads * (q.head_dim * q.dstate + 2 * CHUNK) + q.groups * CHUNK * CHUNK
+    return workspace_elements_from_dims(
+        q.heads, q.groups, q.head_dim, q.dstate, q.max_tokens, q.max_seqs
     )
 
 
