@@ -406,6 +406,7 @@ def test_materialize_and_run_tensors_honor_selected_config_on_cpu(monkeypatch):
         compile_calls.append((dict(query_payload), dict(config_payload), ordinal))
         return ("prog0",)
 
+    monkeypatch.setattr(torch.cuda, "device", lambda _dev: nullcontext())
     monkeypatch.setattr(prep, "compile_pipeline", fake_compile)
     monkeypatch.setattr(prep, "load_programs", lambda programs: None)
     monkeypatch.setattr(
@@ -456,7 +457,6 @@ def test_materialize_and_run_tensors_honor_selected_config_on_cpu(monkeypatch):
 
             return _invoke
 
-    monkeypatch.setattr(torch.cuda, "device", lambda _dev: nullcontext())
     prefill_cfg = ShortConvConfig(
         backend="triton", block_c=64, token_block=16, num_warps=2
     )
@@ -497,12 +497,15 @@ def test_materialize_and_run_tensors_honor_selected_config_on_cpu(monkeypatch):
 
     assert launches[0][0] == "req" and launches[0][1] == (32, 1, 1)
     assert launches[1][0] == "prep" and launches[1][1] == (2, 4, 1)
-    assert launches[1][2][-1] == 64
+    assert launches[1][2][-2] == 64
+    assert launches[1][2][-1] == 4
     assert launches[2][0] == "conv" and launches[2][1] == (2, 4, 1)
     assert launches[2][2][12] == 64
     assert launches[2][2][14] == 16
     assert launches[3][0] == "upd" and launches[3][1] == (2, 4, 1)
-    assert launches[3][2][-2] == 64
+    assert launches[3][2][-4] == 64
+    assert launches[3][2][-2] == 4
+    assert launches[3][2][-1] == 32
 
 
 def test_tuning_module_imports_cleanly_without_cutlass_or_cuda_init():

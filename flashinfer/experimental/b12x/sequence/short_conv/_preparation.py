@@ -128,7 +128,7 @@ def _speculative_args(q: ShortConvQuery, block_c: int):
 
 
 _CUTE_SPEC_ID = "sequence.short_conv.speculative_decode"
-_CUTE_SPEC_VERSION = 3
+_CUTE_SPEC_VERSION = 4
 
 
 def _cute_spec_ptr_specs(q: ShortConvQuery):
@@ -149,7 +149,7 @@ def _cute_spec_ptr_specs(q: ShortConvQuery):
         (
             "conv_bias",
             b_type,
-            align_map["conv_bias"] if q.bias_dtype is not None else 16,
+            align_map["conv_bias"] if q.bias_dtype is not None else align_map["x"],
         ),
     )
 
@@ -192,6 +192,7 @@ def compile_pipeline(payload, config_payload, ordinal):
             from ._cute_kernel import SpeculativeDecodeShortConvKernel
 
             align_map = dict(zip(OPERANDS, q.input_alignments))
+            ptr_specs = _cute_spec_ptr_specs(q)
             kernel = SpeculativeDecodeShortConvKernel(
                 channels=q.channels,
                 kernel_size=q.kernel_size,
@@ -203,6 +204,7 @@ def compile_pipeline(payload, config_payload, ordinal):
                 input_row_stride=q.input_row_stride,
                 max_seqs=q.max_seqs,
                 max_tokens=q.max_tokens,
+                max_state_slots=q.max_state_slots,
                 round_before_silu=q.round_before_silu,
                 weight_is_fp32=q.weight_dtype == "float32",
                 has_bias=q.bias_dtype is not None,
@@ -214,7 +216,7 @@ def compile_pipeline(payload, config_payload, ordinal):
             )
             fake_ptrs = tuple(
                 make_ptr(dt, 16, cute.AddressSpace.gmem, assumed_align=align)
-                for _, dt, align in _cute_spec_ptr_specs(q)
+                for _, dt, align in ptr_specs
             )
             key = (
                 q.channels,
@@ -225,12 +227,11 @@ def compile_pipeline(payload, config_payload, ordinal):
                 q.input_row_stride,
                 q.max_seqs,
                 q.max_tokens,
+                q.max_state_slots,
                 q.round_before_silu,
                 q.weight_dtype,
                 q.bias_dtype,
-                align_map["conv_state"] >= 16,
-                align_map["conv_weight"] >= 16,
-                align_map["query_start_loc"] >= 8,
+                tuple(align for _, _, align in ptr_specs),
                 c.block_c,
             )
             compiled = b12x_compile(
@@ -263,6 +264,7 @@ def compile_pipeline(payload, config_payload, ordinal):
                     *_speculative_args(q, c.block_c),
                     conv_bias_ptr=p["conv_bias"],
                     ROUND_CONV=q.round_before_silu,
+                    MAX_STATE_SLOTS=q.max_state_slots,
                     num_warps=c.num_warps,
                     grid=(q.max_seqs + 1, channel_grid),
                 ),
@@ -292,6 +294,8 @@ def compile_pipeline(payload, config_payload, ordinal):
                     c.block_c,
                     conv_bias_ptr=p["conv_bias"],
                     ROUND_CONV=q.round_before_silu,
+                    MAX_SEQS=q.max_seqs,
+                    MAX_STATE_SLOTS=q.max_state_slots,
                     num_warps=c.num_warps,
                     grid=(q.max_tokens, channel_grid),
                 ),
@@ -304,6 +308,7 @@ def compile_pipeline(payload, config_payload, ordinal):
                 p["num_tokens"],
                 p["request_ids"],
                 q.max_tokens,
+                MAX_SEQS=q.max_seqs,
                 num_warps=1,
                 grid=(q.max_tokens,),
             ),
@@ -316,6 +321,7 @@ def compile_pipeline(payload, config_payload, ordinal):
                 p["num_seqs"],
                 p["gathered_state"],
                 *_state_args(q, c.block_c),
+                MAX_STATE_SLOTS=q.max_state_slots,
                 num_warps=state_warps,
                 grid=(q.max_seqs, channel_grid),
             ),
@@ -338,6 +344,7 @@ def compile_pipeline(payload, config_payload, ordinal):
                 q.max_tokens,
                 conv_bias_ptr=p["conv_bias"],
                 ROUND_CONV=q.round_before_silu,
+                MAX_STATE_SLOTS=q.max_state_slots,
                 num_warps=c.num_warps,
                 grid=(token_tiles, channel_grid),
             )
@@ -360,6 +367,8 @@ def compile_pipeline(payload, config_payload, ordinal):
                 q.input_row_stride,
                 conv_bias_ptr=p["conv_bias"],
                 ROUND_CONV=q.round_before_silu,
+                MAX_STATE_SLOTS=q.max_state_slots,
+                MAX_TOKENS=q.max_tokens,
                 num_warps=c.num_warps,
                 grid=(q.max_tokens, channel_grid),
             ),
@@ -373,6 +382,8 @@ def compile_pipeline(payload, config_payload, ordinal):
                 p["conv_state"],
                 *_state_args(q, c.block_c),
                 q.input_row_stride,
+                MAX_STATE_SLOTS=q.max_state_slots,
+                MAX_TOKENS=q.max_tokens,
                 num_warps=state_warps,
                 grid=(q.max_seqs, channel_grid),
             ),
@@ -399,26 +410,126 @@ class PreparedShortConv:
     programs: tuple
     config: ShortConvConfig
 
-    def _check(self, tensors):
-        for name, tensor, alignment in zip(
-            OPERANDS, tensors, self.query.input_alignments
-        ):
-            if name == "conv_bias" and tensor is None and self.query.bias_dtype is None:
+    def validate_static_tensors(self, tensors, *, allow_meta: bool = False):
+        """Validate operand shapes, dtypes, devices, and strides without reading data_ptr."""
+        from ..ple._contracts import _require_conv_state_tensor, _require_tensor
+
+        q = self.query
+        tensor_map = dict(zip(OPERANDS, tensors, strict=True))
+        x = tensor_map["x"]
+        expected_device = (
+            torch.device("meta")
+            if allow_meta and isinstance(x, torch.Tensor) and x.device.type == "meta"
+            else self.device
+        )
+        shapes = {
+            "x": (q.max_tokens, q.channels),
+            "out": (q.max_tokens, q.channels),
+            "conv_weight": (q.channels, q.kernel_size),
+            "conv_bias": (q.channels,),
+            "query_start_loc": (q.max_seqs + 1,),
+            "num_seqs": (1,),
+            "num_tokens": (1,),
+            "gathered_state": (q.max_seqs, q.channels, q.state_length),
+            "request_ids": (q.max_tokens,),
+        }
+        for name in OPERANDS:
+            tensor = tensor_map[name]
+            if name == "conv_bias" and q.bias_dtype is None:
+                if tensor is not None:
+                    raise ValueError(
+                        "bias was not declared during short convolution preparation"
+                    )
                 continue
-            if (
-                tensor is None
-                or tensor.device != self.device
-                or _alignment(tensor) < alignment
-            ):
+            if name in ("conv_state", "x"):
+                continue
+            if not isinstance(tensor, torch.Tensor):
                 raise ValueError(
-                    f"short convolution {name} device/alignment differs from preparation"
+                    f"short convolution {name} must be a tensor, got {type(tensor).__name__}"
                 )
-        if tensors[0].stride() != (self.query.input_row_stride, 1):
+            dtype = (
+                torch.bool
+                if name in _BOOL
+                else torch.int32
+                if name in _I32
+                else torch.int64
+                if name == "state_slot_ids"
+                else getattr(torch, q.weight_dtype)
+                if name == "conv_weight"
+                else getattr(torch, q.bias_dtype)
+                if name == "conv_bias"
+                else torch.bfloat16
+            )
+            _require_tensor(
+                name,
+                tensor,
+                shape=shapes.get(name, (q.max_seqs,)),
+                dtype=dtype,
+                device=expected_device,
+            )
+        x = tensor_map["x"]
+        if (
+            not isinstance(x, torch.Tensor)
+            or x.shape != shapes["x"]
+            or x.dtype != torch.bfloat16
+            or x.device != expected_device
+        ):
+            raise ValueError(
+                "short convolution input must match declared BF16 shape and device"
+            )
+        if x.stride() != (q.input_row_stride, 1):
             raise ValueError("short convolution input strides differ from preparation")
-        if tuple(tensors[9].stride()) != self.query.state_strides:
+        conv_state = tensor_map["conv_state"]
+        if not isinstance(conv_state, torch.Tensor):
+            raise ValueError(
+                f"short convolution conv_state must be a tensor, got {type(conv_state).__name__}"
+            )
+        _require_conv_state_tensor(
+            conv_state,
+            shape=(q.max_state_slots, q.channels, q.state_capacity),
+            dtype=torch.bfloat16,
+            device=expected_device,
+        )
+        if tuple(conv_state.stride()) != q.state_strides:
             raise ValueError(
                 "short convolution history strides differ from preparation"
             )
+
+    def _check(self, tensors, *, scratch_storage=None):
+        from ..ple._contracts import _require_mutation_alias_contract
+
+        self.validate_static_tensors(tensors)
+        for name, tensor, alignment in zip(
+            OPERANDS, tensors, self.query.input_alignments, strict=True
+        ):
+            if name == "conv_bias" and tensor is None and self.query.bias_dtype is None:
+                continue
+            if _alignment(tensor) < alignment:
+                raise ValueError(
+                    f"short convolution {name} device/alignment differs from preparation"
+                )
+        tensor_map = dict(zip(OPERANDS, tensors, strict=True))
+        if scratch_storage is not None:
+            mutable = (
+                ("scratch", scratch_storage),
+                ("conv_state", tensor_map["conv_state"]),
+                ("out", tensor_map["out"]),
+            )
+        else:
+            mutable = (
+                ("conv_state", tensor_map["conv_state"]),
+                ("out", tensor_map["out"]),
+                ("gathered_state", tensor_map["gathered_state"]),
+                ("request_ids", tensor_map["request_ids"]),
+            )
+        read_only = tuple(
+            (name, tensor_map[name])
+            for name in OPERANDS
+            if name not in _SCRATCH
+            and name not in ("conv_state", "out")
+            and tensor_map[name] is not None
+        )
+        _require_mutation_alias_contract(mutable=mutable, read_only=read_only)
 
     def bind(
         self,
@@ -438,11 +549,6 @@ class PreparedShortConv:
         request_is_prefill=None,
         conv_bias=None,
     ):
-        from ..ple._contracts import (
-            _require_conv_state_tensor,
-            _require_mutation_alias_contract,
-            _require_tensor,
-        )
         from .api import Binding
 
         q = self.query
@@ -483,69 +589,10 @@ class PreparedShortConv:
             request_ids=ids,
             conv_bias=conv_bias,
         )
-        shapes = {
-            "x": (q.max_tokens, q.channels),
-            "out": (q.max_tokens, q.channels),
-            "conv_weight": (q.channels, q.kernel_size),
-            "conv_bias": (q.channels,),
-            "query_start_loc": (q.max_seqs + 1,),
-            "num_seqs": (1,),
-            "num_tokens": (1,),
-        }
-        for name in OPERANDS:
-            if name == "conv_bias" and q.bias_dtype is None:
-                if conv_bias is not None:
-                    raise ValueError(
-                        "bias was not declared during short convolution preparation"
-                    )
-                continue
-            if name in _SCRATCH or name in ("conv_state", "x"):
-                continue
-            dtype = (
-                torch.bool
-                if name in _BOOL
-                else torch.int32
-                if name in _I32
-                else torch.int64
-                if name == "state_slot_ids"
-                else getattr(torch, q.weight_dtype)
-                if name == "conv_weight"
-                else getattr(torch, q.bias_dtype)
-                if name == "conv_bias"
-                else torch.bfloat16
-            )
-            _require_tensor(
-                name,
-                tensors[name],
-                shape=shapes.get(name, (q.max_seqs,)),
-                dtype=dtype,
-                device=self.device,
-            )
-        if (
-            x.shape != shapes["x"]
-            or x.dtype != torch.bfloat16
-            or x.device != self.device
-        ):
-            raise ValueError(
-                "short convolution input must match declared BF16 shape and device"
-            )
-        _require_conv_state_tensor(
-            conv_state,
-            shape=(q.max_state_slots, q.channels, q.state_capacity),
-            dtype=torch.bfloat16,
-            device=self.device,
+        self._check(
+            tuple(tensors[name] for name in OPERANDS),
+            scratch_storage=storage,
         )
-        _require_mutation_alias_contract(
-            mutable=(("scratch", storage), ("conv_state", conv_state), ("out", out)),
-            read_only=tuple(
-                (name, tensors[name])
-                for name in OPERANDS
-                if name not in _SCRATCH
-                and name not in ("conv_state", "out")
-                and tensors[name] is not None
-            ),
-        )
-        self._check(tuple(tensors[name] for name in OPERANDS))
         return Binding(plan=plan, scratch=storage, **tensors)
 
     def run(self, binding):
@@ -631,6 +678,7 @@ class PreparedShortConv:
                     *_speculative_args(q, c.block_c),
                     conv_bias,
                     q.round_before_silu,
+                    q.max_state_slots,
                 )
                 return
             if q.mode == "decode" and q.max_speculative_tokens == 0:
@@ -652,6 +700,8 @@ class PreparedShortConv:
                     c.block_c,
                     conv_bias,
                     q.round_before_silu,
+                    q.max_seqs,
+                    q.max_state_slots,
                 )
                 return
             p[0][(q.max_tokens, 1, 1)](
@@ -660,6 +710,7 @@ class PreparedShortConv:
                 num_tokens,
                 request_ids,
                 q.max_tokens,
+                q.max_seqs,
             )
             p[1][(q.max_seqs, channels, 1)](
                 conv_state,
@@ -670,6 +721,7 @@ class PreparedShortConv:
                 num_seqs,
                 gathered_state,
                 *_state_args(q, c.block_c),
+                q.max_state_slots,
             )
             token_block = c.token_block
             if token_block > 1:
@@ -692,6 +744,7 @@ class PreparedShortConv:
                     q.max_tokens,
                     conv_bias,
                     q.round_before_silu,
+                    q.max_state_slots,
                 )
             else:
                 p[2][(q.max_tokens, channels, 1)](
@@ -712,6 +765,8 @@ class PreparedShortConv:
                     q.input_row_stride,
                     conv_bias,
                     q.round_before_silu,
+                    q.max_state_slots,
+                    q.max_tokens,
                 )
             p[3][(q.max_seqs, channels, 1)](
                 x,
@@ -723,6 +778,8 @@ class PreparedShortConv:
                 conv_state,
                 *_state_args(q, c.block_c),
                 q.input_row_stride,
+                q.max_state_slots,
+                q.max_tokens,
             )
 
 
@@ -769,15 +826,19 @@ def make_plan(caps, *, invocation=None, override=None):
         return MemoryRequirements(scratch=(spec,))
 
     def materialize(selection, detected):
-        programs = compile_pipeline(
-            _compile_query_payload(query),
-            selection.config.to_dict(),
-            detected.ordinal,
-        )
-        load_programs(programs)
+        if detected.ordinal is None:
+            raise ValueError("short convolution requires a CUDA device")
+        target = torch.device("cuda", detected.ordinal)
+        with torch.cuda.device(target):
+            programs = compile_pipeline(
+                _compile_query_payload(query),
+                selection.config.to_dict(),
+                detected.ordinal,
+            )
+            load_programs(programs)
         state = PreparedShortConv(
             query,
-            torch.device("cuda", detected.ordinal),
+            target,
             programs,
             config=selection.config,
         )
