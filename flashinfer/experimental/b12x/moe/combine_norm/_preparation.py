@@ -26,7 +26,6 @@ from .._fused_moe_combine_norm import (
     _check_no_overlap,
     _check_operand_types,
     _check_routed_rows,
-    _is_fake_or_meta,
     _pointer,
     _validate_tensor,
 )
@@ -79,28 +78,32 @@ def validate_prepared_operands(
     eps: float = 1.0e-6,
     allow_meta: bool = False,
     check_ptr: bool = True,
+    check_types: bool = True,
+    check_autograd: bool = True,
 ) -> tuple[int | torch.SymInt, torch.dtype, float | torch.SymFloat]:
     """Validate operand types, autograd, geometry, dtypes, layouts, eps, and aliasing."""
-    _check_operand_types(
-        expert_outputs=expert_outputs,
-        unpermute_indices=unpermute_indices,
-        expert_weights=expert_weights,
-        output=output,
-        shared_expert=shared_expert,
-        residual=residual,
-        norm_weight=norm_weight,
-    )
-    _check_autograd_contract(
-        output=output,
-        inputs=(
-            ("expert_outputs", expert_outputs),
-            ("unpermute_indices", unpermute_indices),
-            ("expert_weights", expert_weights),
-            ("shared_expert", shared_expert),
-            ("residual", residual),
-            ("norm_weight", norm_weight),
-        ),
-    )
+    if check_types:
+        _check_operand_types(
+            expert_outputs=expert_outputs,
+            unpermute_indices=unpermute_indices,
+            expert_weights=expert_weights,
+            output=output,
+            shared_expert=shared_expert,
+            residual=residual,
+            norm_weight=norm_weight,
+        )
+    if check_autograd:
+        _check_autograd_contract(
+            output=output,
+            inputs=(
+                ("expert_outputs", expert_outputs),
+                ("unpermute_indices", unpermute_indices),
+                ("expert_weights", expert_weights),
+                ("shared_expert", shared_expert),
+                ("residual", residual),
+                ("norm_weight", norm_weight),
+            ),
+        )
     if (shared_expert is not None) != q.has_shared_expert:
         raise ValueError(
             f"prepared has_shared_expert={q.has_shared_expert}, got {shared_expert is not None}"
@@ -127,6 +130,7 @@ def validate_prepared_operands(
         dtype=torch.int32,
         shape=shape,
         allow_meta=meta_mode,
+        allow_fake=allow_meta,
     )
     _validate_tensor(
         expert_weights,
@@ -135,6 +139,7 @@ def validate_prepared_operands(
         dtype=torch.float32,
         shape=shape,
         allow_meta=meta_mode,
+        allow_fake=allow_meta,
     )
     _validate_tensor(
         expert_outputs,
@@ -143,6 +148,7 @@ def validate_prepared_operands(
         dtype=torch.bfloat16,
         shape=(rows * q.top_k, q.hidden_size),
         allow_meta=meta_mode,
+        allow_fake=allow_meta,
     )
     _validate_tensor(
         output,
@@ -151,6 +157,7 @@ def validate_prepared_operands(
         dtype=torch.bfloat16,
         shape=(rows, q.hidden_size),
         allow_meta=meta_mode,
+        allow_fake=allow_meta,
     )
     _check_routed_rows(rows, q.top_k)
     eps_checked = _check_eps(eps)
@@ -163,6 +170,7 @@ def validate_prepared_operands(
                 dtype=torch.bfloat16,
                 shape=(rows, q.hidden_size),
                 allow_meta=meta_mode,
+                allow_fake=allow_meta,
             )
     expected_w_dtype = _torch_dtype_from_name(q.norm_weight_dtype)
     if q.norm_dtype is None:
@@ -178,6 +186,7 @@ def validate_prepared_operands(
             dtype=expected_w_dtype,
             shape=(q.hidden_size,),
             allow_meta=meta_mode,
+            allow_fake=allow_meta,
         )
     _check_no_overlap(
         output,
@@ -228,6 +237,8 @@ class PreparedMoeCombineNorm:
         residual: torch.Tensor | None = None,
         norm_weight: torch.Tensor | None = None,
         eps: float = 1.0e-6,
+        check_types: bool = True,
+        check_autograd: bool = True,
     ) -> torch.Tensor:
         rows, expected_w_dtype, eps_checked = validate_prepared_operands(
             self.query,
@@ -242,24 +253,9 @@ class PreparedMoeCombineNorm:
             eps=eps,
             allow_meta=False,
             check_ptr=True,
+            check_types=check_types,
+            check_autograd=check_autograd,
         )
-        if any(
-            _is_fake_or_meta(tensor)
-            for tensor in (
-                expert_outputs,
-                unpermute_indices,
-                expert_weights,
-                output,
-                shared_expert,
-                residual,
-                norm_weight,
-            )
-            if tensor is not None
-        ):
-            raise ValueError(
-                "PreparedMoeCombineNorm.run requires materialized CUDA tensors; "
-                "use b12x.moe.combine_norm.run for FakeTensor tracing"
-            )
 
         shared = output if shared_expert is None else shared_expert
         residual_tensor = output if residual is None else residual
@@ -307,6 +303,9 @@ class PreparedMoeCombineNorm:
             norm_weight=norm_weight,
             eps=eps,
         )
+        # Direct prepared-state execution bypasses the custom op (whose
+        # ADInplaceOrView impl bumps output._version in _ops.py), so this path
+        # must stay on _run_validated to preserve the single-bump invariant.
         _bump_output_version(output)
         return output
 

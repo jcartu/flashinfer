@@ -330,13 +330,16 @@ def _check_eps(eps: object) -> float | torch.SymFloat:
     if torch.compiler.is_compiling():
         if not isinstance(eps, (int, float, torch.SymFloat, torch.SymInt)):
             raise TypeError(f"eps must be a real number, got {type(eps).__name__}")
-        return (
-            eps * 1.0
-            if isinstance(eps, torch.SymInt)
-            else float(eps)
-            if isinstance(eps, int)
-            else eps
-        )
+        if isinstance(eps, torch.SymInt):
+            return eps * 1.0
+        if isinstance(eps, int):
+            try:
+                eps = float(eps)
+            except OverflowError as exc:
+                raise ValueError("eps must be finite and nonnegative") from exc
+        if isinstance(eps, float) and (eps < 0.0 or eps != eps or eps == float("inf")):
+            raise ValueError("eps must be finite and nonnegative")
+        return eps
     if isinstance(eps, torch.SymFloat):
         torch._check(eps >= 0.0)
         torch._check(eps < float("inf"))
@@ -372,9 +375,15 @@ def _validate_tensor(
     dtype: torch.dtype | tuple[torch.dtype, ...],
     shape: tuple[int | torch.SymInt, ...],
     allow_meta: bool = False,
+    allow_fake: bool = True,
 ) -> None:
     if not isinstance(tensor, torch.Tensor):
         raise TypeError(f"{name} must be a torch.Tensor, got {type(tensor).__name__}")
+    if not allow_fake and _is_fake_or_meta(tensor):
+        raise ValueError(
+            "PreparedMoeCombineNorm.run requires materialized CUDA tensors; "
+            "use b12x.moe.combine_norm.run for FakeTensor tracing"
+        )
     if tensor.is_neg() or tensor.is_conj():
         raise ValueError(f"{name} must not have lazy negative or conjugate bits set")
     dtypes = dtype if isinstance(dtype, tuple) else (dtype,)

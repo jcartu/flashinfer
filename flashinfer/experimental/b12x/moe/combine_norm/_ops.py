@@ -13,7 +13,6 @@ from .._fused_moe_combine_norm import (
     _bump_output_version,
     _check_autograd_contract,
     _check_no_neg_or_conj,
-    _check_operand_types,
 )
 from ._preparation import validate_prepared_operands
 
@@ -63,6 +62,8 @@ def fused_moe_combine_residual_norm_op(
         residual=residual,
         norm_weight=norm_weight,
         eps=eps,
+        check_types=False,
+        check_autograd=torch.is_inference_mode_enabled(),
     )
 
 
@@ -92,6 +93,8 @@ def _fused_moe_combine_residual_norm_fake(
         eps=eps,
         allow_meta=True,
         check_ptr=False,
+        check_types=False,
+        check_autograd=torch.is_inference_mode_enabled(),
     )
 
 
@@ -107,15 +110,10 @@ def _fused_moe_combine_residual_norm_autograd(
     norm_weight: torch.Tensor | None,
     eps: float,
 ) -> None:
-    _check_operand_types(
-        expert_outputs=expert_outputs,
-        unpermute_indices=unpermute_indices,
-        expert_weights=expert_weights,
-        output=output,
-        shared_expert=shared_expert,
-        residual=residual,
-        norm_weight=norm_weight,
-    )
+    # Run the single autograd/forward-AD/inference-mode contract check above
+    # _AutoDispatchBelowAutograd (so forward-AD unpack_dual works on both real
+    # and FakeTensor operands); downstream _run_validated/_fake skip repeating
+    # it unless torch.inference_mode() bypassed this Autograd key.
     _check_autograd_contract(
         output=output,
         inputs=(
@@ -126,17 +124,6 @@ def _fused_moe_combine_residual_norm_autograd(
             ("residual", residual),
             ("norm_weight", norm_weight),
         ),
-    )
-    _check_no_neg_or_conj(
-        (
-            ("expert_outputs", expert_outputs),
-            ("unpermute_indices", unpermute_indices),
-            ("expert_weights", expert_weights),
-            ("output", output),
-            ("shared_expert", shared_expert),
-            ("residual", residual),
-            ("norm_weight", norm_weight),
-        )
     )
     with torch._C._AutoDispatchBelowAutograd():
         torch.ops.b12x.fused_moe_combine_residual_norm.default.redispatch(
@@ -165,6 +152,13 @@ def _fused_moe_combine_residual_norm_adinplaceorview(
     norm_weight: torch.Tensor | None,
     eps: float,
 ) -> None:
+    # When every operand is an inference tensor, PyTorch omits the Autograd
+    # dispatch key even outside torch.inference_mode(); reject inference-tensor
+    # output mutation here before redispatching to the backend.
+    if output.is_inference() and not torch.is_inference_mode_enabled():
+        raise RuntimeError(
+            "cannot mutate inference tensor output outside torch.inference_mode()"
+        )
     # Redispatch before bumping output._version so rejected launches (including
     # under inference_mode, FakeTensorMode, or raw custom-op calls) never mutate
     # output._version.
@@ -180,6 +174,9 @@ def _fused_moe_combine_residual_norm_adinplaceorview(
         norm_weight,
         eps,
     )
+    # ADInplaceOrView owns the single output._version bump for custom-op calls;
+    # PreparedMoeCombineNorm.run invokes _run_validated directly (see
+    # _preparation.py) so output._version is never double-incremented.
     _bump_output_version(output)
 
 

@@ -13,9 +13,7 @@ from b12x.preparation import Plan
 
 from .._fused_moe_combine_norm import (
     FusedMoeCombineResidualNormKernel,
-    _check_autograd_contract,
     _check_eps,
-    _check_no_neg_or_conj,
     _check_operand_types,
     clear_fused_moe_combine_norm_cache as clear_caches,
     fused_moe_combine_residual_norm,
@@ -74,28 +72,6 @@ def run(
         norm_weight=norm_weight,
     )
     eps_checked = _check_eps(eps)
-    _check_autograd_contract(
-        output=output,
-        inputs=(
-            ("expert_outputs", expert_outputs),
-            ("unpermute_indices", unpermute_indices),
-            ("expert_weights", expert_weights),
-            ("shared_expert", shared_expert),
-            ("residual", residual),
-            ("norm_weight", norm_weight),
-        ),
-    )
-    _check_no_neg_or_conj(
-        (
-            ("expert_outputs", expert_outputs),
-            ("unpermute_indices", unpermute_indices),
-            ("expert_weights", expert_weights),
-            ("output", output),
-            ("shared_expert", shared_expert),
-            ("residual", residual),
-            ("norm_weight", norm_weight),
-        )
-    )
     fused_moe_combine_residual_norm_op(
         plan.handle,
         expert_outputs,

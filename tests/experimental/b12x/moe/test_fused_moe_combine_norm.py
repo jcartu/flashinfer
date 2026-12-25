@@ -1266,6 +1266,109 @@ def test_fake_custom_op_contract_and_symint_tracing_cpu():
     )
     assert compile_count == 1
 
+    # Concrete invalid eps values (including overflowing int 10**400) raise ValueError
+    # even when torch.compiler.is_compiling() is True.
+    from b12x.moe import _fused_moe_combine_norm as raw_mod
+
+    orig_is_compiling = torch.compiler.is_compiling
+    try:
+        torch.compiler.is_compiling = lambda: True  # type: ignore[assignment]
+        for bad_eps in (10**400, -1.0, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match="finite and nonnegative"):
+                raw_mod._check_eps(bad_eps)
+        assert raw_mod._check_eps(1e-6) == 1e-6
+    finally:
+        torch.compiler.is_compiling = orig_is_compiling  # type: ignore[assignment]
+
+    # Hot-path deduplication: combine_norm.run invokes _check_autograd_contract once
+    # and unpack_dual once per non-None operand in both normal and inference_mode.
+    from b12x.moe.combine_norm import _ops as ops_mod
+    from b12x.moe.combine_norm import _preparation as prep_mod
+
+    unpack_calls = 0
+    contract_calls = 0
+    orig_unpack = torch.autograd.forward_ad.unpack_dual
+    orig_ops_contract = ops_mod._check_autograd_contract
+    orig_prep_contract = prep_mod._check_autograd_contract
+
+    def _counting_unpack(t):
+        nonlocal unpack_calls
+        unpack_calls += 1
+        return orig_unpack(t)
+
+    def _counting_ops_contract(*args, **kwargs):
+        nonlocal contract_calls
+        contract_calls += 1
+        return orig_ops_contract(*args, **kwargs)
+
+    def _counting_prep_contract(*args, **kwargs):
+        nonlocal contract_calls
+        contract_calls += 1
+        return orig_prep_contract(*args, **kwargs)
+
+    torch.autograd.forward_ad.unpack_dual = _counting_unpack  # type: ignore[assignment]
+    ops_mod._check_autograd_contract = _counting_ops_contract  # type: ignore[assignment]
+    prep_mod._check_autograd_contract = _counting_prep_contract  # type: ignore[assignment]
+    try:
+        with FakeTensorMode():
+            combine_norm.run(
+                plan,
+                torch.empty((6, 16), dtype=torch.bfloat16, device="cuda:0"),
+                torch.empty((3, 2), dtype=torch.int32, device="cuda:0"),
+                torch.empty((3, 2), dtype=torch.float32, device="cuda:0"),
+                torch.empty((3, 16), dtype=torch.bfloat16, device="cuda:0"),
+                shared_expert=torch.empty(
+                    (3, 16), dtype=torch.bfloat16, device="cuda:0"
+                ),
+                norm_weight=torch.empty((16,), dtype=torch.float32, device="cuda:0"),
+            )
+        assert contract_calls == 1
+        assert unpack_calls == 6  # 6 non-None operands (residual=None)
+
+        unpack_calls = 0
+        contract_calls = 0
+        with torch.inference_mode(), FakeTensorMode():
+            combine_norm.run(
+                plan,
+                torch.empty((6, 16), dtype=torch.bfloat16, device="cuda:0"),
+                torch.empty((3, 2), dtype=torch.int32, device="cuda:0"),
+                torch.empty((3, 2), dtype=torch.float32, device="cuda:0"),
+                torch.empty((3, 16), dtype=torch.bfloat16, device="cuda:0"),
+                shared_expert=torch.empty(
+                    (3, 16), dtype=torch.bfloat16, device="cuda:0"
+                ),
+                norm_weight=torch.empty((16,), dtype=torch.float32, device="cuda:0"),
+            )
+        assert contract_calls == 1
+        assert unpack_calls == 6
+    finally:
+        torch.autograd.forward_ad.unpack_dual = orig_unpack  # type: ignore[assignment]
+        ops_mod._check_autograd_contract = orig_ops_contract  # type: ignore[assignment]
+        prep_mod._check_autograd_contract = orig_prep_contract  # type: ignore[assignment]
+
+    # All-inference-operands call outside torch.inference_mode() omits the Autograd
+    # dispatch key; ADInplaceOrView must still reject mutating the inference output.
+    with torch.inference_mode(), FakeTensorMode():
+        inf_eo = torch.empty((6, 16), dtype=torch.bfloat16, device="cuda:0")
+        inf_idx = torch.empty((3, 2), dtype=torch.int32, device="cuda:0")
+        inf_wt = torch.empty((3, 2), dtype=torch.float32, device="cuda:0")
+        inf_sh = torch.empty((3, 16), dtype=torch.bfloat16, device="cuda:0")
+        inf_nw = torch.empty((16,), dtype=torch.float32, device="cuda:0")
+        inf_out = torch.empty((3, 16), dtype=torch.bfloat16, device="cuda:0")
+    assert all(
+        t.is_inference() for t in (inf_eo, inf_idx, inf_wt, inf_sh, inf_nw, inf_out)
+    )
+    with pytest.raises(RuntimeError, match="outside torch.inference_mode"):
+        combine_norm.run(
+            plan,
+            inf_eo,
+            inf_idx,
+            inf_wt,
+            inf_out,
+            shared_expert=inf_sh,
+            norm_weight=inf_nw,
+        )
+
 
 @pytest.mark.parametrize("norm_dtype", [None, "fp32", "fp64"])
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])
@@ -1503,3 +1606,65 @@ def test_sm120_autograd_version_bump_and_neg_view_rejection_cuda(tmp_path):
             compiled(expert_outputs, indices, weights, compiled_out, norm_weight)
             expected = _reference(*case, "fp32")
             torch.testing.assert_close(compiled_out, expected, rtol=0.02, atol=0.02)
+
+            # Hot-path deduplication on live SM120 eager execution: exactly 1
+            # unpack_dual call per non-None operand in both normal and inference_mode.
+            unpack_calls = 0
+            orig_unpack = torch.autograd.forward_ad.unpack_dual
+
+            def _counting_unpack(t):
+                nonlocal unpack_calls
+                unpack_calls += 1
+                return orig_unpack(t)
+
+            torch.autograd.forward_ad.unpack_dual = _counting_unpack  # type: ignore[assignment]
+            try:
+                combine_norm.run(
+                    plan,
+                    expert_outputs,
+                    indices,
+                    weights,
+                    out,
+                    norm_weight=norm_weight,
+                )
+                assert unpack_calls == 5
+                unpack_calls = 0
+                with torch.inference_mode():
+                    combine_norm.run(
+                        plan,
+                        expert_outputs,
+                        indices,
+                        weights,
+                        out,
+                        norm_weight=norm_weight,
+                    )
+                assert unpack_calls == 5
+            finally:
+                torch.autograd.forward_ad.unpack_dual = orig_unpack  # type: ignore[assignment]
+
+            # All-inference-operands call outside torch.inference_mode() is rejected on live GPU.
+            with torch.inference_mode():
+                inf_eo = expert_outputs.clone()
+                inf_idx = indices.clone()
+                inf_wt = weights.clone()
+                inf_nw = norm_weight.clone()
+                inf_out = torch.empty_like(out)
+            with pytest.raises(RuntimeError, match="outside torch.inference_mode"):
+                combine_norm.run(
+                    plan, inf_eo, inf_idx, inf_wt, inf_out, norm_weight=inf_nw
+                )
+
+            # Releasing a prepared plan through a real PreparationSession rejects
+            # subsequent combine_norm.run calls without mutating output._version.
+            v_rel = out._version
+            session.release(plan)
+            with pytest.raises(RuntimeError, match="not prepared"):
+                combine_norm.run(
+                    plan,
+                    expert_outputs,
+                    indices,
+                    weights,
+                    out,
+                    norm_weight=norm_weight,
+                )
+            assert out._version == v_rel
