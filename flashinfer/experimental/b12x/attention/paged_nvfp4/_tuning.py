@@ -18,7 +18,13 @@ from b12x.preparation import (
 from b12x.preparation._efficiency import capture_autotune_effort
 
 from .._shared._relative_constants import SMEM_LIMIT
-from .._shared.nvfp4_geometry import PREFILL_HEAD_DIMS, vo_tile_width
+from .._shared.nvfp4_geometry import (
+    MSA_TOPK,
+    PREFILL_HEAD_DIMS,
+    msa_max_union_blocks,
+    prefill_grid_geometry,
+    vo_tile_width,
+)
 
 KV_FORMATS = ("nvfp4_4o6k", "nvfp4_4o6kv")
 PAGE_SIZES = (64, 128)
@@ -27,26 +33,8 @@ STAGE_CHOICES = (2, 3, 4)
 SMEM_HEADROOM_BYTES = 2048
 _SM121_CAPABILITY = (12, 1)
 MSA_BLOCK_TOKENS = 128
-MSA_TOPK = 16
 _MAX_INT32 = 2**31 - 1
 _MAX_CUDA_GRID_YZ = 65535
-_WARP_Q_ROWS = 16
-
-
-def _prefill_grid_geometry_pure(query: PagedNVFP4Query) -> tuple[int, int, int]:
-    num_q_warps = (
-        2 if query.head_dim_qk == 512 else 4 if query.head_dim_vo >= 256 else 8
-    )
-    q_heads_per_cta = max(
-        h
-        for h in (1, 2, 4, 8)
-        if h <= num_q_warps and query.group_size % h == 0 and num_q_warps % h == 0
-    )
-    q_tokens_per_cta = (num_q_warps // q_heads_per_cta) * _WARP_Q_ROWS
-    head_groups_per_kv = query.group_size // q_heads_per_cta
-    vo_tiles = query.head_dim_vo // vo_tile_width(query.head_dim_qk, query.head_dim_vo)
-    grid_y = query.num_kv_heads * head_groups_per_kv * vo_tiles
-    return q_heads_per_cta, q_tokens_per_cta, grid_y
 
 
 def _require_int(name: str, value: object) -> int:
@@ -139,8 +127,6 @@ def resolve_split_kv_config(
         or not _window_allows_split(query)
     ):
         return False, 0, 0
-    from ._prefill_kernel import prefill_grid_geometry
-
     _, q_tokens_per_cta, grid_y = prefill_grid_geometry(
         query.group_size,
         query.num_kv_heads,
@@ -224,7 +210,15 @@ def validate_query(query: PagedNVFP4Query) -> None:
         or query.window_left > _MAX_INT32
     ):
         raise ValueError("paged_nvfp4 query extents exceed int32 kernel ABI")
-    _, q_tokens_per_cta, grid_y = _prefill_grid_geometry_pure(query)
+    _, q_tokens_per_cta, base_grid_y = prefill_grid_geometry(
+        query.group_size,
+        query.num_kv_heads,
+        head_dim_qk=query.head_dim_qk,
+        head_dim_vo=query.head_dim_vo,
+    )
+    grid_y = base_grid_y * (
+        query.head_dim_vo // vo_tile_width(query.head_dim_qk, query.head_dim_vo)
+    )
     if query.max_q_per_req + q_tokens_per_cta - 1 > _MAX_INT32:
         raise ValueError("paged_nvfp4 max_q_per_req exceeds int32 q_tiles kernel ABI")
     if query.max_batch > _MAX_CUDA_GRID_YZ:
@@ -256,11 +250,6 @@ def validate_query(query: PagedNVFP4Query) -> None:
             raise ValueError("msa_block_sparse does not support attention sinks")
         if query.has_factored_relative_bias:
             raise ValueError("msa_block_sparse does not support factored relative bias")
-        from ._prefill_kernel import msa_max_union_blocks, prefill_grid_geometry
-
-        _, q_tokens_per_cta, _ = prefill_grid_geometry(
-            query.group_size, query.num_kv_heads
-        )
         if q_tokens_per_cta > 32:
             raise ValueError(
                 "msa_block_sparse requires group_size divisible by 4 "
@@ -376,8 +365,6 @@ def validate_config(
             raise ValueError(
                 f"split-KV num_q_heads={query.num_q_heads} exceeds CUDA grid.y limit {_MAX_CUDA_GRID_YZ}"
             )
-        from ._prefill_kernel import prefill_grid_geometry
-
         _, q_tokens_per_cta, _ = prefill_grid_geometry(
             query.group_size,
             query.num_kv_heads,

@@ -116,8 +116,6 @@ def bind(
     """
     if not isinstance(plan, Plan):
         raise TypeError("plan must be a Plan")
-    if not isinstance(plan, Plan):
-        raise TypeError("plan must be a Plan")
     _require_eligible_tensor("q", q)
     state = require_prepared(plan, _COMPONENT, q.device)
     return state.bind(
@@ -149,12 +147,13 @@ def run(binding: Binding) -> torch.Tensor:
     _require_eligible_tensor("q", binding.q)
     if binding._bound_plan is not binding.plan:
         raise ValueError("binding belongs to a different paged_nvfp4 plan")
-    prepared = binding.plan._prepared
-    if prepared is None or prepared.closed:
+    if binding.plan.prepared is None:
         raise RuntimeError(
             "attention.paged_nvfp4 plan is not prepared or has been released"
         )
-    return require_prepared(binding.plan, _COMPONENT, binding.q.device).run(binding)
+    return require_prepared(binding.plan, _COMPONENT, binding.q.device).run(
+        binding, _q_eligibility_checked=True
+    )
 
 
 def is_supported(device=None) -> bool:

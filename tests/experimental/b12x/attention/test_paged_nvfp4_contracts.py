@@ -1021,6 +1021,196 @@ def test_run_rejects_crafted_bindings_wrong_plan_and_post_bind_truncation():
     with pytest.raises(ValueError, match="backing storage"):
         state1.run(valid)
 
+    # Inference tensor output rejected outside torch.inference_mode() at run()
+    ops_inf = _make_cpu_operands(decl1.query)
+    with torch.inference_mode():
+        ops_inf["output"] = torch.zeros_like(ops_inf["output"])
+    inf_binding = state1.bind(plan=decl1, scratch=sc, **ops_inf)
+    with pytest.raises(RuntimeError, match="inference tensor"):
+        state1.run(inf_binding)
+
+    # Functorch-wrapped tensor rejected by _require_eligible_tensor (via vmap)
+    def _vmap_bind(q_slice):
+        nvfp4_prep._require_eligible_tensor("q", q_slice)
+        return q_slice
+
+    with pytest.raises(ValueError, match="functorch-wrapped"):
+        torch.func.vmap(_vmap_bind)(torch.zeros((2, 4, 8, 128), dtype=torch.bfloat16))
+
+    # Fast-path layout signature caching & deduplicated eligibility/layout extraction on run()
+    ops_fast = _make_cpu_operands(decl1.query)
+    fast_binding = state1.bind(plan=decl1, scratch=sc, **ops_fast)
+    orig_check = nvfp4_prep._check_aliasing
+    orig_extract = nvfp4_prep._extract_byte_layout
+    orig_elig_prep = nvfp4_prep._require_eligible_tensor
+    orig_elig_api = nvfp4_api._require_eligible_tensor
+    calls = {"aliasing": 0, "extract": 0, "q_elig": 0}
+
+    def _counting_aliasing(*, mutable, read_only):
+        calls["aliasing"] += 1
+        return orig_check(mutable=mutable, read_only=read_only)
+
+    def _counting_extract(t):
+        calls["extract"] += 1
+        return orig_extract(t)
+
+    def _counting_elig(name, tensor):
+        if name == "q":
+            calls["q_elig"] += 1
+        return orig_elig_prep(name, tensor)
+
+    nvfp4_prep._check_aliasing = _counting_aliasing
+    nvfp4_prep._extract_byte_layout = _counting_extract
+    nvfp4_prep._require_eligible_tensor = _counting_elig
+    nvfp4_api._require_eligible_tensor = _counting_elig
+    try:
+        # Unchanged layout signature skips aliasing re-solve completely; q eligibility checked once via api.run
+        orig_run = state1.run
+        orig_req = nvfp4_api.require_prepared
+
+        def _dry_run(b, *, _q_eligibility_checked=False):
+            state1._validate_binding(
+                b,
+                check_plan_state=True,
+                check_q_eligibility=not _q_eligibility_checked,
+            )
+            return b.output
+
+        object.__setattr__(state1, "run", _dry_run)
+        nvfp4_api.require_prepared = lambda p, comp, dev: state1
+        try:
+            assert nvfp4_api.run(fast_binding) is fast_binding.output
+        finally:
+            nvfp4_api.require_prepared = orig_req
+            object.__setattr__(state1, "run", orig_run)
+        assert calls["aliasing"] == 0
+        assert calls["extract"] == 0
+        assert calls["q_elig"] == 1
+        # Mutating a bound tensor's layout invalidates the signature and extracts once per distinct tensor
+        new_out = torch.zeros_like(fast_binding.output)
+        mutated = replace(fast_binding, output=new_out)
+        distinct_tensors = {
+            id(t)
+            for t in (
+                mutated.output,
+                mutated.split_o,
+                mutated.split_lse,
+                mutated.q,
+                mutated.k_cache,
+                mutated.k_scales,
+                mutated.v_cache,
+                mutated.v_scales,
+                mutated.page_table,
+                mutated.cache_seqlens,
+                mutated.cu_seqlens_q,
+                mutated.sinks,
+                mutated.relative_bias_factors,
+                mutated.relative_bias_projection,
+            )
+            if t is not None and t.numel() > 0
+        }
+        state1._validate_binding(mutated, check_plan_state=True)
+        assert calls["aliasing"] == 1
+        assert calls["extract"] == len(distinct_tensors)
+        # Mutating to an overlapping tensor invalidates signature and rejects
+        with pytest.raises(ValueError, match="overlap"):
+            state1._validate_binding(
+                replace(fast_binding, output=fast_binding.q), check_plan_state=True
+            )
+    finally:
+        nvfp4_prep._check_aliasing = orig_check
+        nvfp4_prep._extract_byte_layout = orig_extract
+        nvfp4_prep._require_eligible_tensor = orig_elig_prep
+        nvfp4_api._require_eligible_tensor = orig_elig_api
+
+
+def test_aliasing_solver_matches_brute_force_oracle():
+    import random
+
+    rng = random.Random(20261225)
+    # 1. Exhaustive/randomized oracle for _exists_mod_in_range
+    for _ in range(400):
+        m = rng.randint(2, 40)
+        a = rng.randint(0, 60)
+        n = rng.randint(0, 40)
+        lo = rng.randint(0, m - 1)
+        hi = rng.randint(lo, m - 1)
+        expected = any(lo <= (a * x) % m <= hi for x in range(n + 1))
+        assert nvfp4_prep._exists_mod_in_range(a, m, n, lo, hi) is expected
+
+    # 2. Randomized oracle for _arithmetic_intervals_overlap
+    for _ in range(400):
+        a_start = rng.randint(0, 30)
+        a_len = rng.randint(1, 6)
+        a_step = rng.randint(a_len, a_len + 16)
+        a_count = rng.randint(1, 12)
+        b_start = rng.randint(0, 30)
+        b_len = rng.randint(1, 6)
+        b_step = rng.randint(b_len, b_len + 16)
+        b_count = rng.randint(1, 12)
+        a_bytes = {
+            a_start + i * a_step + off for i in range(a_count) for off in range(a_len)
+        }
+        b_bytes = {
+            b_start + j * b_step + off for j in range(b_count) for off in range(b_len)
+        }
+        expected = bool(a_bytes & b_bytes)
+        assert (
+            nvfp4_prep._arithmetic_intervals_overlap(
+                a_start, a_len, a_step, a_count, b_start, b_len, b_step, b_count
+            )
+            is expected
+        )
+
+    # 3. Randomized oracle for _tensors_overlap on 2D and 3D strided views
+    pool = torch.empty(512, dtype=torch.uint8)
+    for _ in range(250):
+        rank = rng.choice((2, 3))
+        if rank == 2:
+            sh_a = (rng.randint(1, 6), rng.randint(1, 6))
+            st_a = (rng.randint(1, 20), rng.randint(1, 8))
+            sh_b = (rng.randint(1, 6), rng.randint(1, 6))
+            st_b = (rng.randint(1, 20), rng.randint(1, 8))
+        else:
+            sh_a = (rng.randint(1, 4), rng.randint(1, 4), rng.randint(1, 4))
+            st_a = (rng.randint(1, 16), rng.randint(1, 10), rng.randint(1, 4))
+            sh_b = (rng.randint(1, 4), rng.randint(1, 4), rng.randint(1, 4))
+            st_b = (rng.randint(1, 16), rng.randint(1, 10), rng.randint(1, 4))
+        off_a = rng.randint(0, 20)
+        off_b = rng.randint(0, 20)
+        span_a = off_a + sum((s - 1) * st for s, st in zip(sh_a, st_a)) + 1
+        span_b = off_b + sum((s - 1) * st for s, st in zip(sh_b, st_b)) + 1
+        if span_a > 512 or span_b > 512:
+            continue
+        ta = pool.as_strided(sh_a, st_a, storage_offset=off_a)
+        tb = pool.as_strided(sh_b, st_b, storage_offset=off_b)
+        if rank == 2:
+            bytes_a = {
+                off_a + i * st_a[0] + j * st_a[1]
+                for i in range(sh_a[0])
+                for j in range(sh_a[1])
+            }
+            bytes_b = {
+                off_b + i * st_b[0] + j * st_b[1]
+                for i in range(sh_b[0])
+                for j in range(sh_b[1])
+            }
+        else:
+            bytes_a = {
+                off_a + i * st_a[0] + j * st_a[1] + k * st_a[2]
+                for i in range(sh_a[0])
+                for j in range(sh_a[1])
+                for k in range(sh_a[2])
+            }
+            bytes_b = {
+                off_b + i * st_b[0] + j * st_b[1] + k * st_b[2]
+                for i in range(sh_b[0])
+                for j in range(sh_b[1])
+                for k in range(sh_b[2])
+            }
+        expected = bool(bytes_a & bytes_b)
+        assert nvfp4_prep._tensors_overlap(ta, tb) is expected
+
 
 @pytest.mark.skipif(
     not nvfp4_api.is_supported(0),

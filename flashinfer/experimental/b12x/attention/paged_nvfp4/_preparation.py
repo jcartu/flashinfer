@@ -170,6 +170,14 @@ def _resolve_cuda_ordinal(ordinal) -> int:
     return ordinal
 
 
+_FUNCTORCH = getattr(torch._C, "_functorch", None)
+_IS_FUNCTORCH_WRAPPED = (
+    getattr(_FUNCTORCH, "is_functorch_wrapped_tensor", None)
+    if _FUNCTORCH is not None
+    else None
+)
+
+
 def _require_eligible_tensor(name: str, tensor: object) -> torch.Tensor:
     if not isinstance(tensor, torch.Tensor):
         raise TypeError(f"{name} must be a torch.Tensor")
@@ -181,7 +189,7 @@ def _require_eligible_tensor(name: str, tensor: object) -> torch.Tensor:
         raise ValueError(f"{name} must not require grad")
     if torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None:
         raise ValueError(f"{name} must not be a forward-mode AD dual tensor")
-    if torch._C._functorch.is_functorch_wrapped_tensor(tensor):
+    if _IS_FUNCTORCH_WRAPPED is not None and _IS_FUNCTORCH_WRAPPED(tensor):
         raise ValueError(f"{name} must not be a functorch-wrapped tensor")
     return tensor
 
@@ -274,8 +282,6 @@ def _arithmetic_intervals_overlap(
         return True
     if i_lo > i_int_hi:
         return False
-    if a_len + b_len - 1 >= b_step:
-        return True
     w = a_len + b_len - 2
     n = i_int_hi - i_lo
     base = (a_start + i_lo * a_step + a_len - 1 - b_start) % b_step
@@ -289,7 +295,12 @@ def _arithmetic_intervals_overlap(
 def _linear_range_feasible(
     terms: tuple[tuple[int, int], ...], lo: int, hi: int
 ) -> bool:
-    """Return True iff exists 0 <= x_i <= u_i with lo <= sum(c_i * x_i) <= hi (c_i > 0)."""
+    """Return True if exists 0 <= x_i <= u_i with lo <= sum(c_i * x_i) <= hi (c_i > 0).
+
+    Exact for 0, 1, and 2 distinct strides, and for higher-rank inputs below the
+    65,536-branch search cutoff; falls back conservatively to True above that
+    cutoff so unsafe overlap is never missed.
+    """
     if lo > hi:
         return False
     merged: dict[int, int] = {}
@@ -635,17 +646,45 @@ def _check_aliasing(
     mutable: tuple[tuple[str, torch.Tensor], ...],
     read_only: tuple[tuple[str, torch.Tensor], ...],
 ) -> None:
-    for idx, (left_name, left) in enumerate(mutable):
-        for right_name, right in mutable[idx + 1 :]:
-            if _tensors_overlap(left, right):
+    layout_cache: dict[int, tuple[int, tuple[tuple[int, int], ...], int] | None] = {}
+
+    def _cached_layout(
+        tensor: torch.Tensor,
+    ) -> tuple[int, tuple[tuple[int, int], ...], int] | None:
+        tid = id(tensor)
+        if tid not in layout_cache:
+            layout_cache[tid] = _extract_byte_layout(tensor) if tensor.numel() else None
+        return layout_cache[tid]
+
+    mut_layouts = [
+        (name, tensor.device, _cached_layout(tensor)) for name, tensor in mutable
+    ]
+    ro_layouts = [
+        (name, tensor.device, _cached_layout(tensor)) for name, tensor in read_only
+    ]
+    for idx, (left_name, left_dev, left_layout) in enumerate(mut_layouts):
+        if left_layout is None:
+            continue
+        l_start, l_outer, l_block = left_layout
+        for right_name, right_dev, right_layout in mut_layouts[idx + 1 :]:
+            if (
+                right_layout is not None
+                and left_dev == right_dev
+                and _layouts_overlap(l_start, l_outer, l_block, *right_layout)
+            ):
                 raise ValueError(
-                    f"mutable buffers {left_name} and {right_name} must not overlap"
+                    f"mutable buffers {left_name} and {right_name} overlap or "
+                    "cannot be proven disjoint"
                 )
-        for right_name, right in read_only:
-            if _tensors_overlap(left, right):
+        for right_name, right_dev, right_layout in ro_layouts:
+            if (
+                right_layout is not None
+                and left_dev == right_dev
+                and _layouts_overlap(l_start, l_outer, l_block, *right_layout)
+            ):
                 raise ValueError(
-                    f"mutable buffer {left_name} must not overlap read-only "
-                    f"tensor {right_name}"
+                    f"mutable buffer {left_name} overlaps or cannot be proven "
+                    f"disjoint from read-only tensor {right_name}"
                 )
 
 
@@ -669,8 +708,11 @@ def _validate_operand(
     align: int,
     dtype: torch.dtype | None = None,
     mutable: bool = False,
+    check_eligibility: bool = True,
+    check_internal_overlap: bool = True,
 ):
-    _require_eligible_tensor(name, tensor)
+    if check_eligibility:
+        _require_eligible_tensor(name, tensor)
     if tensor.device != device:
         raise ValueError(f"{name} must be on {device}, got {tensor.device}")
     if dtype is not None and tensor.dtype != dtype:
@@ -690,7 +732,7 @@ def _validate_operand(
             raise ValueError(
                 f"{name} dim {d} byte stride {tensor.stride(d) * elem} must be {align}-byte aligned"
             )
-    if mutable:
+    if mutable and check_internal_overlap:
         _require_internal_non_overlap(name, tensor)
 
 
@@ -717,8 +759,8 @@ def _slice_scratch(buf: torch.Tensor, spec: ScratchBufferSpec) -> torch.Tensor:
         raise ValueError(
             f"{spec.name} scratch has {nbytes} bytes, requires {spec.nbytes}"
         )
-    if buf.data_ptr() % 16:
-        raise ValueError(f"{spec.name} scratch must be 16-byte aligned")
+    if spec.alignment > 1 and buf.data_ptr() % spec.alignment:
+        raise ValueError(f"{spec.name} scratch must be {spec.alignment}-byte aligned")
     if buf.dtype == spec.dtype and tuple(buf.shape) == spec.shape:
         if buf.stride(-1) == 1:
             return buf
@@ -728,6 +770,21 @@ def _slice_scratch(buf: torch.Tensor, spec: ScratchBufferSpec) -> torch.Tensor:
         .view(torch.uint8)[: spec.nbytes]
         .view(spec.dtype)
         .as_strided(spec.shape, _contiguous_strides(spec.shape))
+    )
+
+
+def _layout_signature(
+    tensors: tuple[torch.Tensor, ...],
+) -> tuple[tuple[int, int, int, tuple[int, ...], tuple[int, ...]], ...]:
+    return tuple(
+        (
+            id(t),
+            t.data_ptr(),
+            t.untyped_storage().data_ptr(),
+            tuple(t.shape),
+            tuple(t.stride()),
+        )
+        for t in tensors
     )
 
 
@@ -1001,6 +1058,9 @@ class Binding:
     )
     _bound_rel_proj_rows: int | None = field(default=None, repr=False, compare=False)
     _bound_q2k_cap: int | None = field(default=None, repr=False, compare=False)
+    _bound_layout_sig: (
+        tuple[tuple[int, int, int, tuple[int, ...], tuple[int, ...]], ...] | None
+    ) = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -1021,8 +1081,18 @@ class PreparedPagedNVFP4:
         return scratch_specs(self.query, self.config, self.device)
 
     def _validate_binding(
-        self, binding: Binding, *, check_plan_state: bool = True
-    ) -> None:
+        self,
+        binding: Binding,
+        *,
+        check_plan_state: bool = True,
+        check_q_eligibility: bool = True,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        tuple[tuple[int, int, int, tuple[int, ...], tuple[int, ...]], ...],
+    ]:
         if not isinstance(binding, Binding):
             raise TypeError("binding must be paged_nvfp4.Binding")
         if self._from_materialize and not isinstance(binding.plan, Plan):
@@ -1080,8 +1150,7 @@ class PreparedPagedNVFP4:
                     tuple(orig_tensor.shape) != bound_shape
                     or tuple(orig_tensor.stride()) != bound_stride
                 ):
-                    if orig_tensor is not bound_view:
-                        raise ValueError(f"{orig_name} layout changed after bind()")
+                    raise ValueError(f"{orig_name} layout changed after bind()")
 
         query = self.query
         q = binding.q
@@ -1091,7 +1160,13 @@ class PreparedPagedNVFP4:
         cu_seqlens_q = binding.cu_seqlens_q
 
         _validate_operand(
-            "q", q, device=self.device, rank=3, align=16, dtype=torch.bfloat16
+            "q",
+            q,
+            device=self.device,
+            rank=3,
+            align=16,
+            dtype=torch.bfloat16,
+            check_eligibility=check_q_eligibility,
         )
         _validate_operand(
             "output",
@@ -1101,6 +1176,7 @@ class PreparedPagedNVFP4:
             align=16,
             dtype=torch.bfloat16,
             mutable=True,
+            check_internal_overlap=False,
         )
         _validate_operand(
             "page_table",
@@ -1167,10 +1243,38 @@ class PreparedPagedNVFP4:
         v_scales = _as_u8_operand(
             "v_scales", binding.v_scales, (torch.uint8, torch.float8_e4m3fn)
         )
-        _validate_operand("k_cache", k_cache, device=self.device, rank=4, align=16)
-        _validate_operand("k_scales", k_scales, device=self.device, rank=4, align=8)
-        _validate_operand("v_cache", v_cache, device=self.device, rank=4, align=16)
-        _validate_operand("v_scales", v_scales, device=self.device, rank=4, align=8)
+        _validate_operand(
+            "k_cache",
+            k_cache,
+            device=self.device,
+            rank=4,
+            align=16,
+            check_eligibility=False,
+        )
+        _validate_operand(
+            "k_scales",
+            k_scales,
+            device=self.device,
+            rank=4,
+            align=8,
+            check_eligibility=False,
+        )
+        _validate_operand(
+            "v_cache",
+            v_cache,
+            device=self.device,
+            rank=4,
+            align=16,
+            check_eligibility=False,
+        )
+        _validate_operand(
+            "v_scales",
+            v_scales,
+            device=self.device,
+            rank=4,
+            align=8,
+            check_eligibility=False,
+        )
 
         pages = int(k_cache.shape[0])
         if pages <= 0:
@@ -1270,6 +1374,7 @@ class PreparedPagedNVFP4:
             rank=3,
             align=4,
             dtype=torch.bfloat16,
+            check_eligibility=(binding.relative_bias_factors is not q),
         )
         _validate_operand(
             "relative_bias_projection",
@@ -1337,6 +1442,7 @@ class PreparedPagedNVFP4:
                 align=16,
                 dtype=torch.bfloat16,
                 mutable=True,
+                check_internal_overlap=False,
             )
             _validate_operand(
                 "split_lse",
@@ -1346,6 +1452,7 @@ class PreparedPagedNVFP4:
                 align=4,
                 dtype=torch.float32,
                 mutable=True,
+                check_internal_overlap=False,
             )
             if binding.split_lse.numel() and binding.split_lse.data_ptr() % 16:
                 raise ValueError("split_lse must be 16-byte aligned")
@@ -1437,6 +1544,7 @@ class PreparedPagedNVFP4:
                     align=4,
                     dtype=torch.int32,
                     mutable=True,
+                    check_internal_overlap=False,
                 )
                 if buf.numel() and buf.data_ptr() % 16:
                     raise ValueError(f"{name} must be 16-byte aligned")
@@ -1453,7 +1561,17 @@ class PreparedPagedNVFP4:
                     raise RuntimeError(
                         f"paged_nvfp4 cannot mutate inference tensor {m_name} outside torch.inference_mode()"
                     )
-        _check_aliasing(mutable=tuple(mutable), read_only=tuple(read_only))
+        all_tensors = tuple(t for _, t in mutable) + tuple(t for _, t in read_only)
+        layout_sig = _layout_signature(all_tensors)
+        if not (
+            check_plan_state
+            and binding._bound_layout_sig is not None
+            and layout_sig == binding._bound_layout_sig
+        ):
+            for m_name, m_tensor in mutable:
+                _require_internal_non_overlap(m_name, m_tensor)
+            _check_aliasing(mutable=tuple(mutable), read_only=tuple(read_only))
+        return k_cache, k_scales, v_cache, v_scales, layout_sig
 
     def bind(
         self,
@@ -1486,7 +1604,12 @@ class PreparedPagedNVFP4:
             raise TypeError("scratch must be a sequence of tensors") from exc
 
         _validate_operand(
-            "q", q, device=self.device, rank=3, align=16, dtype=torch.bfloat16
+            "q",
+            q,
+            device=self.device,
+            rank=3,
+            align=16,
+            dtype=torch.bfloat16,
         )
         if int(q.shape[0]) <= 0:
             raise ValueError(
@@ -1548,45 +1671,19 @@ class PreparedPagedNVFP4:
                 "q2k_indices can only be supplied for MSA block-sparse plans"
             )
 
-        source_tensors = (
-            (
-                "k_cache",
-                k_cache,
-                k_cache_u8,
-                tuple(k_cache.shape),
-                tuple(k_cache.stride()),
-            ),
-            (
-                "k_scales",
-                k_scales,
-                k_scales_u8,
-                tuple(k_scales.shape),
-                tuple(k_scales.stride()),
-            ),
-            (
-                "v_cache",
-                v_cache,
-                v_cache_u8,
-                tuple(v_cache.shape),
-                tuple(v_cache.stride()),
-            ),
-            (
-                "v_scales",
-                v_scales,
-                v_scales_u8,
-                tuple(v_scales.shape),
-                tuple(v_scales.stride()),
-            ),
-            *tuple(
-                (
-                    spec.name,
-                    buf,
-                    sliced[spec.name],
-                    tuple(buf.shape),
-                    tuple(buf.stride()),
-                )
-                for spec, buf in zip(specs, buffers, strict=True)
-            ),
+        source_tensors = tuple(
+            (name, orig, view, tuple(orig.shape), tuple(orig.stride()))
+            for name, orig, view in (
+                ("k_cache", k_cache, k_cache_u8),
+                ("k_scales", k_scales, k_scales_u8),
+                ("v_cache", v_cache, v_cache_u8),
+                ("v_scales", v_scales, v_scales_u8),
+                *tuple(
+                    (spec.name, buf, sliced[spec.name])
+                    for spec, buf in zip(specs, buffers, strict=True)
+                ),
+            )
+            if orig is not view
         )
         bound_prepared = None
         bound_prep_cache = None
@@ -1647,7 +1744,7 @@ class PreparedPagedNVFP4:
             _bound_prep_cache=bound_prep_cache,
             _source_tensors=source_tensors,
         )
-        self._validate_binding(binding, check_plan_state=False)
+        _, _, _, _, layout_sig = self._validate_binding(binding, check_plan_state=False)
         return replace(
             binding,
             _bound_total_q=int(q.shape[0]),
@@ -1660,25 +1757,26 @@ class PreparedPagedNVFP4:
             _bound_q2k_cap=(
                 int(q2k_indices.shape[1]) if q2k_indices is not None else None
             ),
+            _bound_layout_sig=layout_sig,
         )
 
-    def run(self, binding: Binding) -> torch.Tensor:
-        self._validate_binding(binding, check_plan_state=True)
+    def run(
+        self, binding: Binding, *, _q_eligibility_checked: bool = False
+    ) -> torch.Tensor:
+        k_cache, k_scales, v_cache, v_scales, _ = self._validate_binding(
+            binding,
+            check_plan_state=True,
+            check_q_eligibility=not _q_eligibility_checked,
+        )
         max_q = min(int(binding.q.shape[0]), self.query.max_q_per_req)
-        if max_q <= 0:
-            return binding.output
         split_kv = self.config.split_kv
         forward_output = binding.split_o if split_kv else binding.output
         tensors = {
             "q": binding.q,
-            "k_cache": _as_u8_operand("k_cache", binding.k_cache, (torch.uint8,)),
-            "k_scales": _as_u8_operand(
-                "k_scales", binding.k_scales, (torch.uint8, torch.float8_e4m3fn)
-            ),
-            "v_cache": _as_u8_operand("v_cache", binding.v_cache, (torch.uint8,)),
-            "v_scales": _as_u8_operand(
-                "v_scales", binding.v_scales, (torch.uint8, torch.float8_e4m3fn)
-            ),
+            "k_cache": k_cache,
+            "k_scales": k_scales,
+            "v_cache": v_cache,
+            "v_scales": v_scales,
             "page_table": binding.page_table,
             "cache_seqlens": binding.cache_seqlens,
             "cu_seqlens_q": binding.cu_seqlens_q,
