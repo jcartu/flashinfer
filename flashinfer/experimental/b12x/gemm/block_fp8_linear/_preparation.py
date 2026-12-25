@@ -6,6 +6,7 @@ import b12x._lib.dense_gemm.buffers as _module__lib_dense_gemm_buffers
 import b12x._lib.dense_gemm.preparation as _module__lib_dense_gemm_preparation
 
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 
 import torch
@@ -13,6 +14,7 @@ import torch
 from b12x._lib.compile_plan import attach_programs, load_programs
 from b12x._lib.compile_pool import CompileJob
 from b12x._lib.program_cache import program_cache
+from b12x._lib.utils.device import cuda_stream_to_int
 from b12x.preparation import FrozenMapping, MemoryRequirements, PersistentMemory, Plan
 from b12x.preparation.types import require_prepared
 from .._tuning import DenseGemmConfig
@@ -21,8 +23,10 @@ from .._shared.block_fp8 import (
     BlockFP8LinearBinding,
     BlockFP8LinearScratchCaps,
     BlockFP8LinearWeight,
-    _scratch_plan,
+    _check_linear_buffers,
+    _check_no_aliasing,
     _physical_mxfp8_k,
+    _scratch_plan,
     _source_2d,
 )
 from .._shared.wo_mxfp8 import (
@@ -114,6 +118,36 @@ def compile_block_fp8(query_payload, config_payload, ordinal, sm_count):
     )
 
 
+@contextmanager
+def _execution_context(device: torch.device, stream: object | None):
+    with ExitStack() as stack:
+        if device.type == "cuda":
+            stack.enter_context(torch.cuda.device(device))
+            if stream is not None:
+                if isinstance(stream, torch.cuda.Stream):
+                    if stream.device != device:
+                        raise ValueError(
+                            "block-FP8 stream device differs from prepared device"
+                        )
+                    torch_stream = stream
+                else:
+                    if isinstance(stream, bool):
+                        raise TypeError("block-FP8 stream cannot be a bool")
+                    raw_stream = cuda_stream_to_int(stream)
+                    if raw_stream is not None and raw_stream < 0:
+                        raise ValueError(
+                            f"block-FP8 stream handle must be nonnegative, got {raw_stream}"
+                        )
+                    if raw_stream is None or raw_stream == 0:
+                        torch_stream = torch.cuda.default_stream(device)
+                    else:
+                        torch_stream = torch.cuda.ExternalStream(
+                            raw_stream, device=device
+                        )
+                stack.enter_context(torch.cuda.stream(torch_stream))
+        yield
+
+
 @dataclass(frozen=True)
 class _BlockFP8ExecutionState:
     query: BlockFp8LinearQuery
@@ -130,38 +164,47 @@ class _BlockFP8ExecutionState:
             or source_2d.dtype != _dtype(self.query.source_dtype)
             or source_2d.shape[0] > self.query.max_tokens
             or source_2d.shape[1] != self.query.in_features
-            or not source_2d.is_contiguous()
         ):
             raise ValueError("block-FP8 source differs from prepared capacity")
         return source_2d
 
     def quantize_input(
-        self, source, *, out: MXFP8Rows | None = None, _initialize_scales=True
+        self,
+        source,
+        *,
+        out: MXFP8Rows | None = None,
+        _initialize_scales=True,
+        stream=None,
     ):
-        source_2d = self._check_source(source)
-        physical_k = _physical_mxfp8_k(self.query.in_features)
-        if out is None:
-            bases = empty_mxfp8_rows_bases(
-                source_2d.shape[0],
-                physical_k,
+        with _execution_context(self.device, stream):
+            source_2d = self._check_source(source)
+            physical_k = _physical_mxfp8_k(self.query.in_features)
+            if out is None:
+                bases = empty_mxfp8_rows_bases(
+                    source_2d.shape[0],
+                    physical_k,
+                    num_groups=1,
+                    device=self.device,
+                    initialize_scales=_initialize_scales,
+                )
+                out = mxfp8_rows_from_bases(
+                    *bases,
+                    source_2d.shape[0],
+                    physical_k,
+                    num_groups=1,
+                )
+            else:
+                _check_no_aliasing(
+                    (out.values, out.scale_rows, out.scale_mma), (source_2d,)
+                )
+            _check_mxfp8_rows_storage(
+                out,
+                m=source_2d.shape[0],
+                k=physical_k,
                 num_groups=1,
-                device=self.device,
-                initialize_scales=_initialize_scales,
             )
-            out = mxfp8_rows_from_bases(
-                *bases,
-                source_2d.shape[0],
-                physical_k,
-                num_groups=1,
-            )
-        _check_mxfp8_rows_storage(
-            out,
-            m=source_2d.shape[0],
-            k=physical_k,
-            num_groups=1,
-        )
-        self.quantize(source_2d, out.values, out.scale_rows, out.scale_mma)
-        return out
+            self.quantize(source_2d, out.values, out.scale_rows, out.scale_mma)
+            return out
 
     def _run(self, source, packed_weight, x_q, output, workspace, bias, stream):
         source_2d = self._check_source(source)
@@ -180,27 +223,23 @@ class _BlockFP8ExecutionState:
             or output.device != self.device
         ):
             raise ValueError("block-FP8 output differs from prepared capacity")
-        x_q = self.quantize_input(source_2d, out=x_q, _initialize_scales=False)
-        self.dense.run(
-            (x_q.values.view(source_2d.shape[0], physical_k, 1), x_q.scale_mma),
-            (
-                weight.values.view(self.query.out_features, physical_k, 1),
-                weight.scale_mma,
-            ),
-            out=output,
-            stream=stream,
-            split_k_workspace=workspace,
-        )
-        result = output[:, :, 0]
-        if bias is not None:
-            if (
-                bias.device != self.device
-                or bias.dtype != output.dtype
-                or bias.shape != (self.query.out_features,)
-            ):
-                raise ValueError("block-FP8 bias differs from prepared output")
-            result += bias
-        return result.view(*source.shape[:-1], self.query.out_features)
+        _check_linear_buffers(source_2d, weight, x_q, output, workspace, bias)
+        with _execution_context(self.device, stream):
+            x_q = self.quantize_input(source_2d, out=x_q, _initialize_scales=False)
+            self.dense.run(
+                (x_q.values.view(source_2d.shape[0], physical_k, 1), x_q.scale_mma),
+                (
+                    weight.values.view(self.query.out_features, physical_k, 1),
+                    weight.scale_mma,
+                ),
+                out=output,
+                stream=stream,
+                split_k_workspace=workspace,
+            )
+            result = output[:, :, 0]
+            if bias is not None:
+                result += bias
+            return result.view(*source.shape[:-1], self.query.out_features)
 
     def bind(self, *, plan=None, **kwargs):
         if self.query.output_mode != "provided":
@@ -230,15 +269,18 @@ class _BlockFP8ExecutionState:
             raise ValueError(
                 "prepared block-FP8 plan requires caller-provided output binding"
             )
-        self._check_source(source)
-        output = empty_dense_gemm_mnl_view(
-            _source_2d(source).shape[0],
-            self.query.out_features,
-            1,
-            device=self.device,
-            dtype=_dtype(self.query.output_dtype),
-        )
-        return self._run(source, packed_weight, None, output, workspace, bias, stream)
+        source_2d = self._check_source(source)
+        with _execution_context(self.device, stream):
+            output = empty_dense_gemm_mnl_view(
+                source_2d.shape[0],
+                self.query.out_features,
+                1,
+                device=self.device,
+                dtype=_dtype(self.query.output_dtype),
+            )
+            return self._run(
+                source, packed_weight, None, output, workspace, bias, stream
+            )
 
 
 def plan(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from itertools import chain, combinations, product
 from typing import Sequence
 
 import torch
@@ -12,7 +13,6 @@ from b12x._lib.scratch import (
     scratch_buffer_spec,
     scratch_tensor,
 )
-from b12x._lib.utils.device import cuda_stream_to_int
 from b12x.gemm._shared.wo_mxfp8 import (
     MXFP8_SCALE_K_TILE,
     MXFP8_SCALE_ROW_TILE,
@@ -136,6 +136,10 @@ class _BlockFP8LinearScratchPlan:
             raise ValueError("packed weight block size differs from preparation")
         if source_2d.dtype != self.caps.source_dtype:
             raise ValueError("source dtype differs from preparation")
+        if source_2d.device != self.caps.device:
+            raise ValueError("block-FP8 source device differs from preparation")
+        if output.device != self.caps.device:
+            raise ValueError("block-FP8 output device differs from preparation")
         scratch = scratch_tensor(scratch, self._scratch_specs, owner="block FP8 linear")
         workspace = None
         if self.workspace_nbytes:
@@ -162,6 +166,7 @@ class _BlockFP8LinearScratchPlan:
                 output_dtype=self.caps.output_dtype,
             ),
             output=output,
+            output_dtype=self.caps.output_dtype,
             workspace=workspace,
             bias=bias,
             expected_m=self.caps.max_tokens if expected_m is None else expected_m,
@@ -341,7 +346,66 @@ def _block_fp8_linear_x_q_from_scratch(
 def _source_2d(source: torch.Tensor) -> torch.Tensor:
     if source.ndim == 0:
         raise ValueError("source must have at least one dimension")
+    if not source.is_contiguous():
+        raise ValueError("block-FP8 source must be contiguous")
+    if source.data_ptr() % 16:
+        raise ValueError("block-FP8 source must be 16-byte aligned")
     return source.view(-1, source.shape[-1])
+
+
+def _byte_interval(tensor: torch.Tensor) -> tuple[int, int]:
+    if tensor.numel() == 0:
+        ptr = int(tensor.data_ptr())
+        return ptr, ptr
+    element_size = int(tensor.element_size())
+    min_element = max_element = int(tensor.storage_offset())
+    for size, stride in zip(tensor.shape, tensor.stride(), strict=True):
+        extent = (int(size) - 1) * int(stride)
+        min_element += min(0, extent)
+        max_element += max(0, extent)
+    storage = int(tensor.untyped_storage().data_ptr())
+    return (
+        storage + min_element * element_size,
+        storage + (max_element + 1) * element_size,
+    )
+
+
+def _check_no_aliasing(writes, reads) -> None:
+    write_intervals = [
+        interval
+        for tensor in writes
+        if tensor is not None
+        for interval in (_byte_interval(tensor),)
+        if interval[0] != interval[1]
+    ]
+    read_intervals = [
+        interval
+        for tensor in reads
+        if tensor is not None
+        for interval in (_byte_interval(tensor),)
+        if interval[0] != interval[1]
+    ]
+    for (left_start, left_end), (right_start, right_end) in chain(
+        combinations(write_intervals, 2),
+        product(write_intervals, read_intervals),
+    ):
+        if left_start < right_end and right_start < left_end:
+            raise ValueError(
+                "block-FP8 writable outputs/scratch must not overlap inputs or each other"
+            )
+
+
+def _check_linear_buffers(source_2d, weight, x_q, output, workspace, bias) -> None:
+    if bias is not None and (
+        bias.device != output.device
+        or bias.dtype != output.dtype
+        or bias.shape != (output.shape[1],)
+    ):
+        raise ValueError("block-FP8 bias differs from prepared output")
+    writes = (output, workspace)
+    if x_q is not None:
+        writes += (x_q.values, x_q.scale_rows, x_q.scale_mma)
+    _check_no_aliasing(writes, (source_2d, weight.values, weight.scale_mma, bias))
 
 
 def _check_block_fp8_linear_tensors(
@@ -350,7 +414,7 @@ def _check_block_fp8_linear_tensors(
     *,
     tokens: int,
     packed_weight: BlockFP8LinearWeight,
-    output_dtype: torch.dtype,
+    output_dtype: torch.dtype | None,
 ) -> None:
     _check_mxfp8_rows_storage(
         x_q,
@@ -363,9 +427,11 @@ def _check_block_fp8_linear_tensors(
             "output must have shape "
             f"{(tokens, packed_weight.out_features, 1)}, got {tuple(output.shape)}"
         )
-    if output.dtype != output_dtype:
+    if output_dtype is None:
+        _c_dtype_name(output.dtype)
+    elif output.dtype != output_dtype:
         raise ValueError(
-            f"output dtype {output.dtype} does not match input {output_dtype}"
+            f"output dtype {output.dtype} does not match prepared dtype {output_dtype}"
         )
 
 
@@ -376,6 +442,7 @@ def build_block_fp8_linear_binding(
     packed_weight: BlockFP8LinearWeight,
     x_q: MXFP8Rows,
     output: torch.Tensor,
+    output_dtype: torch.dtype | None = None,
     workspace: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     expected_m: int | None = None,
@@ -394,8 +461,9 @@ def build_block_fp8_linear_binding(
         output,
         tokens=tokens,
         packed_weight=packed_weight,
-        output_dtype=output.dtype,
+        output_dtype=output_dtype,
     )
+    _check_linear_buffers(source_2d, packed_weight.weight, x_q, output, workspace, bias)
     return BlockFP8LinearBinding(
         plan=plan,
         source=source,
@@ -509,10 +577,11 @@ def quantize_block_fp8_linear_input_mxfp8(
     *,
     plan: Plan,
     out: MXFP8Rows | None = None,
+    stream: object | None = None,
 ) -> MXFP8Rows:
     """Quantize through the launcher retained by a prepared block-FP8 plan."""
     state = require_prepared(plan, "gemm.block_fp8_linear", source_tk.device)
-    return state.quantize_input(source_tk, out=out)
+    return state.quantize_input(source_tk, out=out, stream=stream)
 
 
 def block_fp8_linear_mxfp8(
