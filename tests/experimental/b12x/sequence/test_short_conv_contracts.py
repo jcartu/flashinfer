@@ -43,8 +43,8 @@ def _cpu_tensors(
         "state_is_fresh": torch.zeros(max_seqs, dtype=torch.bool, device=device),
         "num_accepted_tokens": torch.ones(max_seqs, dtype=torch.int32, device=device),
         "request_is_prefill": torch.zeros(max_seqs, dtype=torch.bool, device=device),
-        "num_seqs": torch.tensor([1], dtype=torch.int32, device=device),
-        "num_tokens": torch.tensor([1], dtype=torch.int32, device=device),
+        "num_seqs": torch.ones((1,), dtype=torch.int32, device=device),
+        "num_tokens": torch.ones((1,), dtype=torch.int32, device=device),
         "conv_state": torch.zeros(
             (max_state_slots, channels, state_capacity),
             dtype=torch.bfloat16,
@@ -270,60 +270,73 @@ def test_run_tensors_enforces_metadata_and_alias_contract_on_cpu(monkeypatch):
         state.run_tensors(*(bad_bias[name] for name in OPERANDS))
 
 
-def test_pipeline_fake_validates_static_metadata_under_fake_tensor_mode(monkeypatch):
-    query = ShortConvQuery(
-        mode="prefill",
-        channels=32,
-        kernel_size=4,
-        dilation=1,
-        max_tokens=4,
-        max_seqs=2,
-        max_state_slots=4,
-        max_speculative_tokens=0,
+def test_pipeline_fake_validates_static_metadata_under_fake_tensor_mode():
+    plan = short_conv.plan(
+        short_conv.Caps(
+            device="cuda:0",
+            mode="prefill",
+            channels=32,
+            kernel_size=4,
+            dilation=1,
+            max_tokens=4,
+            max_seqs=2,
+            max_state_slots=4,
+            max_speculative_tokens=0,
+        )
     )
-    state = prep.PreparedShortConv(
-        query,
-        torch.device("cpu"),
-        (),
-        config=ShortConvConfig(
-            backend="triton", block_c=32, token_block=1, num_warps=1
-        ),
-    )
-    fake_plan = SimpleNamespace(
-        handle=12345,
-        _state=state,
-        contract=SimpleNamespace(component_id="sequence.short_conv"),
-    )
-    monkeypatch.setattr(short_conv.api, "plan_from_handle", lambda _h: fake_plan)
-    monkeypatch.setattr(
-        short_conv.api, "require_prepared", lambda _p, _cid, _dev: state
-    )
+    assert plan._prepared is None
 
     with FakeTensorMode():
-        fake_t = _cpu_tensors(channels=32, kernel_size=4, max_tokens=4, max_seqs=2)
+        fake_t = _cpu_tensors(
+            channels=32, kernel_size=4, max_tokens=4, max_seqs=2, device="cuda:0"
+        )
         torch.ops.b12x.short_conv(
             *(fake_t[name] for name in OPERANDS),
-            fake_plan.handle,
+            plan.handle,
         )
+        # Tracing an unprepared plan must stay pure-metadata without triggering lazy prep.
+        assert plan._prepared is None
 
-        short_out = {**fake_t, "out": torch.zeros((3, 32), dtype=torch.bfloat16)}
+        short_out = {
+            **fake_t,
+            "out": torch.zeros((3, 32), dtype=torch.bfloat16, device="cuda:0"),
+        }
         with pytest.raises(ValueError, match="shape"):
             torch.ops.b12x.short_conv(
                 *(short_out[name] for name in OPERANDS),
-                fake_plan.handle,
+                plan.handle,
             )
 
         wrong_w = {
             **fake_t,
-            "conv_weight": torch.ones((32, 4), dtype=torch.float32),
+            "conv_weight": torch.ones((32, 4), dtype=torch.float32, device="cuda:0"),
         }
         with pytest.raises(TypeError, match="dtype"):
             torch.ops.b12x.short_conv(
                 *(wrong_w[name] for name in OPERANDS),
-                fake_plan.handle,
+                plan.handle,
             )
 
-    # All-Meta tensors must also trace cleanly while rejecting mixed-device mismatches.
+        # Wrong-device and CPU fake tensors must be rejected against a cuda:0 plan.
+        cpu_fake = _cpu_tensors(
+            channels=32, kernel_size=4, max_tokens=4, max_seqs=2, device="cpu"
+        )
+        with pytest.raises(ValueError, match="cuda:0, got cpu"):
+            torch.ops.b12x.short_conv(
+                *(cpu_fake[name] for name in OPERANDS),
+                plan.handle,
+            )
+
+        wrong_cuda = _cpu_tensors(
+            channels=32, kernel_size=4, max_tokens=4, max_seqs=2, device="cuda:1"
+        )
+        with pytest.raises(ValueError, match="cuda:0, got cuda:1"):
+            torch.ops.b12x.short_conv(
+                *(wrong_cuda[name] for name in OPERANDS),
+                plan.handle,
+            )
+
+    # All-Meta tensors must trace cleanly without lazy preparation and reject mixed devices.
     meta_t = {
         name: (t.to("meta") if isinstance(t, torch.Tensor) else None)
         for name, t in _cpu_tensors(
@@ -332,13 +345,23 @@ def test_pipeline_fake_validates_static_metadata_under_fake_tensor_mode(monkeypa
     }
     torch.ops.b12x.short_conv(
         *(meta_t[name] for name in OPERANDS),
-        fake_plan.handle,
+        plan.handle,
     )
+    assert plan._prepared is None
+
     mixed_meta = {**meta_t, "out": torch.zeros((4, 32), dtype=torch.bfloat16)}
     with pytest.raises(ValueError, match="meta"):
         torch.ops.b12x.short_conv(
             *(mixed_meta[name] for name in OPERANDS),
-            fake_plan.handle,
+            plan.handle,
+        )
+
+    # Released prepared plans must still fail closed.
+    object.__setattr__(plan, "_prepared", SimpleNamespace(closed=True))
+    with pytest.raises(RuntimeError, match="released"):
+        torch.ops.b12x.short_conv(
+            *(meta_t[name] for name in OPERANDS),
+            plan.handle,
         )
 
 

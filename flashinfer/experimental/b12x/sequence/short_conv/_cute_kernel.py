@@ -13,6 +13,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from b12x._lib.intrinsics.memory import (
     ld_global_nc_f32,
     ld_global_nc_v2_u32,
+    ld_global_u16,
     ld_global_v2_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
@@ -21,24 +22,6 @@ from b12x._lib.intrinsics.memory import (
     st_global_v4_u32,
     st_shared_u16,
 )
-
-
-@dsl_user_op
-def _ld_global_coherent_b16(base_ptr: Int64, *, loc=None, ip=None) -> Uint32:
-    """Coherent 16-bit global load ordered before in-place state stores."""
-    return Uint32(
-        llvm.inline_asm(
-            T.i32(),
-            [Int64(base_ptr).ir_value(loc=loc, ip=ip)],
-            "{ .reg .b16 v; ld.global.b16 v, [$1]; cvt.u32.u16 $0, v; }",
-            "=r,l",
-            has_side_effects=True,
-            is_align_stack=False,
-            asm_dialect=llvm.AsmDialect.AD_ATT,
-            loc=loc,
-            ip=ip,
-        )
-    )
 
 
 @dsl_user_op
@@ -531,7 +514,7 @@ class SpeculativeDecodeShortConvKernel:
                     for pos in cutlass.range_constexpr(self.state_length):
                         hval = Uint32(0)
                         if const_expr(self.exact_channels) or c_ok:
-                            hval = _ld_global_coherent_b16(h_base + Int64(pos * 2))
+                            hval = Uint32(ld_global_u16(h_base + Int64(pos * 2)))
                         hist[pos] = hval
                 else:
                     for pos in cutlass.range_constexpr(self.state_length):
@@ -544,10 +527,12 @@ class SpeculativeDecodeShortConvKernel:
                             and src_pos >= Int32(0)
                             and src_pos < Int32(self.state_capacity)
                         ):
-                            hval = _ld_global_coherent_b16(
-                                state_base_addr
-                                + ch_state_base
-                                + Int64(src_pos) * Int64(2)
+                            hval = Uint32(
+                                ld_global_u16(
+                                    state_base_addr
+                                    + ch_state_base
+                                    + Int64(src_pos) * Int64(2)
+                                )
                             )
                         hist[pos] = hval
 

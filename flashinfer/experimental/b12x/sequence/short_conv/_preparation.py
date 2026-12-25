@@ -403,6 +403,90 @@ def _scratch_layout(query, device):
     return ids_offset, spec
 
 
+def validate_static_tensors(query, device, tensors, *, allow_meta: bool = False):
+    """Validate operand shapes, dtypes, devices, and strides without reading data_ptr."""
+    from ..ple._contracts import _require_conv_state_tensor, _require_tensor
+
+    q = query
+    tensor_map = dict(zip(OPERANDS, tensors, strict=True))
+    x = tensor_map["x"]
+    expected_device = (
+        torch.device("meta")
+        if allow_meta and isinstance(x, torch.Tensor) and x.device.type == "meta"
+        else torch.device(device)
+    )
+    shapes = {
+        "x": (q.max_tokens, q.channels),
+        "out": (q.max_tokens, q.channels),
+        "conv_weight": (q.channels, q.kernel_size),
+        "conv_bias": (q.channels,),
+        "query_start_loc": (q.max_seqs + 1,),
+        "num_seqs": (1,),
+        "num_tokens": (1,),
+        "gathered_state": (q.max_seqs, q.channels, q.state_length),
+        "request_ids": (q.max_tokens,),
+    }
+    for name in OPERANDS:
+        tensor = tensor_map[name]
+        if name == "conv_bias" and q.bias_dtype is None:
+            if tensor is not None:
+                raise ValueError(
+                    "bias was not declared during short convolution preparation"
+                )
+            continue
+        if name in ("conv_state", "x"):
+            continue
+        if not isinstance(tensor, torch.Tensor):
+            raise ValueError(
+                f"short convolution {name} must be a tensor, got {type(tensor).__name__}"
+            )
+        dtype = (
+            torch.bool
+            if name in _BOOL
+            else torch.int32
+            if name in _I32
+            else torch.int64
+            if name == "state_slot_ids"
+            else getattr(torch, q.weight_dtype)
+            if name == "conv_weight"
+            else getattr(torch, q.bias_dtype)
+            if name == "conv_bias"
+            else torch.bfloat16
+        )
+        _require_tensor(
+            name,
+            tensor,
+            shape=shapes.get(name, (q.max_seqs,)),
+            dtype=dtype,
+            device=expected_device,
+        )
+    x = tensor_map["x"]
+    if (
+        not isinstance(x, torch.Tensor)
+        or x.shape != shapes["x"]
+        or x.dtype != torch.bfloat16
+        or x.device != expected_device
+    ):
+        raise ValueError(
+            "short convolution input must match declared BF16 shape and device"
+        )
+    if x.stride() != (q.input_row_stride, 1):
+        raise ValueError("short convolution input strides differ from preparation")
+    conv_state = tensor_map["conv_state"]
+    if not isinstance(conv_state, torch.Tensor):
+        raise ValueError(
+            f"short convolution conv_state must be a tensor, got {type(conv_state).__name__}"
+        )
+    _require_conv_state_tensor(
+        conv_state,
+        shape=(q.max_state_slots, q.channels, q.state_capacity),
+        dtype=torch.bfloat16,
+        device=expected_device,
+    )
+    if tuple(conv_state.stride()) != q.state_strides:
+        raise ValueError("short convolution history strides differ from preparation")
+
+
 @dataclass(frozen=True)
 class PreparedShortConv:
     query: ShortConvQuery
@@ -412,88 +496,7 @@ class PreparedShortConv:
 
     def validate_static_tensors(self, tensors, *, allow_meta: bool = False):
         """Validate operand shapes, dtypes, devices, and strides without reading data_ptr."""
-        from ..ple._contracts import _require_conv_state_tensor, _require_tensor
-
-        q = self.query
-        tensor_map = dict(zip(OPERANDS, tensors, strict=True))
-        x = tensor_map["x"]
-        expected_device = (
-            torch.device("meta")
-            if allow_meta and isinstance(x, torch.Tensor) and x.device.type == "meta"
-            else self.device
-        )
-        shapes = {
-            "x": (q.max_tokens, q.channels),
-            "out": (q.max_tokens, q.channels),
-            "conv_weight": (q.channels, q.kernel_size),
-            "conv_bias": (q.channels,),
-            "query_start_loc": (q.max_seqs + 1,),
-            "num_seqs": (1,),
-            "num_tokens": (1,),
-            "gathered_state": (q.max_seqs, q.channels, q.state_length),
-            "request_ids": (q.max_tokens,),
-        }
-        for name in OPERANDS:
-            tensor = tensor_map[name]
-            if name == "conv_bias" and q.bias_dtype is None:
-                if tensor is not None:
-                    raise ValueError(
-                        "bias was not declared during short convolution preparation"
-                    )
-                continue
-            if name in ("conv_state", "x"):
-                continue
-            if not isinstance(tensor, torch.Tensor):
-                raise ValueError(
-                    f"short convolution {name} must be a tensor, got {type(tensor).__name__}"
-                )
-            dtype = (
-                torch.bool
-                if name in _BOOL
-                else torch.int32
-                if name in _I32
-                else torch.int64
-                if name == "state_slot_ids"
-                else getattr(torch, q.weight_dtype)
-                if name == "conv_weight"
-                else getattr(torch, q.bias_dtype)
-                if name == "conv_bias"
-                else torch.bfloat16
-            )
-            _require_tensor(
-                name,
-                tensor,
-                shape=shapes.get(name, (q.max_seqs,)),
-                dtype=dtype,
-                device=expected_device,
-            )
-        x = tensor_map["x"]
-        if (
-            not isinstance(x, torch.Tensor)
-            or x.shape != shapes["x"]
-            or x.dtype != torch.bfloat16
-            or x.device != expected_device
-        ):
-            raise ValueError(
-                "short convolution input must match declared BF16 shape and device"
-            )
-        if x.stride() != (q.input_row_stride, 1):
-            raise ValueError("short convolution input strides differ from preparation")
-        conv_state = tensor_map["conv_state"]
-        if not isinstance(conv_state, torch.Tensor):
-            raise ValueError(
-                f"short convolution conv_state must be a tensor, got {type(conv_state).__name__}"
-            )
-        _require_conv_state_tensor(
-            conv_state,
-            shape=(q.max_state_slots, q.channels, q.state_capacity),
-            dtype=torch.bfloat16,
-            device=expected_device,
-        )
-        if tuple(conv_state.stride()) != q.state_strides:
-            raise ValueError(
-                "short convolution history strides differ from preparation"
-            )
+        validate_static_tensors(self.query, self.device, tensors, allow_meta=allow_meta)
 
     def _check(self, tensors, *, scratch_storage=None):
         from ..ple._contracts import _require_mutation_alias_contract

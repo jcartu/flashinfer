@@ -744,13 +744,11 @@ def _update_state_kernel(
     for candidate in tl.static_range(0, MAX_SPECULATIVE):
         if DECODE or MIXED:
             query_relative = candidate + 1
-            query_token = query_start + query_relative
+            query_token = query_start.to(tl.int64) + query_relative
             query_in_bounds = query_token >= 0
             if MAX_TOKENS is not None:
                 query_in_bounds = query_in_bounds & (query_token < MAX_TOKENS)
-            query_offsets = query_token.to(tl.int64) * INPUT_ROW_STRIDE + channels.to(
-                tl.int64
-            )
+            query_offsets = query_token * INPUT_ROW_STRIDE + channels.to(tl.int64)
             candidate_value = tl.load(
                 input_ptr + query_offsets,
                 mask=(

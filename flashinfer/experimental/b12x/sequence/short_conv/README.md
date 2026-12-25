@@ -22,7 +22,8 @@ For kernel size `K`, dilation `d`, and speculative capacity `S`, history has
 shape `[slots, channels, d * (K - 1) + S]` in chronological order. Prefill
 commits every query row. Decode commits its first row and retains the remaining
 speculative inputs in the tail. The next call reads a history window beginning
-at `num_accepted_tokens - 1`; ordinary decode uses one. Fresh flags ignore dirty
+at `max(num_accepted_tokens - 1, 0)` (values `<= 1` clamp to zero rollback);
+ordinary decode uses one. Fresh flags ignore dirty
 history. Negative slots produce zero output and never mutate state; zero-token
 requests leave their entire state untouched. Padded output rows are zeroed.
 

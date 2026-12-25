@@ -172,11 +172,29 @@ def _pipeline_fake(
     conv_bias,
     plan_handle,
 ) -> None:
-    require_prepared(
-        plan_from_handle(int(plan_handle)),
-        "sequence.short_conv",
-        None if x.device.type == "meta" else x.device,
-    ).validate_static_tensors(
+    from ._preparation import validate_static_tensors
+
+    plan = plan_from_handle(int(plan_handle))
+    if not isinstance(plan, Plan):
+        raise TypeError(
+            f"sequence.short_conv requires a Plan, got {type(plan).__name__}"
+        )
+    if plan.component_id != "sequence.short_conv":
+        raise ValueError(
+            f"plan belongs to {plan.component_id}, not sequence.short_conv"
+        )
+    prepared = plan._prepared
+    if prepared is not None and prepared.closed:
+        raise RuntimeError("sequence.short_conv plan resources have been released")
+    if prepared is not None:
+        device = prepared.state.device
+    elif plan._device is not None:
+        device = torch.device(plan._device)
+    else:
+        raise RuntimeError("sequence.short_conv plan has no target device")
+    validate_static_tensors(
+        plan.query,
+        device,
         (
             x,
             conv_weight,
