@@ -15,6 +15,8 @@ _CANDIDATES_PER_CHUNK = 64
 _MAX_CEIL_WAVES = 3
 _MAX_INT32 = (1 << 31) - 1
 _MAX_GRID_YZ = 65_535
+_MAX_Q_ROWS = 65_536
+_MAX_CACHE_TOKENS = 1_048_576
 
 
 def _require_exact_int(name: str, value: object) -> int:
@@ -119,12 +121,20 @@ def choose_num_splits(
     num_q_heads = _require_exact_int("num_q_heads", num_q_heads)
     query_tile = _require_exact_int("query_tile", query_tile)
     sm_count = _require_exact_int("sm_count", sm_count)
-    if query_tile <= 0:
-        raise ValueError("query_tile must be positive")
+    if not 1 <= max_cache_tokens <= _MAX_CACHE_TOKENS:
+        raise ValueError(
+            f"max_cache_tokens must be in [1, {_MAX_CACHE_TOKENS}], got {max_cache_tokens}"
+        )
+    if not 1 <= max_total_q <= _MAX_Q_ROWS:
+        raise ValueError(
+            f"max_total_q must be in [1, {_MAX_Q_ROWS}], got {max_total_q}"
+        )
+    if not 1 <= query_tile <= _MAX_Q_ROWS:
+        raise ValueError(f"query_tile must be in [1, {_MAX_Q_ROWS}], got {query_tile}")
     if not 1 <= num_q_heads <= _MAX_GRID_YZ:
         raise ValueError(f"num_q_heads must be in [1, {_MAX_GRID_YZ}]")
-    if sm_count <= 0:
-        raise ValueError("sm_count must be positive")
+    if not 1 <= sm_count <= _MAX_INT32:
+        raise ValueError(f"sm_count must be in [1, {_MAX_INT32}], got {sm_count}")
     if budget is not None and not isinstance(budget, Budget):
         raise TypeError("budget must be dense_mla.Budget or None")
     num_chunks = (

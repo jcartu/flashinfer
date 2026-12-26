@@ -1577,3 +1577,778 @@ def test_gpu_merge_kernel_guards_out_of_range_active_splits():
         torch.cuda.synchronize(device)
         assert torch.all(operands["output"] == 0.5)
         assert torch.all(runtime.scratch.final_lse == 1.25)
+
+
+def test_pooled_arena_disjoint_tail_binding_and_prefix_overlap_rejection():
+    caps = _cpu_caps(
+        max_total_q=2, max_batch=2, max_cache_tokens=64, max_page_table_width=1
+    )
+    plan = plan_dense_mla_scratch(caps)
+    prefix_nbytes = plan.layout.nbytes
+    q_elems = 2 * caps.num_q_heads * caps.head_dim
+    q_nbytes = q_elems * torch.bfloat16.itemsize
+    arena = torch.empty(prefix_nbytes + q_nbytes + 1024, dtype=torch.uint8)
+    q_tail = (
+        arena[prefix_nbytes : prefix_nbytes + q_nbytes]
+        .view(torch.bfloat16)
+        .view(2, caps.num_q_heads, caps.head_dim)
+    )
+    kv_cache = torch.empty(
+        caps.num_cache_pages,
+        caps.page_size,
+        caps.physical_record_width,
+        dtype=torch.bfloat16,
+    )
+    output = torch.empty(2, caps.num_q_heads, caps.v_head_dim, dtype=torch.bfloat16)
+    page_table = torch.zeros(2, 1, dtype=torch.int32)
+    cache_seqlens = torch.tensor([1, 1], dtype=torch.int32)
+    cu_seqlens_q = torch.tensor([0, 1, 2], dtype=torch.int32)
+
+    binding = plan.bind(
+        scratch=arena,
+        q=q_tail,
+        kv_cache=kv_cache,
+        output=output,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+    )
+    revalidate_binding(binding)
+
+    q_overlapping = (
+        arena[:q_nbytes].view(torch.bfloat16).view(2, caps.num_q_heads, caps.head_dim)
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        plan.bind(
+            scratch=arena,
+            q=q_overlapping,
+            kv_cache=kv_cache,
+            output=output,
+            page_table=page_table,
+            cache_seqlens=cache_seqlens,
+            cu_seqlens_q=cu_seqlens_q,
+        )
+
+
+def test_strided_compile_factory_binds_fake_tensors_without_data_ptr(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+    from b12x.attention.dense_mla import _scratch as scratch_mod
+    from b12x.attention.sparse_mla import strided as sparse_mla_strided
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(shared_memory_per_block_optin=101_376),
+    )
+    monkeypatch.setattr(scratch_mod, "get_active_sm_count", lambda _dev: 128)
+    caps = sparse_mla_strided.Caps(
+        device="cuda:0",
+        num_q_heads=16,
+        tp_size=8,
+        max_q_rows=2,
+        num_cache_blocks=8,
+    )
+    layout = sparse_mla_strided._materialize_layout(caps)
+
+    def _forbid_data_ptr(self):
+        raise AssertionError("FakeTensor.data_ptr must not be called")
+
+    monkeypatch.setattr(FakeTensor, "data_ptr", _forbid_data_ptr)
+    with FakeTensorMode():
+        device = torch.device("cuda", 0)
+        (spec,) = layout.scratch_specs()
+        storage = torch.empty(spec.shape, dtype=spec.dtype, device=device)
+        rows = caps.max_q_rows
+        q = torch.empty(
+            (rows, caps.num_q_heads, 576), dtype=torch.bfloat16, device=device
+        )
+        cache = torch.empty((caps.num_cache_blocks, 64, 1088), dtype=FP8, device=device)
+        output = torch.empty(
+            (rows, caps.num_q_heads, 512), dtype=torch.bfloat16, device=device
+        )
+        indices = torch.empty((rows, 2048), dtype=torch.int32, device=device)
+        counts = torch.empty((rows,), dtype=torch.int32, device=device)
+        cu = torch.empty((rows + 1,), dtype=torch.int32, device=device)
+        scale = torch.empty((1,), dtype=torch.float32, device=device)
+        flat_cache, _, _ = sparse_mla_strided._physical_record_view(layout, cache)
+
+        binding = sparse_mla_strided._bind_native(
+            layout,
+            scratch_storage=storage,
+            q=q,
+            flat_cache=flat_cache,
+            original_cache=cache,
+            output=output,
+            record_indices=indices,
+            selected_counts=counts,
+            cu_seqlens_q=cu,
+            kv_scale=scale,
+            q_scale=scale,
+        )
+        revalidate_binding(binding.native)
+
+        # Direct native binding with the full fake arena must also succeed without data_ptr.
+        q_tail = (
+            storage[
+                layout.query_offset_bytes : layout.query_offset_bytes
+                + rows * caps.num_q_heads * 576
+            ]
+            .view(FP8)
+            .view(rows, caps.num_q_heads, 576)
+        )
+        direct_binding = layout.native.bind(
+            scratch=storage,
+            q=q_tail,
+            kv_cache=flat_cache,
+            output=output,
+            page_table=indices,
+            cache_seqlens=counts,
+            cu_seqlens_q=cu,
+            kv_scale=scale,
+            q_scale=scale,
+        )
+        revalidate_binding(direct_binding)
+
+        # Overlapping views within the same fake scratch prefix are still rejected.
+        q_bad = (
+            storage[: rows * caps.num_q_heads * 576]
+            .view(FP8)
+            .view(rows, caps.num_q_heads, 576)
+        )
+        with pytest.raises(ValueError, match="overlap"):
+            layout.native.bind(
+                scratch=storage,
+                q=q_bad,
+                kv_cache=flat_cache,
+                output=output,
+                page_table=indices,
+                cache_seqlens=counts,
+                cu_seqlens_q=cu,
+                kv_scale=scale,
+                q_scale=scale,
+            )
+
+
+def test_gpu_strided_compile_factory_succeeds_without_fake_data_ptr(monkeypatch):
+    from torch._subclasses.fake_tensor import FakeTensor
+    from b12x.attention.sparse_mla import strided as sparse_mla_strided
+
+    device = require_b12x()
+    caps = sparse_mla_strided.Caps(
+        device=device,
+        num_q_heads=16,
+        tp_size=8,
+        max_q_rows=2,
+        num_cache_blocks=8,
+    )
+
+    def _forbid_data_ptr(self):
+        raise AssertionError("FakeTensor.data_ptr must not be called")
+
+    monkeypatch.setattr(FakeTensor, "data_ptr", _forbid_data_ptr)
+    ordinal = (
+        int(device.index) if device.index is not None else torch.cuda.current_device()
+    )
+    programs = sparse_mla_strided.compile_strided_sparse_mla(caps, ordinal)
+    assert "metadata_check" in programs
+    assert "decode" in programs
+    assert "quantizer" in programs
+
+
+def test_revalidate_binding_caches_disjoint_proof_and_invalidates_on_mutation(
+    monkeypatch,
+):
+    from b12x.attention.dense_mla import _scratch as scratch_mod
+
+    rows = 4097
+    caps = _cpu_caps(
+        num_q_heads=1,
+        max_total_q=rows,
+        max_batch=1,
+        max_cache_tokens=64,
+        max_page_table_width=1,
+        num_cache_pages=1,
+    )
+    plan = plan_dense_mla_scratch(caps)
+    scratch_buf = torch.empty(plan.layout.nbytes, dtype=torch.uint8)
+    # Large (>4096 rows) non-periodic disjoint views that require the streaming sweep.
+    backing = torch.empty(rows * 40968 + 1024, dtype=torch.bfloat16)
+    q = torch.as_strided(
+        backing,
+        size=(rows, 1, caps.head_dim),
+        stride=(40960, caps.head_dim, 1),
+        storage_offset=0,
+    )
+    output = torch.as_strided(
+        backing,
+        size=(rows, 1, caps.v_head_dim),
+        stride=(40968, caps.v_head_dim, 1),
+        storage_offset=640,
+    )
+    kv_cache = torch.empty(
+        1, caps.page_size, caps.physical_record_width, dtype=torch.bfloat16
+    )
+    page_table = torch.zeros(1, 1, dtype=torch.int32)
+    cache_seqlens = torch.tensor([1], dtype=torch.int32)
+    cu_seqlens_q = torch.tensor([0, rows], dtype=torch.int32)
+
+    orig_streaming = scratch_mod._tensors_provably_disjoint_streaming
+    calls = {"count": 0}
+
+    def _counting_streaming(*args, **kwargs):
+        calls["count"] += 1
+        return orig_streaming(*args, **kwargs)
+
+    monkeypatch.setattr(
+        scratch_mod, "_tensors_provably_disjoint_streaming", _counting_streaming
+    )
+    binding = plan.bind(
+        scratch=scratch_buf,
+        q=q,
+        kv_cache=kv_cache,
+        output=output,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+    )
+    assert calls["count"] == 1
+
+    # Unchanged revalidation reuses the cached disjointness proof without re-sweeping.
+    revalidate_binding(binding)
+    revalidate_binding(binding)
+    assert calls["count"] == 1
+
+    # Live autograd checks remain active on cached revalidation hits.
+    q.requires_grad_(True)
+    with torch.enable_grad():
+        with pytest.raises(RuntimeError, match="autograd"):
+            revalidate_binding(binding)
+    q.requires_grad_(False)
+    assert calls["count"] == 1
+
+    # Mutating output storage to alias q invalidates the cache and rejects.
+    output.set_(
+        backing.untyped_storage(),
+        0,
+        (rows, 1, caps.v_head_dim),
+        (40968, caps.v_head_dim, 1),
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        revalidate_binding(binding)
+    assert calls["count"] == 2
+
+
+def test_choose_num_splits_rejects_out_of_range_capacities():
+    with pytest.raises(ValueError, match="max_cache_tokens"):
+        choose_num_splits(
+            max_cache_tokens=2**31,
+            max_total_q=1,
+            num_q_heads=8,
+            query_tile=1,
+            sm_count=1,
+            budget=None,
+        )
+    with pytest.raises(ValueError, match="max_total_q"):
+        choose_num_splits(
+            max_cache_tokens=64,
+            max_total_q=65_537,
+            num_q_heads=8,
+            query_tile=1,
+            sm_count=1,
+            budget=None,
+        )
+    with pytest.raises(ValueError, match="query_tile"):
+        choose_num_splits(
+            max_cache_tokens=64,
+            max_total_q=1,
+            num_q_heads=8,
+            query_tile=65_537,
+            sm_count=1,
+            budget=None,
+        )
+    assert (
+        choose_num_splits(
+            max_cache_tokens=1_048_576,
+            max_total_q=1,
+            num_q_heads=8,
+            query_tile=1,
+            sm_count=1,
+            budget=None,
+        )
+        >= 1
+    )
+
+
+def test_mixed_bf16_fp8_reference_midpoint_rounding_matches_quantizer():
+    q = torch.zeros(1, 8, 576, dtype=torch.bfloat16)
+    q[:, :, 0] = 10.9375
+    kv_cache = torch.zeros(1, 64, 576, dtype=FP8)
+    kv_cache[0, 0, 0] = 1.0
+    page_table = torch.zeros(1, 1, dtype=torch.int32)
+    cache_seqlens = torch.tensor([1], dtype=torch.int32)
+    cu_seqlens_q = torch.tensor([0, 1], dtype=torch.int32)
+    q_scale = torch.tensor(7.0, dtype=torch.float32)
+    kv_scale = torch.tensor(1.0, dtype=torch.float32)
+    _, ref_lse = dense_mla.reference(
+        q,
+        kv_cache,
+        page_table,
+        cache_seqlens,
+        cu_seqlens_q,
+        sm_scale=1.0,
+        kv_scale=kv_scale,
+        q_scale=q_scale,
+    )
+    torch.testing.assert_close(
+        ref_lse, torch.full_like(ref_lse, 11.375), atol=1e-5, rtol=1e-5
+    )
+
+
+@torch.no_grad()
+def test_gpu_mixed_bf16_fp8_midpoint_rounding_parity():
+    device = require_b12x()
+    plan, ops = _gpu_case(
+        device,
+        batch=1,
+        q_per_req=1,
+        heads=8,
+        page_size=64,
+        pages_per_req=1,
+        num_pages=1,
+        kv_dtype=FP8,
+        q_dtype=torch.bfloat16,
+        splits=1,
+    )
+    ops["q"].zero_()
+    ops["q"][:, :, 0].fill_(10.9375)
+    ops["kv_cache"].zero_()
+    ops["kv_cache"][0, 0, 0] = 1.0
+    ops["cache_seqlens"].fill_(1)
+    ops["sm_scale"] = 1.0
+    ops["q_scale"].fill_(7.0)
+    ops["kv_scale"].fill_(1.0)
+    with _prepared_scope():
+        binding = _bind(plan, **ops)
+        actual, actual_lse = dense_mla.run(binding=binding)
+        torch.cuda.synchronize(device)
+        expected, expected_lse = dense_mla.reference(
+            ops["q"],
+            ops["kv_cache"],
+            ops["page_table"],
+            ops["cache_seqlens"],
+            ops["cu_seqlens_q"],
+            sm_scale=1.0,
+            kv_scale=ops["kv_scale"],
+            q_scale=ops["q_scale"],
+        )
+        torch.testing.assert_close(
+            expected_lse, torch.full_like(expected_lse, 11.375), atol=1e-5, rtol=1e-5
+        )
+        torch.testing.assert_close(actual_lse, expected_lse, atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(
+            actual.float(), expected.float(), atol=1e-2, rtol=1e-2
+        )
+
+
+@pytest.mark.parametrize("kv_dtype", [torch.bfloat16, FP8])
+@torch.no_grad()
+def test_gpu_causal_extend_future_invalid_page_preserves_earlier_tiles(kv_dtype):
+    device = require_b12x()
+    plan, ops = _gpu_case(
+        device,
+        mode="extend",
+        batch=1,
+        q_per_req=32,
+        heads=8,
+        page_size=16,
+        pages_per_req=2,
+        num_pages=2,
+        kv_dtype=kv_dtype,
+        q_dtype=kv_dtype,
+        causal=True,
+        splits=1,
+    )
+    ops["cache_seqlens"].fill_(32)
+    ops["page_table"][0, 0] = 0
+    ops["page_table"][0, 1] = -1
+    ops["output"].fill_(1.25)
+
+    valid_page_table = ops["page_table"].clone()
+    valid_page_table[0, 1] = 1
+    expected, expected_lse = dense_mla.reference(
+        ops["q"],
+        ops["kv_cache"],
+        valid_page_table,
+        ops["cache_seqlens"],
+        ops["cu_seqlens_q"],
+        sm_scale=ops["sm_scale"],
+        kv_scale=ops.get("kv_scale"),
+        q_scale=ops.get("q_scale"),
+        causal=True,
+    )
+    with _prepared_scope():
+        binding = _bind(plan, **ops)
+        actual, actual_lse = dense_mla.run(binding=binding)
+        torch.cuda.synchronize(device)
+        # Rows 0..15 only attend to page 0 and must retain valid results.
+        torch.testing.assert_close(
+            actual[:16].float(), expected[:16].float(), atol=2e-2, rtol=2e-2
+        )
+        torch.testing.assert_close(
+            actual_lse[:16], expected_lse[:16], atol=1e-3, rtol=1e-3
+        )
+        # Rows 16..31 require invalid page 1 and must fail closed.
+        assert torch.all(actual[16:] == 0.0)
+        assert torch.all(torch.isneginf(actual_lse[16:]))
+
+
+@pytest.mark.parametrize("splits", [1, 2])
+@torch.no_grad()
+def test_gpu_short_nonempty_causal_cache_fails_closed_single_and_multi_split(splits):
+    device = require_b12x()
+    plan, ops = _gpu_case(
+        device,
+        mode="extend",
+        batch=1,
+        q_per_req=2,
+        heads=8,
+        page_size=64,
+        pages_per_req=2,
+        num_pages=2,
+        kv_dtype=torch.bfloat16,
+        q_dtype=torch.bfloat16,
+        causal=True,
+        splits=splits,
+    )
+    ops["cache_seqlens"].fill_(1)
+    ops["output"].fill_(2.5)
+    with _prepared_scope():
+        binding = _bind(plan, **ops)
+        binding.runtime.scratch.final_lse.fill_(3.0)
+        actual, actual_lse = dense_mla.run(binding=binding)
+        torch.cuda.synchronize(device)
+        assert torch.all(actual == 0.0)
+        assert torch.all(torch.isneginf(actual_lse))
+
+
+@torch.no_grad()
+def test_gpu_mixed_preflight_rejects_mutated_stride_before_quantizer_write():
+    device = require_b12x()
+    plan, ops = _gpu_case(
+        device,
+        batch=1,
+        q_per_req=1,
+        heads=8,
+        page_size=64,
+        pages_per_req=1,
+        num_pages=1,
+        kv_dtype=FP8,
+        q_dtype=torch.bfloat16,
+        splits=1,
+    )
+    with _prepared_scope():
+        binding = _bind(plan, **ops)
+        quant_buf = binding.runtime.scratch.quantized_q
+        assert quant_buf is not None
+        sentinel_u8 = quant_buf.view(torch.uint8)
+        sentinel_u8.fill_(0x5A)
+        before_bytes = sentinel_u8.clone()
+        before_ver = int(binding.runtime.scratch.shared_scratch._version)
+
+        larger_out = torch.empty(4112, dtype=torch.bfloat16, device=device)
+        ops["output"].set_(larger_out.untyped_storage(), 0, (1, 8, 512), (4112, 512, 1))
+        with pytest.raises(ValueError, match="prepared launcher"):
+            dense_mla.run(binding=binding)
+        torch.cuda.synchronize(device)
+        assert torch.equal(sentinel_u8, before_bytes)
+        assert int(binding.runtime.scratch.shared_scratch._version) == before_ver
+
+
+@pytest.mark.parametrize("splits", [1, 2])
+@torch.no_grad()
+def test_gpu_overflowing_scores_preserve_signed_inf_lse_across_splits(splits):
+    device = require_b12x()
+    plan, ops = _gpu_case(
+        device,
+        batch=1,
+        q_per_req=1,
+        heads=8,
+        page_size=64,
+        pages_per_req=2,
+        num_pages=2,
+        kv_dtype=FP8,
+        q_dtype=FP8,
+        splits=splits,
+    )
+    ops["q"].zero_()
+    ops["kv_cache"].zero_()
+    ops["q"][:, :, 512].fill_(1.0)
+    ops["kv_cache"][0, 0, :512].fill_(1.0)
+    ops["kv_cache"][0, 0, 512].fill_(1.0)
+    if splits > 1:
+        ops["kv_cache"][1, 0, :512].fill_(1.0)
+        ops["kv_cache"][1, 0, 512].fill_(1.0)
+        ops["cache_seqlens"].fill_(128)
+    else:
+        ops["cache_seqlens"].fill_(1)
+    ops["sm_scale"] = float(2**64)
+    ops["kv_scale"].fill_(float(2**64))
+    ops["q_scale"].fill_(1.0)
+
+    # Positive score overflow -> +inf LSE (never NaN).
+    with _prepared_scope():
+        binding = _bind(plan, **ops)
+        _, pos_lse = dense_mla.run(binding=binding)
+        torch.cuda.synchronize(device)
+        _, ref_pos_lse = dense_mla.reference(
+            ops["q"],
+            ops["kv_cache"],
+            ops["page_table"],
+            ops["cache_seqlens"],
+            ops["cu_seqlens_q"],
+            sm_scale=ops["sm_scale"],
+            kv_scale=ops["kv_scale"],
+            q_scale=ops["q_scale"],
+        )
+        assert torch.all(torch.isposinf(ref_pos_lse))
+        assert torch.all(torch.isposinf(pos_lse))
+
+    # Negative score overflow (distinct from empty mask) -> -inf LSE, 0.0 output.
+    ops["kv_cache"][:, :, 512].fill_(-1.0)
+    ops["output"].fill_(1.5)
+    with _prepared_scope():
+        binding = _bind(plan, **ops)
+        neg_out, neg_lse = dense_mla.run(binding=binding)
+        torch.cuda.synchronize(device)
+        assert torch.all(neg_out == 0.0)
+        assert torch.all(torch.isneginf(neg_lse))
+
+
+def test_strided_and_quantizer_reject_misaligned_bf16_source():
+    from b12x.attention._shared import static_fp8_quant
+
+    backing = torch.empty(1 * 16 * 576 + 16, dtype=torch.bfloat16)
+    base_off = (16 - (backing.data_ptr() % 16)) % 16 // 2
+    q_misaligned = backing[base_off + 1 : base_off + 1 + 16 * 576].view(1, 16, 576)
+    assert q_misaligned.is_contiguous()
+    assert q_misaligned.data_ptr() % 16 == 2
+    out_fp8 = torch.empty((1, 16, 576), dtype=FP8)
+    scale = torch.tensor(1.0, dtype=torch.float32)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        static_fp8_quant.bind(
+            source=q_misaligned,
+            output=out_fp8,
+            scale=scale,
+            max_numel=16 * 576,
+        )
+
+
+@torch.no_grad()
+def test_gpu_strided_run_revalidates_and_preflights_before_writing_scratch():
+    from dataclasses import replace as dc_replace
+    from b12x.attention.sparse_mla import strided as sparse_mla_strided
+    from b12x.preparation import PreparationSession, PreparedCall
+
+    device = require_b12x()
+    rows = 1
+    blocks = 8
+    plan = sparse_mla_strided.plan(
+        sparse_mla_strided.Caps(
+            device=device,
+            num_q_heads=16,
+            tp_size=8,
+            max_q_rows=rows,
+            num_cache_blocks=blocks,
+        )
+    )
+    q_scale = torch.tensor(0.01, dtype=torch.float32, device=device)
+    kv_scale = torch.tensor(0.01, dtype=torch.float32, device=device)
+    q = torch.randn(rows, 16, 576, device=device, dtype=torch.bfloat16)
+    cache = torch.zeros(blocks, 64, 1088, dtype=FP8, device=device)
+    selected = torch.full((rows, 2048), -1, dtype=torch.int32, device=device)
+    selected[0, 0] = 0
+    counts = torch.tensor([1], dtype=torch.int32, device=device)
+    cu = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    output = torch.empty(rows, 16, 512, dtype=torch.bfloat16, device=device)
+
+    prepared_binding = None
+
+    def prepare_call(state):
+        nonlocal prepared_binding
+        (spec,) = state.scratch_specs()
+        scratch = torch.empty(spec.shape, dtype=spec.dtype, device=spec.device)
+        prepared_binding = state.bind(
+            scratch=scratch,
+            q=q,
+            kv_cache=cache,
+            output=output,
+            selected_indices=selected,
+            selected_counts=counts,
+            cu_seqlens_q=cu,
+            kv_scale=kv_scale,
+            q_scale=q_scale,
+        )
+        state.prime(prepared_binding)
+        return PreparedCall(
+            run=lambda: state.run(prepared_binding),
+            output=output,
+            owners=(scratch, prepared_binding),
+        )
+
+    session = PreparationSession(device=device, autotune=False)
+    session.prepare(
+        (plan.request(name="strided-preflight", prepare_call=prepare_call),)
+    )
+    binding = dc_replace(prepared_binding, plan=plan)
+
+    # Fill quantized query buffer in scratch with sentinel bytes and mutate output stride.
+    q_fp8_u8 = binding.query_quant.output.view(torch.uint8)
+    q_fp8_u8.fill_(0x3C)
+    before = q_fp8_u8.clone()
+    larger_out = torch.empty(16 * 512 + 16, dtype=torch.bfloat16, device=device)
+    output.set_(larger_out.untyped_storage(), 0, (1, 16, 512), (16 * 512 + 16, 512, 1))
+    with pytest.raises(ValueError, match="prepared launcher"):
+        sparse_mla_strided.run_decode(binding=binding)
+    torch.cuda.synchronize(device)
+    assert torch.equal(q_fp8_u8, before)
+
+    # Restore output and shrink cu_seqlens_q storage to verify revalidation rejects before launch.
+    output.set_(
+        torch.empty(
+            (1, 16, 512), dtype=torch.bfloat16, device=device
+        ).untyped_storage(),
+        0,
+        (1, 16, 512),
+        (16 * 512, 512, 1),
+    )
+    small_cu = torch.empty((1,), dtype=torch.int32, device=device)
+    cu.set_(small_cu.untyped_storage(), 0, (1,), (1,))
+    with pytest.raises((TypeError, ValueError)):
+        sparse_mla_strided.run_decode(binding=binding)
+    torch.cuda.synchronize(device)
+    assert torch.equal(q_fp8_u8, before)
+
+    # Restore cu_seqlens_q and shrink detached query_quant.output to verify preflight catches it.
+    valid_cu = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    cu.set_(valid_cu.untyped_storage(), 0, (2,), (1,))
+    tiny_q_out = torch.empty((16,), dtype=FP8, device=device)
+    saved_q_out_storage = binding.query_quant.output.untyped_storage()
+    saved_q_out_offset = int(binding.query_quant.output.storage_offset())
+    saved_q_out_shape = tuple(binding.query_quant.output.shape)
+    saved_q_out_stride = tuple(binding.query_quant.output.stride())
+    binding.query_quant.output.set_(tiny_q_out.untyped_storage(), 0, (16,), (1,))
+    with pytest.raises(ValueError, match="query_quant.output"):
+        sparse_mla_strided.run_decode(binding=binding)
+    torch.cuda.synchronize(device)
+    binding.query_quant.output.set_(
+        saved_q_out_storage,
+        saved_q_out_offset,
+        saved_q_out_shape,
+        saved_q_out_stride,
+    )
+    assert torch.equal(q_fp8_u8, before)
+
+    # Shrink detached index_remap.logical_indices to verify preflight rejects before remap launch.
+    assert binding.index_remap is not None
+    saved_idx_storage = binding.index_remap.logical_indices.untyped_storage()
+    saved_idx_offset = int(binding.index_remap.logical_indices.storage_offset())
+    saved_idx_shape = tuple(binding.index_remap.logical_indices.shape)
+    saved_idx_stride = tuple(binding.index_remap.logical_indices.stride())
+    tiny_idx = torch.empty((1, 8), dtype=torch.int32, device=device)
+    binding.index_remap.logical_indices.set_(
+        tiny_idx.untyped_storage(), 0, (1, 8), (8, 1)
+    )
+    with pytest.raises(ValueError, match="logical_indices"):
+        sparse_mla_strided.run_decode(binding=binding)
+    torch.cuda.synchronize(device)
+    binding.index_remap.logical_indices.set_(
+        saved_idx_storage, saved_idx_offset, saved_idx_shape, saved_idx_stride
+    )
+    assert torch.equal(q_fp8_u8, before)
+
+    # Alias cu_seqlens_q into strided workspace tail q_fp8 and verify workspace disjointness rejects.
+    cu.set_(
+        binding.query_quant.output.untyped_storage(),
+        int(binding.query_quant.output.storage_offset()) // 4,
+        (2,),
+        (1,),
+    )
+    with pytest.raises(ValueError, match="overlap"):
+        sparse_mla_strided.run_decode(binding=binding)
+    torch.cuda.synchronize(device)
+    assert torch.equal(q_fp8_u8, before)
+
+
+@torch.no_grad()
+def test_gpu_mixed_bf16_fp8_subnormal_q_scale_reciprocal_overflow_parity():
+    device = require_b12x()
+    plan, ops = _gpu_case(
+        device,
+        batch=1,
+        q_per_req=1,
+        heads=8,
+        page_size=64,
+        pages_per_req=1,
+        num_pages=1,
+        kv_dtype=FP8,
+        q_dtype=torch.bfloat16,
+        splits=1,
+    )
+    ops["q"].zero_()
+    ops["kv_cache"].zero_()
+    ops["kv_cache"][0, 0, :512].fill_(1.0)
+    ops["kv_cache"][0, 0, 512].fill_(1.0)
+    ops["cache_seqlens"].fill_(1)
+    ops["sm_scale"] = 1.0
+    ops["q_scale"].fill_(float(2**-128))
+    ops["kv_scale"].fill_(1.0)
+    with _prepared_scope():
+        binding = _bind(plan, **ops)
+        actual, actual_lse = dense_mla.run(binding=binding)
+        torch.cuda.synchronize(device)
+        expected, expected_lse = dense_mla.reference(
+            ops["q"],
+            ops["kv_cache"],
+            ops["page_table"],
+            ops["cache_seqlens"],
+            ops["cu_seqlens_q"],
+            sm_scale=1.0,
+            kv_scale=ops["kv_scale"],
+            q_scale=ops["q_scale"],
+        )
+        assert torch.isfinite(actual).all()
+        assert torch.isfinite(actual_lse).all()
+        torch.testing.assert_close(
+            actual.float(), expected.float(), atol=1e-2, rtol=1e-2
+        )
+        torch.testing.assert_close(actual_lse, expected_lse, atol=1e-3, rtol=1e-3)
+
+
+@torch.no_grad()
+def test_gpu_matching_precision_failure_after_metadata_write_bumps_scratch_version(
+    monkeypatch,
+):
+    device = require_b12x()
+    plan, ops = _gpu_case(
+        device,
+        batch=1,
+        q_per_req=1,
+        heads=8,
+        page_size=64,
+        pages_per_req=1,
+        num_pages=1,
+        kv_dtype=torch.bfloat16,
+        q_dtype=torch.bfloat16,
+        splits=1,
+    )
+    with _prepared_scope():
+        binding = _bind(plan, **ops)
+        ver_before = int(binding.runtime.scratch.shared_scratch._version)
+
+        def _boom(_binding):
+            raise RuntimeError("injected forward launch failure")
+
+        monkeypatch.setattr(_kernel, "_forward_launch", _boom)
+        with pytest.raises(RuntimeError, match="injected forward launch failure"):
+            dense_mla.run(binding=binding)
+        assert int(binding.runtime.scratch.shared_scratch._version) > ver_before

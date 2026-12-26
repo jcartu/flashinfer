@@ -274,6 +274,22 @@ def _fmax_nan(a: Float32, b: Float32) -> Float32:
 
 
 @cute.jit
+def _safe_exp2_diff(value: Float32, ref_max: Float32, log2_e: Float32) -> Float32:
+    neg_inf = Float32(-Float32.inf)
+    pos_inf = Float32(Float32.inf)
+    raw = exp2_approx((value - ref_max) * log2_e)
+    return cutlass.select_(
+        value == neg_inf,
+        Float32(0.0),
+        cutlass.select_(
+            value == pos_inf,
+            cutlass.select_(ref_max == pos_inf, Float32(1.0), raw),
+            raw,
+        ),
+    )
+
+
+@cute.jit
 def online_softmax(
     qk,
     p,
@@ -289,7 +305,7 @@ def online_softmax(
     barrier_id: cutlass.Constexpr,
     value_dim: cutlass.Constexpr,
 ):
-    """Update a base-2 online softmax and rescale persistent PV registers."""
+    """Update an online softmax over natural-log scores using base-2 hardware exponentials and rescale persistent PV registers."""
     gid = lane >> Int32(2)
     tid = lane & Int32(3)
     head0 = tid * Int32(2)
@@ -310,18 +326,10 @@ def online_softmax(
             cute.arch.shuffle_sync_bfly(local_max1, offset=offset),
         )
 
-    p[0] = cutlass.select_(
-        qk[0] == neg_inf, Float32(0.0), exp2_approx((qk[0] - local_max0) * log2_e)
-    )
-    p[1] = cutlass.select_(
-        qk[1] == neg_inf, Float32(0.0), exp2_approx((qk[1] - local_max1) * log2_e)
-    )
-    p[2] = cutlass.select_(
-        qk[2] == neg_inf, Float32(0.0), exp2_approx((qk[2] - local_max0) * log2_e)
-    )
-    p[3] = cutlass.select_(
-        qk[3] == neg_inf, Float32(0.0), exp2_approx((qk[3] - local_max1) * log2_e)
-    )
+    p[0] = _safe_exp2_diff(qk[0], local_max0, log2_e)
+    p[1] = _safe_exp2_diff(qk[1], local_max1, log2_e)
+    p[2] = _safe_exp2_diff(qk[2], local_max0, log2_e)
+    p[3] = _safe_exp2_diff(qk[3], local_max1, log2_e)
     local_sum0 = p[0] + p[2]
     local_sum1 = p[1] + p[3]
     for offset in (4, 8, 16):
@@ -366,8 +374,8 @@ def online_softmax(
                 reduce_sum_addr + (Int32(warp * HEADS_PER_TILE) + head) * Int32(4)
             )
             if warp_max != neg_inf and warp_sum != Float32(0.0):
-                block_sum = block_sum + warp_sum * exp2_approx(
-                    (warp_max - block_max) * log2_e
+                block_sum = block_sum + warp_sum * _safe_exp2_diff(
+                    warp_max, block_max, log2_e
                 )
         st_shared_f32(reduce_max_addr + head * Int32(4), block_max)
         st_shared_f32(reduce_sum_addr + head * Int32(4), block_sum)
@@ -382,21 +390,21 @@ def online_softmax(
     alpha0 = Float32(0.0)
     alpha1 = Float32(0.0)
     if global_sum[0] != Float32(0.0) and global_max[0] != neg_inf:
-        alpha0 = exp2_approx((global_max[0] - new_max0) * log2_e)
+        alpha0 = _safe_exp2_diff(global_max[0], new_max0, log2_e)
     if global_sum[1] != Float32(0.0) and global_max[1] != neg_inf:
-        alpha1 = exp2_approx((global_max[1] - new_max1) * log2_e)
+        alpha1 = _safe_exp2_diff(global_max[1], new_max1, log2_e)
     block_scale0 = Float32(0.0)
     block_scale1 = Float32(0.0)
     if block_sum0 != Float32(0.0) and block_max0 != neg_inf:
-        block_scale0 = exp2_approx((block_max0 - new_max0) * log2_e)
+        block_scale0 = _safe_exp2_diff(block_max0, new_max0, log2_e)
     if block_sum1 != Float32(0.0) and block_max1 != neg_inf:
-        block_scale1 = exp2_approx((block_max1 - new_max1) * log2_e)
+        block_scale1 = _safe_exp2_diff(block_max1, new_max1, log2_e)
     warp_scale0 = Float32(0.0)
     warp_scale1 = Float32(0.0)
     if local_max0 != neg_inf and new_max0 != neg_inf:
-        warp_scale0 = exp2_approx((local_max0 - new_max0) * log2_e)
+        warp_scale0 = _safe_exp2_diff(local_max0, new_max0, log2_e)
     if local_max1 != neg_inf and new_max1 != neg_inf:
-        warp_scale1 = exp2_approx((local_max1 - new_max1) * log2_e)
+        warp_scale1 = _safe_exp2_diff(local_max1, new_max1, log2_e)
 
     pair_lane = gid >> Int32(1)
     row_alpha0 = cute.arch.shuffle_sync(alpha0, pair_lane)
@@ -906,6 +914,7 @@ def write_partial_or_final(
 
 
 __all__ = [
+    "_safe_exp2_diff",
     "exp2_approx",
     "log2_approx",
     "mask_and_scale",

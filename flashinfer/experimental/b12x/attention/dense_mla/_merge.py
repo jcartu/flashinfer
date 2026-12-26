@@ -25,7 +25,7 @@ from b12x._lib.intrinsics.memory import (
     st_global_v2_u32,
 )
 
-from ._math import exp2_approx, log2_approx
+from ._math import _safe_exp2_diff, log2_approx
 from .planner import _MAX_GRID_YZ, _require_exact_bool, _require_exact_int
 
 
@@ -171,9 +171,7 @@ class DenseMlaMergeKernel:
                         plse_base + Int64(split) * Int64(partial_lse.stride[2]),
                     )
                 )
-                weight = Float32(0.0)
-                if part_lse != Float32(-Float32.inf):
-                    weight = exp2_approx((part_lse - merged_max) * log2_e)
+                weight = _safe_exp2_diff(part_lse, merged_max, log2_e)
                 split_weight[split] = weight
                 merged_sum += weight
                 split += Int32(32)

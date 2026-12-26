@@ -25,7 +25,9 @@ from ._scratch import (
     Binding,
     Caps,
     _dense_mla_scratch_layout,
+    _is_fake_tensor,
     _materialize,
+    _tensor_byte_offset,
     _validate_cuda_ordinal,
     plan_dense_mla_scratch,
     revalidate_binding,
@@ -53,6 +55,9 @@ def _dtype(name: str) -> torch.dtype:
 
 
 def _alignment(tensor: torch.Tensor) -> int:
+    if _is_fake_tensor(tensor):
+        offset = _tensor_byte_offset(tensor)
+        return min(16, offset & -offset) if offset else 16
     pointer = int(tensor.data_ptr())
     return min(16, pointer & -pointer) if pointer else 16
 
@@ -458,8 +463,11 @@ def compile_dense_mla(query_payload, config_payload, ordinal):
                 active_splits=layout.num_splits,
                 query_quant=None,
             )
-            forward, merge = _kernel._compile_entries(binding)
-            programs = {"forward": forward}
+            metadata_check, forward, merge = _kernel._compile_program_entries(binding)
+            programs = {
+                "metadata_check": metadata_check,
+                "forward": forward,
+            }
             if merge is not None:
                 programs["merge"] = merge
             if caps.q_dtype != caps.kv_dtype:
@@ -539,11 +547,43 @@ class _DenseMlaState:
         )
         if binding.q.device != self.caps.device:
             raise ValueError("dense MLA binding device differs from its prepared plan")
+        dense = self.launchers["dense"]
+        quantizer = self.launchers["quantizer"]
+        dense.validate_launch(binding)
+        if quantizer is not None:
+            from .._shared import static_fp8_quant
+
+            if binding.query_quant is None:
+                raise ValueError(
+                    "mixed BF16/E4M3 dense MLA binding is missing query_quant"
+                )
+            if static_fp8_quant._signature(binding.query_quant) != quantizer.signature:
+                raise ValueError(
+                    "static FP8 quant binding differs from its prepared launcher"
+                )
         with torch.cuda.device(binding.q.device):
-            quantizer = self.launchers["quantizer"]
-            if quantizer is not None:
-                quantizer.run(binding.query_quant)
-            return self.launchers["dense"].run(binding)
+            wrote_scratch = False
+            scratch_ver_before = (
+                int(binding.scratch.shared_scratch._version)
+                if not binding.scratch.shared_scratch.is_inference()
+                else None
+            )
+            try:
+                if quantizer is not None:
+                    quantizer.run(binding.query_quant)
+                    wrote_scratch = True
+                return dense.run(binding)
+            except BaseException:
+                if (
+                    wrote_scratch
+                    and scratch_ver_before is not None
+                    and int(binding.scratch.shared_scratch._version)
+                    == scratch_ver_before
+                ):
+                    from ._kernel import _bump_scratch_version
+
+                    _bump_scratch_version(binding)
+                raise
 
 
 def plan(

@@ -36,7 +36,15 @@ from ..dense_mla._scratch import Binding as _NativeBinding
 from ..dense_mla._scratch import Caps as _NativeCaps
 from ..dense_mla._scratch import Plan as _NativePlan
 from ..dense_mla._scratch import Scratch
-from ..dense_mla._scratch import plan_dense_mla_scratch
+from ..dense_mla._scratch import (
+    _check_writable_disjoint,
+    _require_16_byte_records,
+    _same_tensor_address,
+    _storage_bounds,
+    _tensor_alignment_ok,
+    plan_dense_mla_scratch,
+    revalidate_binding,
+)
 from ..dense_mla.planner import Budget
 from . import _paged_index_remap
 from ._tuning import SparseMlaConfig, SparseMlaQuery, TUNING
@@ -178,6 +186,7 @@ def _materialize_layout(caps: Caps) -> _StridedLayout:
                 "sparse_mla.strided.scratch",
                 nbytes=total_nbytes,
                 device=native_spec.device,
+                alignment=16,
             ),
         ),
     )
@@ -236,7 +245,9 @@ def compile_strided_sparse_mla(caps: Caps, ordinal: int):
             kv_scale=scale,
             q_scale=scale,
         )
-        forward, merge = dense_kernel._compile_entries(binding.native)
+        metadata_check, forward, merge = dense_kernel._compile_program_entries(
+            binding.native
+        )
         static_fp8_quant.compile(binding=binding.query_quant)
         physical_remap = _paged_index_remap.bind_physical_slots(
             physical_slots=indices,
@@ -263,6 +274,7 @@ def compile_strided_sparse_mla(caps: Caps, ordinal: int):
             "quantizer": static_fp8_quant.resolve_static_fp8_quant_launcher(
                 binding=binding.query_quant
             ).compiled,
+            "metadata_check": metadata_check,
             "decode": forward,
             "remap_physical": _paged_index_remap._compile(binding=physical_remap),
             "remap_indexed": _paged_index_remap._compile(binding=indexed_remap),
@@ -301,26 +313,27 @@ class _StridedState:
         )
         from b12x.attention.dense_mla._kernel import resolve_dense_mla_launchers
 
-        object.__setattr__(
-            self,
-            "_quant_launcher",
-            resolve_static_fp8_quant_launcher(binding=binding.query_quant),
-        )
-        object.__setattr__(
-            self,
-            "_dense_launchers",
-            resolve_dense_mla_launchers(binding=binding.native),
-        )
-        if binding.index_remap is not None:
+        with torch.cuda.device(binding.native.q.device):
             object.__setattr__(
                 self,
-                "_remap_launcher",
-                _paged_index_remap._resolve_launcher(binding=binding.index_remap),
+                "_quant_launcher",
+                resolve_static_fp8_quant_launcher(binding=binding.query_quant),
             )
-        if not planning() and not compile_only_launches_enabled():
-            load_programs(
-                (self._quant_launcher, self._remap_launcher, self._dense_launchers)
+            object.__setattr__(
+                self,
+                "_dense_launchers",
+                resolve_dense_mla_launchers(binding=binding.native),
             )
+            if binding.index_remap is not None:
+                object.__setattr__(
+                    self,
+                    "_remap_launcher",
+                    _paged_index_remap._resolve_launcher(binding=binding.index_remap),
+                )
+            if not planning() and not compile_only_launches_enabled():
+                load_programs(
+                    (self._quant_launcher, self._remap_launcher, self._dense_launchers)
+                )
 
     def scratch_specs(self):
         return self.layout.scratch_specs()
@@ -330,12 +343,134 @@ class _StridedState:
             # A plan materialized on first use resolves its launchers from its
             # first binding; under a kernel resolution guard this raises.
             self.prime(binding)
+        if binding.index_remap is not None and self._remap_launcher is None:
+            raise RuntimeError("strided sparse MLA remap was not prepared")
+        revalidate_binding(binding.native)
+        device = binding.native.q.device
+        rows = int(binding.native.q.shape[0])
+        source_q = binding.query_quant.source
+        quant_out = binding.query_quant.output
+        quant_scale = binding.query_quant.scale
+        if (
+            source_q.dtype != torch.bfloat16
+            or not source_q.is_contiguous()
+            or source_q.device != device
+            or tuple(source_q.shape) != tuple(binding.native.q.shape)
+        ):
+            raise ValueError(
+                "strided sparse MLA absorbed query does not match planned contract"
+            )
+        if not 0 < source_q.numel() <= int(binding.query_quant.max_numel) or (
+            source_q.numel() % 4
+        ):
+            raise ValueError("strided sparse MLA query element count is out of bounds")
+        _require_16_byte_records(
+            source_q,
+            name="q",
+            row_stride=int(source_q.stride(0)),
+        )
+        _storage_bounds(source_q, name="q")
+        if (
+            quant_out.dtype != FP8
+            or not quant_out.is_contiguous()
+            or quant_out.device != device
+            or tuple(quant_out.shape) != tuple(binding.native.q.shape)
+            or not _same_tensor_address(quant_out, binding.native.q)
+            or not _tensor_alignment_ok(quant_out, 16)
+        ):
+            raise ValueError(
+                "strided sparse MLA query_quant.output does not match native query scratch"
+            )
+        _storage_bounds(quant_out, name="query_quant.output")
+        if (
+            binding.native.q_scale is None
+            or quant_scale.dtype != torch.float32
+            or quant_scale.numel() != 1
+            or quant_scale.device != device
+            or not _same_tensor_address(quant_scale, binding.native.q_scale)
+            or not _tensor_alignment_ok(quant_scale, 4)
+        ):
+            raise ValueError(
+                "strided sparse MLA query_quant.scale does not match native q_scale"
+            )
+        _storage_bounds(quant_scale, name="query_quant.scale")
+        if (
+            static_fp8_quant._signature(binding.query_quant)
+            != self._quant_launcher.signature
+        ):
+            raise ValueError(
+                "static FP8 quant binding differs from its prepared launcher"
+            )
         if binding.index_remap is not None:
-            if self._remap_launcher is None:
-                raise RuntimeError("strided sparse MLA remap was not prepared")
-            self._remap_launcher.run(binding.index_remap)
-        self._quant_launcher.run(binding.query_quant)
-        return self._dense_launchers.run(binding.native)
+            remap = binding.index_remap
+            if _paged_index_remap._signature(remap) != self._remap_launcher.signature:
+                raise ValueError("sparse index remap binding differs from preparation")
+            if not 0 < rows <= int(remap.max_q_rows):
+                raise ValueError("sparse index remap rows exceed planned capacity")
+            remap_checks: list[tuple[str, torch.Tensor, tuple[int, ...] | None]] = [
+                ("logical_indices", remap.logical_indices, (rows, TOPK)),
+                ("physical_indices", remap.physical_indices, (rows, TOPK)),
+                ("selected_counts", remap.selected_counts, (rows,)),
+            ]
+            if remap.request_relative:
+                remap_checks.append(("request_ids", remap.request_ids, (rows,)))
+                remap_checks.append(("block_table", remap.block_table, None))
+            else:
+                remap_checks.append(("input_counts", remap.input_counts, (rows,)))
+            for name, tensor, expected_shape in remap_checks:
+                if (
+                    tensor.dtype != torch.int32
+                    or not tensor.is_contiguous()
+                    or tensor.device != device
+                    or not _tensor_alignment_ok(tensor, 4)
+                ):
+                    raise ValueError(
+                        f"sparse index remap {name} must be contiguous 4-byte aligned int32"
+                    )
+                if expected_shape is not None and tuple(tensor.shape) != expected_shape:
+                    raise ValueError(
+                        f"sparse index remap {name} must have shape {expected_shape}"
+                    )
+                if expected_shape is None and (
+                    tensor.ndim != 2 or tensor.shape[0] <= 0 or tensor.shape[1] <= 0
+                ):
+                    raise ValueError(
+                        "sparse index remap block_table must be a non-empty 2D tensor"
+                    )
+                _storage_bounds(tensor, name=name)
+            if not _same_tensor_address(
+                remap.physical_indices, binding.native.page_table
+            ) or not _same_tensor_address(
+                remap.selected_counts, binding.native.cache_seqlens
+            ):
+                raise ValueError(
+                    "sparse index remap outputs must match native page_table and cache_seqlens"
+                )
+        _check_strided_workspace_disjoint(binding)
+        self._dense_launchers.validate_launch(binding.native)
+        scratch_buf = binding.native.scratch.shared_scratch
+        scratch_ver_before = (
+            int(scratch_buf._version) if not scratch_buf.is_inference() else None
+        )
+        wrote_scratch = False
+        with torch.cuda.device(device):
+            try:
+                if binding.index_remap is not None:
+                    self._remap_launcher.run(binding.index_remap)
+                    wrote_scratch = True
+                self._quant_launcher.run(binding.query_quant)
+                wrote_scratch = True
+                return self._dense_launchers.run(binding.native)
+            except BaseException:
+                if (
+                    wrote_scratch
+                    and scratch_ver_before is not None
+                    and int(scratch_buf._version) == scratch_ver_before
+                ):
+                    from ..dense_mla._kernel import _bump_scratch_version
+
+                    _bump_scratch_version(binding.native)
+                raise
 
 
 def plan(
@@ -463,6 +598,47 @@ def _physical_record_view(
     return flat_cache, block_stride_records, token_stride_records
 
 
+def _check_strided_workspace_disjoint(binding: Binding) -> None:
+    """Reject overlap between strided writable workspace buffers and external operands."""
+    native = binding.native
+    dense_prefix = native.scratch.shared_scratch.narrow(
+        0, 0, native.scratch.layout.nbytes
+    )
+    writable: list[tuple[str, torch.Tensor]] = [
+        ("quantized_q", binding.query_quant.output),
+        ("output", native.output),
+        ("dense_scratch", dense_prefix),
+    ]
+    all_operands: list[tuple[str, torch.Tensor]] = [
+        ("quantized_q", binding.query_quant.output),
+        ("q", binding.query_quant.source),
+        ("kv_cache", native.kv_cache),
+        ("output", native.output),
+        ("cu_seqlens_q", native.cu_seqlens_q),
+        ("dense_scratch", dense_prefix),
+    ]
+    if native.kv_scale is not None:
+        all_operands.append(("kv_scale", native.kv_scale))
+    if native.q_scale is not None:
+        all_operands.append(("q_scale", native.q_scale))
+    if binding.index_remap is not None:
+        remap = binding.index_remap
+        writable.append(("physical_indices", remap.physical_indices))
+        writable.append(("selected_counts", remap.selected_counts))
+        all_operands.append(("physical_indices", remap.physical_indices))
+        all_operands.append(("selected_counts", remap.selected_counts))
+        all_operands.append(("logical_indices", remap.logical_indices))
+        if remap.request_relative:
+            all_operands.append(("request_ids", remap.request_ids))
+            all_operands.append(("block_table", remap.block_table))
+        else:
+            all_operands.append(("input_counts", remap.input_counts))
+    else:
+        all_operands.append(("page_table", native.page_table))
+        all_operands.append(("cache_seqlens", native.cache_seqlens))
+    _check_writable_disjoint(tuple(writable), tuple(all_operands))
+
+
 def _bind_native(
     layout: _StridedLayout,
     *,
@@ -478,8 +654,10 @@ def _bind_native(
     q_scale: torch.Tensor,
     active_splits: int | None = None,
 ) -> Binding:
-    if q.dtype != torch.bfloat16:
-        raise TypeError("strided sparse MLA absorbed query must be BF16")
+    if q.dtype != torch.bfloat16 or not q.is_contiguous():
+        raise TypeError("strided sparse MLA absorbed query must be contiguous BF16")
+    _require_16_byte_records(q, name="q", row_stride=int(q.stride(0)))
+    _storage_bounds(q, name="q")
     rows = int(q.shape[0])
     if record_indices.dtype != torch.int32 or tuple(record_indices.shape) != (
         rows,
@@ -503,7 +681,7 @@ def _bind_native(
         max_numel=int(layout.caps.max_q_rows) * int(layout.caps.num_q_heads) * QK_DIM,
     )
     native = layout.native.bind(
-        scratch=scratch_storage,
+        scratch=scratch_storage.narrow(0, 0, layout.native.layout.nbytes),
         q=q_fp8,
         kv_cache=flat_cache,
         output=output,
@@ -515,7 +693,7 @@ def _bind_native(
         sm_scale=SM_SCALE,
         active_splits=active_splits,
     )
-    return Binding(
+    result = Binding(
         plan=None,
         native=native,
         query_quant=query_quant,
@@ -524,6 +702,8 @@ def _bind_native(
         selected_indices=record_indices,
         selected_counts=selected_counts,
     )
+    _check_strided_workspace_disjoint(result)
+    return result
 
 
 def _index_scratch(
@@ -594,7 +774,7 @@ def _bind_physical(
         block_stride_records=block_stride_records,
         token_stride_records=token_stride_records,
     )
-    return Binding(
+    result = Binding(
         plan=plan,
         native=binding.native,
         query_quant=binding.query_quant,
@@ -603,6 +783,8 @@ def _bind_physical(
         selected_indices=binding.selected_indices,
         selected_counts=binding.selected_counts,
     )
+    _check_strided_workspace_disjoint(result)
+    return result
 
 
 def _bind_indexed(
@@ -655,7 +837,7 @@ def _bind_indexed(
         block_stride_records=block_stride_records,
         token_stride_records=token_stride_records,
     )
-    return Binding(
+    result = Binding(
         plan=plan,
         native=binding.native,
         query_quant=binding.query_quant,
@@ -664,6 +846,8 @@ def _bind_indexed(
         selected_indices=binding.selected_indices,
         selected_counts=binding.selected_counts,
     )
+    _check_strided_workspace_disjoint(result)
+    return result
 
 
 def _state_for(plan: PreparationPlan, device: torch.device) -> _StridedState:
@@ -722,7 +906,20 @@ def reference(
 
     count_host = [int(value) for value in selected_counts.detach().cpu().tolist()]
     q_mul = scalar(q_scale)
-    q_f32 = (q.float() / q_mul).to(FP8).float() * q_mul
+    q_scale_f32 = torch.tensor(q_mul, dtype=torch.float32, device=q.device)
+    inv_q_scale = torch.tensor(1.0, dtype=torch.float32, device=q.device) / q_scale_f32
+    q_scaled = (
+        q.float() * inv_q_scale
+        if bool(torch.isfinite(inv_q_scale).item())
+        else q.float() / q_scale_f32
+    )
+    e4m3_max = float(torch.finfo(FP8).max)
+    q_saturated = torch.where(
+        torch.isfinite(q_scaled),
+        q_scaled.clamp(-e4m3_max, e4m3_max),
+        q_scaled,
+    )
+    q_f32 = q_saturated.to(FP8).float() * q_mul
     kv_mul = scalar(kv_scale)
     output = torch.empty(
         q.shape[0], q.shape[1], VALUE_DIM, dtype=torch.float32, device=q.device

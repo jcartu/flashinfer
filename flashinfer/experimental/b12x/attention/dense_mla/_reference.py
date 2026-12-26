@@ -59,7 +59,7 @@ def _validate_sm_scale(sm_scale: object) -> float:
         or scale < _FLOAT32_TINY
     ):
         raise ValueError(
-            f"sm_scale must be a positive finite float32, got {sm_scale!r}"
+            f"sm_scale must be a normal positive finite float32, got {sm_scale!r}"
         )
     return scale
 
@@ -145,14 +145,22 @@ def dense_mla_reference(
     if q.dtype == torch.bfloat16 and cache.dtype == torch.float8_e4m3fn:
         if q_scale is None:
             raise ValueError("BF16 query quantization for E4M3 cache requires q_scale")
-        scaled_q = q.double() / q_mul
+        # Mirror static_fp8_quant's FP32 reciprocal multiply for finite reciprocals.
+        q_scale_f32 = torch.tensor(q_mul, dtype=torch.float32, device=q.device)
+        inv_q_scale = (
+            torch.tensor(1.0, dtype=torch.float32, device=q.device) / q_scale_f32
+        )
+        if bool(torch.isfinite(inv_q_scale).item()):
+            scaled_q = q.float() * inv_q_scale
+        else:
+            scaled_q = q.float() / q_scale_f32
         # Match PTX cvt.rn.satfinite.e4m3x2.f32 saturation on finite inputs while preserving NaNs.
         clamped_q = torch.where(
             torch.isnan(scaled_q),
             scaled_q,
             scaled_q.clamp(-_FP8_E4M3_MAX, _FP8_E4M3_MAX),
         )
-        quantized_q = clamped_q.float().to(torch.float8_e4m3fn)
+        quantized_q = clamped_q.to(torch.float8_e4m3fn)
         q_raw_f64 = quantized_q.double()
     else:
         q_raw_f64 = q.double()

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Literal
 
@@ -25,8 +25,10 @@ from b12x._lib.utils.device import _offline_compile_active, get_active_sm_count
 from .._shared import static_fp8_quant
 from .planner import (
     Budget,
+    _MAX_CACHE_TOKENS,
     _MAX_GRID_YZ,
     _MAX_INT32,
+    _MAX_Q_ROWS,
     _require_exact_bool,
     _require_exact_int,
     choose_num_splits,
@@ -40,9 +42,38 @@ from ._reference import (
 )
 
 _FP8 = torch.float8_e4m3fn
-_MAX_Q_ROWS = 65_536
-_MAX_CACHE_TOKENS = 1_048_576
 _MAX_QUANT_NUMEL = (1 << 31) - 1024
+
+
+def _is_fake_tensor(tensor: torch.Tensor) -> bool:
+    return getattr(tensor, "fake_mode", None) is not None
+
+
+def _fake_storage_key(tensor: torch.Tensor) -> int:
+    storage = tensor.untyped_storage()
+    cdata = getattr(storage, "_cdata", None)
+    return int(cdata) if cdata is not None else id(storage)
+
+
+def _tensor_byte_offset(tensor: torch.Tensor) -> int:
+    return int(tensor.storage_offset()) * int(tensor.element_size())
+
+
+def _tensor_alignment_ok(tensor: torch.Tensor, alignment: int) -> bool:
+    if _is_fake_tensor(tensor):
+        return _tensor_byte_offset(tensor) % alignment == 0
+    return int(tensor.data_ptr()) % alignment == 0
+
+
+def _same_tensor_address(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if _is_fake_tensor(a) or _is_fake_tensor(b):
+        return (
+            _is_fake_tensor(a)
+            and _is_fake_tensor(b)
+            and _fake_storage_key(a) == _fake_storage_key(b)
+            and _tensor_byte_offset(a) == _tensor_byte_offset(b)
+        )
+    return int(a.data_ptr()) == int(b.data_ptr())
 
 
 def _parse_cuda_device_string_ordinal(
@@ -308,6 +339,61 @@ class _ScratchLayout:
     partial_lse_offset_bytes: int | None
     final_lse_offset_bytes: int
     quantized_q_offset_bytes: int | None
+    meta_status_offset_bytes: int
+
+
+def _compute_scratch_layout(
+    *,
+    max_total_q: int,
+    max_batch: int,
+    num_q_heads: int,
+    head_dim: int,
+    v_head_dim: int,
+    q_dtype: torch.dtype,
+    kv_dtype: torch.dtype,
+    partial_dtype: torch.dtype,
+    num_splits: int,
+    chunks_per_split: int,
+) -> _ScratchLayout:
+    cursor = 0
+    partial_output_offset_bytes = None
+    partial_lse_offset_bytes = None
+    if num_splits > 1:
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+        partial_output_offset_bytes = cursor
+        cursor += (
+            max_total_q
+            * num_q_heads
+            * num_splits
+            * v_head_dim
+            * dtype_nbytes(partial_dtype)
+        )
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+        partial_lse_offset_bytes = cursor
+        cursor += max_total_q * num_q_heads * num_splits * dtype_nbytes(torch.float32)
+
+    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    final_lse_offset_bytes = cursor
+    cursor += max_total_q * num_q_heads * dtype_nbytes(torch.float32)
+    quantized_q_offset_bytes = None
+    if q_dtype != kv_dtype:
+        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+        quantized_q_offset_bytes = cursor
+        cursor += max_total_q * num_q_heads * head_dim * dtype_nbytes(_FP8)
+    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    meta_status_offset_bytes = cursor
+    cursor += (max_batch + 1) * dtype_nbytes(torch.int32)
+    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
+    return _ScratchLayout(
+        nbytes=max(cursor, SCRATCH_ALIGN_BYTES),
+        num_splits=num_splits,
+        chunks_per_split=chunks_per_split,
+        partial_output_offset_bytes=partial_output_offset_bytes,
+        partial_lse_offset_bytes=partial_lse_offset_bytes,
+        final_lse_offset_bytes=final_lse_offset_bytes,
+        quantized_q_offset_bytes=quantized_q_offset_bytes,
+        meta_status_offset_bytes=meta_status_offset_bytes,
+    )
 
 
 def _dense_mla_scratch_layout(
@@ -372,47 +458,17 @@ def _dense_mla_scratch_layout(
             f"{caps.budget.max_partial_rows}"
         )
 
-    cursor = 0
-    partial_output_offset_bytes = None
-    partial_lse_offset_bytes = None
-    if num_splits > 1:
-        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-        partial_output_offset_bytes = cursor
-        cursor += (
-            caps.max_total_q
-            * caps.num_q_heads
-            * num_splits
-            * caps.v_head_dim
-            * dtype_nbytes(caps.partial_dtype)
-        )
-        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-        partial_lse_offset_bytes = cursor
-        cursor += (
-            caps.max_total_q
-            * caps.num_q_heads
-            * num_splits
-            * dtype_nbytes(torch.float32)
-        )
-
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-    final_lse_offset_bytes = cursor
-    cursor += caps.max_total_q * caps.num_q_heads * dtype_nbytes(torch.float32)
-    quantized_q_offset_bytes = None
-    if caps.q_dtype != caps.kv_dtype:
-        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-        quantized_q_offset_bytes = cursor
-        cursor += (
-            caps.max_total_q * caps.num_q_heads * caps.head_dim * dtype_nbytes(_FP8)
-        )
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-    return _ScratchLayout(
-        nbytes=max(cursor, SCRATCH_ALIGN_BYTES),
+    return _compute_scratch_layout(
+        max_total_q=caps.max_total_q,
+        max_batch=caps.max_batch,
+        num_q_heads=caps.num_q_heads,
+        head_dim=caps.head_dim,
+        v_head_dim=caps.v_head_dim,
+        q_dtype=caps.q_dtype,
+        kv_dtype=caps.kv_dtype,
+        partial_dtype=caps.partial_dtype,
         num_splits=num_splits,
         chunks_per_split=chunks_per_split,
-        partial_output_offset_bytes=partial_output_offset_bytes,
-        partial_lse_offset_bytes=partial_lse_offset_bytes,
-        final_lse_offset_bytes=final_lse_offset_bytes,
-        quantized_q_offset_bytes=quantized_q_offset_bytes,
     )
 
 
@@ -444,6 +500,7 @@ class Scratch:
     partial_lse: torch.Tensor | None
     final_lse: torch.Tensor
     quantized_q: torch.Tensor | None
+    meta_status: torch.Tensor
     layout: _ScratchLayout
     external_lse: bool = False
 
@@ -463,6 +520,9 @@ class Binding:
     active_splits: int
     query_quant: static_fp8_quant.Binding | None
     source_q: torch.Tensor | None = None
+    _disjoint_cache: list[object] = field(
+        default_factory=list, repr=False, compare=False
+    )
 
 
 def _require_tensor(name: str, value: object) -> torch.Tensor:
@@ -548,11 +608,18 @@ def _check_no_internal_overlap(name: str, tensor: torch.Tensor) -> None:
     )
 
 
-def _tensor_byte_interval(tensor: torch.Tensor) -> tuple[int, int] | None:
+def _tensor_byte_interval(
+    tensor: torch.Tensor, *, base: int | None = None
+) -> tuple[int, int] | None:
     if tensor.numel() == 0:
         return None
     elem = int(tensor.element_size())
-    base = int(tensor.data_ptr())
+    if base is None:
+        base = (
+            _tensor_byte_offset(tensor)
+            if _is_fake_tensor(tensor)
+            else int(tensor.data_ptr())
+        )
     lo = 0
     hi = 0
     for dim, st in zip(tensor.shape, tensor.stride()):
@@ -565,7 +632,13 @@ def _tensor_byte_interval(tensor: torch.Tensor) -> tuple[int, int] | None:
     return base + lo, base + hi + elem
 
 
-def _tensors_provably_disjoint_periodic(a: torch.Tensor, b: torch.Tensor) -> bool:
+def _tensors_provably_disjoint_periodic(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    lo_a: int | None = None,
+    lo_b: int | None = None,
+) -> bool:
     ea = int(a.element_size())
     eb = int(b.element_size())
     a_dims = [(int(sz), int(st) * ea) for sz, st in zip(a.shape, a.stride()) if sz > 1]
@@ -581,8 +654,10 @@ def _tensors_provably_disjoint_periodic(a: torch.Tensor, b: torch.Tensor) -> boo
             g = math.gcd(sa, sb)
             if g > 0:
                 periods.add(g)
-    lo_a = int(a.data_ptr())
-    lo_b = int(b.data_ptr())
+    if lo_a is None:
+        lo_a = _tensor_byte_offset(a) if _is_fake_tensor(a) else int(a.data_ptr())
+    if lo_b is None:
+        lo_b = _tensor_byte_offset(b) if _is_fake_tensor(b) else int(b.data_ptr())
     for period in periods:
         valid = True
         inner_a = ea
@@ -615,7 +690,7 @@ def _tensors_provably_disjoint_periodic(a: torch.Tensor, b: torch.Tensor) -> boo
 
 
 def _tensor_row_intervals(
-    tensor: torch.Tensor, *, limit: int = 4096
+    tensor: torch.Tensor, *, limit: int = 4096, base: int | None = None
 ) -> list[tuple[int, int]] | None:
     if tensor.numel() == 0:
         return []
@@ -640,7 +715,12 @@ def _tensor_row_intervals(
     outer_count = math.prod(sz for sz, _ in outer) if outer else 1
     if outer_count > limit:
         return None
-    base = int(tensor.data_ptr())
+    if base is None:
+        base = (
+            _tensor_byte_offset(tensor)
+            if _is_fake_tensor(tensor)
+            else int(tensor.data_ptr())
+        )
     offsets = [base]
     for sz, st_b in outer:
         offsets = [off + i * st_b for off in offsets for i in range(sz)]
@@ -648,7 +728,9 @@ def _tensor_row_intervals(
     return [(off, off + inner_bytes) for off in offsets]
 
 
-def _single_outer_progression(tensor: torch.Tensor) -> tuple[int, int, int, int] | None:
+def _single_outer_progression(
+    tensor: torch.Tensor, *, base: int | None = None
+) -> tuple[int, int, int, int] | None:
     """Return (base, count, stride_bytes, inner_bytes) for monotonic 1D-outer layouts."""
     if tensor.numel() == 0:
         return (0, 0, 0, 0)
@@ -670,30 +752,42 @@ def _single_outer_progression(tensor: torch.Tensor) -> tuple[int, int, int, int]
         else:
             break
     outer = dims[prefix_end:]
+    if base is None:
+        base = (
+            _tensor_byte_offset(tensor)
+            if _is_fake_tensor(tensor)
+            else int(tensor.data_ptr())
+        )
     if not outer:
-        return (int(tensor.data_ptr()), 1, inner_bytes, inner_bytes)
+        return (base, 1, inner_bytes, inner_bytes)
     if len(outer) == 1:
         count, stride_b = outer[0]
         if stride_b >= inner_bytes:
-            return (int(tensor.data_ptr()), count, stride_b, inner_bytes)
+            return (base, count, stride_b, inner_bytes)
     return None
 
 
-def _tensors_provably_disjoint_streaming(a: torch.Tensor, b: torch.Tensor) -> bool:
-    pa = _single_outer_progression(a)
-    pb = _single_outer_progression(b)
+def _tensors_provably_disjoint_streaming(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    base_a: int | None = None,
+    base_b: int | None = None,
+) -> bool:
+    pa = _single_outer_progression(a, base=base_a)
+    pb = _single_outer_progression(b, base=base_b)
     if pa is None or pb is None:
         return False
-    base_a, count_a, stride_a, inner_a = pa
-    base_b, count_b, stride_b, inner_b = pb
+    start_a, count_a, stride_a, inner_a = pa
+    start_b, count_b, stride_b, inner_b = pb
     if count_a == 0 or count_b == 0:
         return True
     i = 0
     j = 0
     while i < count_a and j < count_b:
-        a_lo = base_a + i * stride_a
+        a_lo = start_a + i * stride_a
         a_hi = a_lo + inner_a
-        b_lo = base_b + j * stride_b
+        b_lo = start_b + j * stride_b
         b_hi = b_lo + inner_b
         if a_lo < b_hi and b_lo < a_hi:
             return False
@@ -706,13 +800,19 @@ def _tensors_provably_disjoint_streaming(a: torch.Tensor, b: torch.Tensor) -> bo
     return True
 
 
-def _tensors_provably_disjoint_intervals(a: torch.Tensor, b: torch.Tensor) -> bool:
-    if _tensors_provably_disjoint_streaming(a, b):
+def _tensors_provably_disjoint_intervals(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    base_a: int | None = None,
+    base_b: int | None = None,
+) -> bool:
+    if _tensors_provably_disjoint_streaming(a, b, base_a=base_a, base_b=base_b):
         return True
-    ia = _tensor_row_intervals(a)
+    ia = _tensor_row_intervals(a, base=base_a)
     if ia is None:
         return False
-    ib = _tensor_row_intervals(b)
+    ib = _tensor_row_intervals(b, base=base_b)
     if ib is None:
         return False
     i = 0
@@ -731,28 +831,84 @@ def _tensors_provably_disjoint_intervals(a: torch.Tensor, b: torch.Tensor) -> bo
     return True
 
 
+def _operand_layout_token(name: str, tensor: torch.Tensor) -> tuple[object, ...]:
+    if _is_fake_tensor(tensor):
+        loc: tuple[object, ...] = (
+            "fake",
+            _fake_storage_key(tensor),
+            _tensor_byte_offset(tensor),
+        )
+    else:
+        loc = ("real", int(tensor.data_ptr()))
+    return (
+        name,
+        loc,
+        int(tensor.untyped_storage().nbytes()),
+        tuple(int(dim) for dim in tensor.shape),
+        tuple(int(stride) for stride in tensor.stride()),
+        tensor.dtype,
+        tensor.device,
+    )
+
+
+def _disjoint_snapshot(
+    writable: tuple[tuple[str, torch.Tensor], ...],
+    all_operands: tuple[tuple[str, torch.Tensor], ...],
+) -> tuple[object, ...]:
+    return (
+        tuple(_operand_layout_token(name, tensor) for name, tensor in writable),
+        tuple(_operand_layout_token(name, tensor) for name, tensor in all_operands),
+    )
+
+
 def _check_writable_disjoint(
     writable: tuple[tuple[str, torch.Tensor], ...],
     all_operands: tuple[tuple[str, torch.Tensor], ...],
 ) -> None:
-    intervals = {name: _tensor_byte_interval(t) for name, t in all_operands}
+    fake_flags = {name: _is_fake_tensor(t) for name, t in all_operands}
+    storage_keys = {
+        name: _fake_storage_key(t) if fake_flags[name] else None
+        for name, t in all_operands
+    }
+    bases = {
+        name: _tensor_byte_offset(t) if fake_flags[name] else int(t.data_ptr())
+        for name, t in all_operands
+    }
+    intervals = {
+        name: _tensor_byte_interval(t, base=bases[name]) for name, t in all_operands
+    }
     for w_name, w_tensor in writable:
         _check_no_internal_overlap(w_name, w_tensor)
         w_iv = intervals[w_name]
         if w_iv is None:
             continue
         w_lo, w_hi = w_iv
+        w_fake = fake_flags[w_name]
         for o_name, o_tensor in all_operands:
             if o_name == w_name or o_tensor.device != w_tensor.device:
                 continue
+            o_fake = fake_flags[o_name]
+            if w_fake or o_fake:
+                if w_fake != o_fake or storage_keys[w_name] != storage_keys[o_name]:
+                    continue
             o_iv = intervals[o_name]
             if o_iv is None:
                 continue
             o_lo, o_hi = o_iv
             if w_lo < o_hi and o_lo < w_hi:
-                if _tensors_provably_disjoint_periodic(w_tensor, o_tensor):
+                if _tensors_provably_disjoint_periodic(
+                    w_tensor,
+                    o_tensor,
+                    lo_a=bases[w_name],
+                    lo_b=bases[o_name],
+                ):
                     continue
-                if _tensors_provably_disjoint_intervals(w_tensor, o_tensor):
+                if _tensors_provably_disjoint_intervals(
+                    w_tensor,
+                    o_tensor,
+                    base_a=bases[w_name],
+                    base_b=bases[o_name],
+                ):
                     continue
                 raise ValueError(
                     f"writable tensor {w_name} must not overlap operand {o_name}"
@@ -818,7 +974,7 @@ def _require_16_byte_records(
     name: str,
     row_stride: int,
 ) -> None:
-    if int(tensor.data_ptr()) % 16:
+    if not _tensor_alignment_ok(tensor, 16):
         raise ValueError(f"{name} base pointer must be 16-byte aligned")
     if int(row_stride) * tensor.element_size() % 16:
         raise ValueError(f"{name} row stride must be 16-byte aligned")
@@ -840,7 +996,7 @@ def _validate_scalar(
         raise ValueError(f"{name} must be a scalar float32 tensor")
     if tensor.device != device:
         raise ValueError(f"{name} must be on {device}")
-    if int(tensor.data_ptr()) % 4 != 0:
+    if not _tensor_alignment_ok(tensor, 4):
         raise ValueError(f"{name} must be 4-byte aligned")
     _storage_bounds(tensor, name=name)
     return tensor
@@ -924,58 +1080,37 @@ def _validate_scratch_subview(
             f"dense MLA scratch {name} does not match planned layout "
             f"(expected {shape} {dtype} on {device})"
         )
-    expected_ptr = int(storage.data_ptr()) + int(offset_bytes)
-    if int(view.data_ptr()) != expected_ptr:
-        raise ValueError(
-            f"dense MLA scratch {name} pointer does not match planned scratch offset"
-        )
+    if _is_fake_tensor(view) or _is_fake_tensor(storage):
+        if (
+            not (_is_fake_tensor(view) and _is_fake_tensor(storage))
+            or _fake_storage_key(view) != _fake_storage_key(storage)
+            or _tensor_byte_offset(view)
+            != _tensor_byte_offset(storage) + int(offset_bytes)
+        ):
+            raise ValueError(
+                f"dense MLA scratch {name} pointer does not match planned scratch offset"
+            )
+    else:
+        expected_ptr = int(storage.data_ptr()) + int(offset_bytes)
+        if int(view.data_ptr()) != expected_ptr:
+            raise ValueError(
+                f"dense MLA scratch {name} pointer does not match planned scratch offset"
+            )
     _storage_bounds(view, name=name)
 
 
 def _expected_layout_for_scratch(scratch: Scratch) -> _ScratchLayout:
-    cursor = 0
-    partial_output_offset_bytes = None
-    partial_lse_offset_bytes = None
-    if scratch.num_splits > 1:
-        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-        partial_output_offset_bytes = cursor
-        cursor += (
-            scratch.max_total_q
-            * scratch.num_q_heads
-            * scratch.num_splits
-            * scratch.v_head_dim
-            * dtype_nbytes(scratch.partial_dtype)
-        )
-        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-        partial_lse_offset_bytes = cursor
-        cursor += (
-            scratch.max_total_q
-            * scratch.num_q_heads
-            * scratch.num_splits
-            * dtype_nbytes(torch.float32)
-        )
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-    final_lse_offset_bytes = cursor
-    cursor += scratch.max_total_q * scratch.num_q_heads * dtype_nbytes(torch.float32)
-    quantized_q_offset_bytes = None
-    if scratch.q_dtype != scratch.kv_dtype:
-        cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-        quantized_q_offset_bytes = cursor
-        cursor += (
-            scratch.max_total_q
-            * scratch.num_q_heads
-            * scratch.head_dim
-            * dtype_nbytes(_FP8)
-        )
-    cursor = align_up(cursor, SCRATCH_ALIGN_BYTES)
-    return _ScratchLayout(
-        nbytes=max(cursor, SCRATCH_ALIGN_BYTES),
+    return _compute_scratch_layout(
+        max_total_q=scratch.max_total_q,
+        max_batch=scratch.max_batch,
+        num_q_heads=scratch.num_q_heads,
+        head_dim=scratch.head_dim,
+        v_head_dim=scratch.v_head_dim,
+        q_dtype=scratch.q_dtype,
+        kv_dtype=scratch.kv_dtype,
+        partial_dtype=scratch.partial_dtype,
         num_splits=scratch.num_splits,
         chunks_per_split=scratch.chunks_per_split,
-        partial_output_offset_bytes=partial_output_offset_bytes,
-        partial_lse_offset_bytes=partial_lse_offset_bytes,
-        final_lse_offset_bytes=final_lse_offset_bytes,
-        quantized_q_offset_bytes=quantized_q_offset_bytes,
     )
 
 
@@ -1062,6 +1197,15 @@ def _validate_scratch_contract(
         dtype=_FP8,
         device=scratch.device,
     )
+    _validate_scratch_subview(
+        name="meta_status",
+        tensor=scratch.meta_status,
+        storage=storage,
+        offset_bytes=layout.meta_status_offset_bytes,
+        shape=(scratch.max_batch + 1,),
+        dtype=torch.int32,
+        device=scratch.device,
+    )
     if not scratch.external_lse:
         _validate_scratch_subview(
             name="final_lse",
@@ -1092,6 +1236,7 @@ def _validate_binding(
     expected_caps: Caps | None = None,
     expected_layout: _ScratchLayout | None = None,
     existing_query_quant: static_fp8_quant.Binding | None = None,
+    disjoint_cache: list[object] | None = None,
 ) -> Binding:
     q = _require_tensor("q", q)
     output = _require_tensor("output", output)
@@ -1164,7 +1309,7 @@ def _validate_binding(
         storage.dtype != torch.uint8
         or storage.device != scratch.device
         or not storage.is_contiguous()
-        or int(storage.data_ptr()) % 16 != 0
+        or not _tensor_alignment_ok(storage, 16)
     ):
         raise ValueError("dense MLA scratch must be contiguous 16-byte aligned uint8")
     _storage_bounds(storage, name="scratch")
@@ -1180,7 +1325,7 @@ def _validate_binding(
         or final_lse.device != scratch.device
         or tuple(final_lse.shape) != (scratch.max_total_q, scratch.num_q_heads)
         or not final_lse.is_contiguous()
-        or int(final_lse.data_ptr()) % 4 != 0
+        or not _tensor_alignment_ok(final_lse, 4)
     ):
         raise ValueError(
             "dense MLA LSE output must be contiguous FP32 at the planned query and head capacities"
@@ -1198,7 +1343,7 @@ def _validate_binding(
             raise TypeError(f"{name} must be contiguous int32 with shape {shape}")
         if tensor.device != scratch.device or not tensor.is_contiguous():
             raise ValueError(f"{name} must be contiguous on the plan device")
-        if int(tensor.data_ptr()) % 4 != 0:
+        if not _tensor_alignment_ok(tensor, 4):
             raise ValueError(f"{name} must be 4-byte aligned")
         _storage_bounds(tensor, name=name)
     if (
@@ -1213,7 +1358,7 @@ def _validate_binding(
         raise TypeError("page_table must be torch.int32")
     if page_table.device != scratch.device or not page_table.is_contiguous():
         raise ValueError("page_table must be contiguous on the plan device")
-    if int(page_table.data_ptr()) % 4 != 0:
+    if not _tensor_alignment_ok(page_table, 4):
         raise ValueError("page_table must be 4-byte aligned")
     _storage_bounds(page_table, name="page_table")
 
@@ -1241,6 +1386,9 @@ def _validate_binding(
         )
 
     # Check aliasing and autograd contracts on raw caller tensors before any .detach().
+    # Restrict the writable scratch span to the planned dense MLA prefix so callers
+    # that carve disjoint peer operands from a larger arena remain valid.
+    dense_scratch = storage.narrow(0, 0, scratch.layout.nbytes)
     q_for_checks = raw_q if raw_q is not None else q
     all_operands: list[tuple[str, torch.Tensor]] = [
         ("q", q_for_checks),
@@ -1249,7 +1397,7 @@ def _validate_binding(
         ("page_table", page_table),
         ("cache_seqlens", cache_seqlens),
         ("cu_seqlens_q", cu_seqlens_q),
-        ("scratch", storage),
+        ("scratch", dense_scratch),
     ]
     if kv_scale_raw is not None:
         all_operands.append(("kv_scale", kv_scale_raw))
@@ -1257,12 +1405,27 @@ def _validate_binding(
         all_operands.append(("q_scale", q_scale_raw))
     writable: list[tuple[str, torch.Tensor]] = [
         ("output", output),
-        ("scratch", storage),
+        ("scratch", dense_scratch),
     ]
     if scratch.external_lse:
         all_operands.append(("lse_output", final_lse))
         writable.append(("lse_output", final_lse))
-    _check_writable_disjoint(tuple(writable), tuple(all_operands))
+    writable_tuple = tuple(writable)
+    all_operands_tuple = tuple(all_operands)
+    snapshot = _disjoint_snapshot(writable_tuple, all_operands_tuple)
+    if (
+        disjoint_cache is None
+        or len(disjoint_cache) != 1
+        or disjoint_cache[0] != snapshot
+    ):
+        try:
+            _check_writable_disjoint(writable_tuple, all_operands_tuple)
+        except BaseException:
+            if disjoint_cache is not None:
+                disjoint_cache.clear()
+            raise
+        if disjoint_cache is not None:
+            disjoint_cache[:] = [snapshot]
     autograd_writable = list(writable)
     autograd_all = list(all_operands)
     if not scratch.external_lse:
@@ -1272,6 +1435,7 @@ def _validate_binding(
         ("partial_output", scratch.partial_output),
         ("partial_lse", scratch.partial_lse),
         ("quantized_q", scratch.quantized_q),
+        ("meta_status", scratch.meta_status),
     ):
         if sub_tensor is not None:
             autograd_writable.append((sub_name, sub_tensor))
@@ -1318,6 +1482,7 @@ def _validate_binding(
         active_splits=active_splits,
         query_quant=query_quant,
         source_q=q if (not revalidating and q.dtype != cache.dtype) else raw_q,
+        _disjoint_cache=[snapshot],
     )
 
 
@@ -1352,7 +1517,7 @@ def revalidate_binding(
         _require_16_byte_records(raw_q, name="q", row_stride=int(raw_q.stride(0)))
         _storage_bounds(raw_q, name="q")
         if (
-            raw_q.data_ptr() != binding.query_quant.source.data_ptr()
+            not _same_tensor_address(raw_q, binding.query_quant.source)
             or tuple(binding.query_quant.source.shape) != tuple(raw_q.shape)
             or binding.query_quant.source.dtype != raw_q.dtype
             or binding.query_quant.source.device != raw_q.device
@@ -1363,8 +1528,8 @@ def revalidate_binding(
         _storage_bounds(binding.query_quant.source, name="query_quant.source")
         expected_q_slice = scratch.quantized_q[: int(binding.q.shape[0])]
         if (
-            binding.q.data_ptr() != expected_q_slice.data_ptr()
-            or binding.query_quant.output.data_ptr() != expected_q_slice.data_ptr()
+            not _same_tensor_address(binding.q, expected_q_slice)
+            or not _same_tensor_address(binding.query_quant.output, expected_q_slice)
             or tuple(binding.query_quant.output.shape) != tuple(binding.q.shape)
         ):
             raise ValueError(
@@ -1373,7 +1538,7 @@ def revalidate_binding(
         _storage_bounds(binding.query_quant.output, name="query_quant.output")
         if (
             binding.q_scale is None
-            or binding.query_quant.scale.data_ptr() != binding.q_scale.data_ptr()
+            or not _same_tensor_address(binding.query_quant.scale, binding.q_scale)
             or binding.query_quant.scale.dtype != binding.q_scale.dtype
             or binding.query_quant.scale.device != binding.q_scale.device
         ):
@@ -1402,6 +1567,7 @@ def revalidate_binding(
         expected_caps=expected_caps,
         expected_layout=expected_layout,
         existing_query_quant=binding.query_quant,
+        disjoint_cache=binding._disjoint_cache,
     )
 
 
@@ -1462,6 +1628,12 @@ def _materialize(
             shape=(caps.max_total_q, caps.num_q_heads, caps.head_dim),
             dtype=_FP8,
         )
+    meta_status, _ = materialize_scratch_view(
+        scratch_storage,
+        offset_bytes=layout.meta_status_offset_bytes,
+        shape=(caps.max_batch + 1,),
+        dtype=torch.int32,
+    )
     query_tile = _query_tile(caps)
     return Scratch(
         shared_scratch=scratch_storage,
@@ -1490,9 +1662,50 @@ def _materialize(
         partial_lse=partial_lse,
         final_lse=final_lse,
         quantized_q=quantized_q,
+        meta_status=meta_status,
         layout=layout,
         external_lse=external_lse,
     )
+
+
+def _extract_scratch_tensor(
+    scratch: torch.Tensor | Mapping[str, torch.Tensor] | Sequence[torch.Tensor],
+    specs: tuple[ScratchBufferSpec, ...],
+) -> torch.Tensor:
+    spec = specs[0]
+    if isinstance(scratch, torch.Tensor):
+        candidate = scratch
+    elif isinstance(scratch, Mapping):
+        if spec.name not in scratch:
+            raise KeyError(f"scratch mapping is missing {spec.name!r}")
+        candidate = scratch[spec.name]
+    else:
+        if len(scratch) != 1:
+            raise ValueError(
+                f"scratch sequence must contain exactly one tensor, got {len(scratch)}"
+            )
+        candidate = scratch[0]
+    if not _is_fake_tensor(candidate):
+        return scratch_tensor(scratch, specs, owner="dense MLA")
+    if candidate.dtype != spec.dtype:
+        raise TypeError(
+            f"{spec.name} scratch must have dtype {spec.dtype}, got {candidate.dtype}"
+        )
+    if candidate.device != spec.device:
+        raise ValueError(
+            f"{spec.name} scratch device {candidate.device} does not match {spec.device}"
+        )
+    if int(candidate.numel()) < int(spec.shape[0]):
+        raise ValueError(
+            f"{spec.name} scratch has {int(candidate.numel())} bytes, requires {int(spec.shape[0])}"
+        )
+    if not candidate.is_contiguous():
+        raise ValueError(f"{spec.name} scratch must be contiguous")
+    if spec.alignment > 1 and not _tensor_alignment_ok(candidate, spec.alignment):
+        raise ValueError(
+            f"{spec.name} scratch must start at a {spec.alignment}-byte aligned offset"
+        )
+    return candidate.reshape(-1)
 
 
 @dataclass(frozen=True)
@@ -1535,10 +1748,9 @@ class Plan:
         active_splits: int | None = None,
         lse_output: torch.Tensor | None = None,
     ) -> Binding:
-        storage = scratch_tensor(
+        storage = _extract_scratch_tensor(
             scratch,
             self._scratch_specs,
-            owner="dense MLA",
         )
         scratch_views = _materialize(
             self.caps, storage, self.layout, lse_output=lse_output
