@@ -18,6 +18,7 @@ from b12x._lib.compiler import key_field, run_compiled
 from b12x._lib.program_cache import register_program_cache
 from b12x._lib.intrinsics.packed import bfloat2_to_float2_scaled
 from b12x._lib.intrinsics.conversion import cvt_f32x4_to_e4m3x4
+from b12x._lib.intrinsics.math import div_rn_f32
 from b12x._lib.intrinsics.memory import (
     get_ptr_as_int64,
     ld_global_v2_u32,
@@ -50,7 +51,7 @@ def _byte_base_pointer(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def _to_cute(tensor: torch.Tensor, dtype, *, align: int):
-    if hasattr(tensor, "fake_mode"):
+    if _is_fake_tensor(tensor):
         from cutlass.cute.runtime import make_fake_tensor
 
         return make_fake_tensor(dtype, (cute.sym_int(32),), (1,), assumed_align=align)
@@ -95,7 +96,7 @@ class _StaticFp8QuantKernel:
         element = word * Int32(_VALUES_PER_THREAD)
         if element < active_numel:
             scale_val = Float32(scale[0])
-            inverse_scale = Float32(1.0) / scale_val
+            inverse_scale = div_rn_f32(Float32(1.0), scale_val)
             lo, hi = ld_global_v2_u32(
                 get_ptr_as_int64(source_bytes, element.to(Int64) * Int64(2))
             )
@@ -114,10 +115,10 @@ class _StaticFp8QuantKernel:
             else:
                 raw0, raw1 = bfloat2_to_float2_scaled(lo, Float32(1.0))
                 raw2, raw3 = bfloat2_to_float2_scaled(hi, Float32(1.0))
-                value0 = raw0 / scale_val
-                value1 = raw1 / scale_val
-                value2 = raw2 / scale_val
-                value3 = raw3 / scale_val
+                value0 = div_rn_f32(raw0, scale_val)
+                value1 = div_rn_f32(raw1, scale_val)
+                value2 = div_rn_f32(raw2, scale_val)
+                value3 = div_rn_f32(raw3, scale_val)
             packed = cvt_f32x4_to_e4m3x4(value0, value1, value2, value3)
             st_global_u32(
                 get_ptr_as_int64(output_bytes, element.to(Int64)),
@@ -186,7 +187,7 @@ def _launch(binding: Binding):
     )
     spec = KernelCompileSpec.from_fields(
         "attention.static_fp8_query_quant",
-        2,
+        3,
         key_field("max_numel", binding.max_numel),
     )
     return entry, args, spec

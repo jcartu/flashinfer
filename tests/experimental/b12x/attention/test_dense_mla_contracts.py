@@ -2280,6 +2280,59 @@ def test_gpu_strided_run_revalidates_and_preflights_before_writing_scratch():
 
 
 @torch.no_grad()
+def test_strided_and_dense_reference_saturate_overflowing_scaled_queries():
+    from b12x.attention.sparse_mla import strided as sparse_mla_strided
+
+    # Nonzero finite BF16 queries whose FP32 scaled value overflows to +/-inf must
+    # saturate to +/-448.0 before E4M3 conversion instead of becoming NaN.
+    for q_val, scale_val, expected_q_fp8 in (
+        (1.0, float(2**-128), 448.0),
+        (-1.0, float(2**-128), -448.0),
+        (100.0, float(2**-125), 448.0),
+    ):
+        q = torch.zeros(1, 16, 576, dtype=torch.bfloat16)
+        q[:, :, 0] = q_val
+        kv_cache = torch.zeros(1, 64, 1088, dtype=FP8)
+        kv_cache[0, 0, 0] = 1.0
+        selected = torch.full((1, 2048), -1, dtype=torch.int32)
+        selected[0, 0] = 0
+        counts = torch.tensor([1], dtype=torch.int32)
+        q_scale = torch.tensor(scale_val, dtype=torch.float32)
+        kv_scale = torch.tensor(1.0, dtype=torch.float32)
+
+        strided_out, strided_lse = sparse_mla_strided.reference(
+            q,
+            kv_cache,
+            selected,
+            counts,
+            kv_scale=kv_scale,
+            q_scale=q_scale,
+        )
+        assert torch.isfinite(strided_out).all()
+        assert torch.isfinite(strided_lse).all()
+        expected_lse_val = expected_q_fp8 * scale_val * sparse_mla_strided.SM_SCALE
+        torch.testing.assert_close(
+            strided_lse,
+            torch.full_like(strided_lse, expected_lse_val),
+            atol=1e-6,
+            rtol=1e-5,
+        )
+
+        dense_out, dense_lse = dense_mla.reference(
+            q,
+            kv_cache[:, :, :576],
+            torch.zeros(1, 1, dtype=torch.int32),
+            counts,
+            torch.tensor([0, 1], dtype=torch.int32),
+            sm_scale=sparse_mla_strided.SM_SCALE,
+            kv_scale=kv_scale,
+            q_scale=q_scale,
+        )
+        torch.testing.assert_close(strided_out, dense_out)
+        torch.testing.assert_close(strided_lse, dense_lse, atol=1e-6, rtol=1e-5)
+
+
+@torch.no_grad()
 def test_gpu_mixed_bf16_fp8_subnormal_q_scale_reciprocal_overflow_parity():
     device = require_b12x()
     plan, ops = _gpu_case(
@@ -2294,6 +2347,7 @@ def test_gpu_mixed_bf16_fp8_subnormal_q_scale_reciprocal_overflow_parity():
         q_dtype=torch.bfloat16,
         splits=1,
     )
+    # 1. q=0 with subnormal q_scale=2**-128 must stay 0 (never 0 * inf = NaN).
     ops["q"].zero_()
     ops["kv_cache"].zero_()
     ops["kv_cache"][0, 0, :512].fill_(1.0)
@@ -2322,6 +2376,74 @@ def test_gpu_mixed_bf16_fp8_subnormal_q_scale_reciprocal_overflow_parity():
             actual.float(), expected.float(), atol=1e-2, rtol=1e-2
         )
         torch.testing.assert_close(actual_lse, expected_lse, atol=1e-3, rtol=1e-3)
+
+    # 2. Nonzero finite q=1.0 with subnormal q_scale=2**-128 overflows to +inf before
+    # E4M3 conversion and must saturate to +448.0 (zero NaNs, matching reference).
+    ops["q"].zero_()
+    ops["q"][:, :, 0].fill_(1.0)
+    ops["kv_cache"].zero_()
+    ops["kv_cache"][0, 0, 0] = 1.0
+    ops["sm_scale"] = float(2**120)
+    ops["q_scale"].fill_(float(2**-128))
+    ops["kv_scale"].fill_(1.0)
+    with _prepared_scope():
+        binding = _bind(plan, **ops)
+        actual, actual_lse = dense_mla.run(binding=binding)
+        torch.cuda.synchronize(device)
+        expected, expected_lse = dense_mla.reference(
+            ops["q"],
+            ops["kv_cache"],
+            ops["page_table"],
+            ops["cache_seqlens"],
+            ops["cu_seqlens_q"],
+            sm_scale=ops["sm_scale"],
+            kv_scale=ops["kv_scale"],
+            q_scale=ops["q_scale"],
+        )
+        assert torch.isfinite(actual).all()
+        assert torch.isfinite(actual_lse).all()
+        torch.testing.assert_close(actual_lse, expected_lse, atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(
+            actual_lse,
+            torch.full_like(actual_lse, 448.0 * float(2**-8)),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+    # 3. Exact interior E4M3 midpoint in the subnormal-fallback branch:
+    # q = 175 * 2**-131, q_scale = 7 * 2**-131 -> exact quotient 25.0 rounds
+    # ties-to-even to E4M3 24.0 under IEEE div.rn.f32 (not 26.0).
+    q_mid = float(175 * (2.0**-131))
+    s_mid = float(7 * (2.0**-131))
+    ops["q"].zero_()
+    ops["q"][:, :, 0].fill_(q_mid)
+    ops["kv_cache"].zero_()
+    ops["kv_cache"][0, 0, 0] = 1.0
+    ops["sm_scale"] = float(2**120)
+    ops["q_scale"].fill_(s_mid)
+    ops["kv_scale"].fill_(1.0)
+    with _prepared_scope():
+        binding = _bind(plan, **ops)
+        actual, actual_lse = dense_mla.run(binding=binding)
+        torch.cuda.synchronize(device)
+        expected, expected_lse = dense_mla.reference(
+            ops["q"],
+            ops["kv_cache"],
+            ops["page_table"],
+            ops["cache_seqlens"],
+            ops["cu_seqlens_q"],
+            sm_scale=ops["sm_scale"],
+            kv_scale=ops["kv_scale"],
+            q_scale=ops["q_scale"],
+        )
+        expected_mid_lse = 24.0 * s_mid * float(2**120)
+        torch.testing.assert_close(
+            expected_lse,
+            torch.full_like(expected_lse, expected_mid_lse),
+            atol=1e-6,
+            rtol=1e-5,
+        )
+        torch.testing.assert_close(actual_lse, expected_lse, atol=1e-5, rtol=1e-5)
 
 
 @torch.no_grad()

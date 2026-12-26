@@ -337,7 +337,11 @@ class DenseMlaMetadataCheckKernel:
 
 
 class DenseMlaForwardKernel:
-    """A K3-specialized dense page traversal and attention pipeline."""
+    """A K3-specialized dense page traversal and attention pipeline.
+
+    Callers must launch ``DenseMlaMetadataCheckKernel`` beforehand on the same
+    stream to populate ``meta_status``.
+    """
 
     def __init__(
         self,

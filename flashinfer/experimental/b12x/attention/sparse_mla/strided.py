@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -38,6 +38,7 @@ from ..dense_mla._scratch import Plan as _NativePlan
 from ..dense_mla._scratch import Scratch
 from ..dense_mla._scratch import (
     _check_writable_disjoint,
+    _disjoint_snapshot,
     _require_16_byte_records,
     _same_tensor_address,
     _storage_bounds,
@@ -117,6 +118,9 @@ class Binding:
     kv_cache: torch.Tensor
     selected_indices: torch.Tensor
     selected_counts: torch.Tensor
+    _disjoint_cache: list[object] = field(
+        default_factory=list, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True)
@@ -216,7 +220,7 @@ def compile_strided_sparse_mla(caps: Caps, ordinal: int):
         budget=caps.budget,
     )
     layout = _materialize_layout(caps)
-    with FakeTensorMode(), compile_only_launches():
+    with torch.cuda.device(device), FakeTensorMode(), compile_only_launches():
 
         def empty(shape, dtype):
             return torch.empty(shape, dtype=dtype, device=device)
@@ -636,7 +640,18 @@ def _check_strided_workspace_disjoint(binding: Binding) -> None:
     else:
         all_operands.append(("page_table", native.page_table))
         all_operands.append(("cache_seqlens", native.cache_seqlens))
-    _check_writable_disjoint(tuple(writable), tuple(all_operands))
+    writable_tuple = tuple(writable)
+    all_operands_tuple = tuple(all_operands)
+    snapshot = _disjoint_snapshot(writable_tuple, all_operands_tuple)
+    cache = binding._disjoint_cache
+    if len(cache) == 1 and cache[0] == snapshot:
+        return
+    try:
+        _check_writable_disjoint(writable_tuple, all_operands_tuple)
+    except BaseException:
+        cache.clear()
+        raise
+    cache[:] = [snapshot]
 
 
 def _bind_native(
@@ -915,9 +930,9 @@ def reference(
     )
     e4m3_max = float(torch.finfo(FP8).max)
     q_saturated = torch.where(
-        torch.isfinite(q_scaled),
-        q_scaled.clamp(-e4m3_max, e4m3_max),
+        torch.isnan(q_scaled),
         q_scaled,
+        q_scaled.clamp(-e4m3_max, e4m3_max),
     )
     q_f32 = q_saturated.to(FP8).float() * q_mul
     kv_mul = scalar(kv_scale)
