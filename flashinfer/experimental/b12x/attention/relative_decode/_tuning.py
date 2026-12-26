@@ -165,8 +165,11 @@ def validate_query(query: RelativeDecodeQuery) -> None:
 
 
 def _default_config(query: RelativeDecodeQuery, device=None) -> RelativeDecodeConfig:
-    max_splits = default_max_splits(
-        query.max_batch, query.num_kv_heads, num_sms=query.sm_count, cap=MAX_SPLITS
+    max_splits = min(
+        default_max_splits(
+            query.max_batch, query.num_kv_heads, num_sms=query.sm_count, cap=MAX_SPLITS
+        ),
+        _split_kv_budget_cap(query),
     )
     split_kv = max_splits > 1
     row_groups = max(1, (query.group_size * query.max_q_per_req + 15) // 16)
@@ -243,15 +246,35 @@ def _legal_stage_choices() -> tuple[int, ...]:
     return tuple(range(2, max_stages + 1))
 
 
-def _split_kv_max_splits(query: RelativeDecodeQuery, base: RelativeDecodeConfig) -> int:
-    # Each split allocates o_part (head_dim FP32) + lse_part (2 FP32 for (m_s, d_s)).
-    split_bytes = query.max_total_q * query.num_q_heads * (query.head_dim + 2) * 4
-    mem_cap = (
-        MAX_SPLITS
-        if split_bytes <= 0
-        else min(MAX_SPLITS, max(1, _SPLIT_SCRATCH_BUDGET_BYTES // split_bytes))
+def _round_up_256(nbytes: int) -> int:
+    return (nbytes + 255) // 256 * 256
+
+
+def _split_kv_budget_cap(query: RelativeDecodeQuery) -> int:
+    # Account for per-buffer 256-byte rounding across o_part, lse_part, and meta_status.
+    meta_bytes = _round_up_256((1 + query.max_batch) * 4)
+    o_per_split = query.max_total_q * query.num_q_heads * query.head_dim * 4
+    lse_per_split = query.max_total_q * query.num_q_heads * 2 * 4
+    if o_per_split <= 0 and lse_per_split <= 0:
+        return MAX_SPLITS
+    avail = max(0, _SPLIT_SCRATCH_BUDGET_BYTES - meta_bytes)
+    mem_cap = min(
+        MAX_SPLITS,
+        max(1, avail // (o_per_split + lse_per_split)),
     )
-    return min(MAX_SPLITS, max(base.max_splits, mem_cap))
+    while (
+        mem_cap > 1
+        and _round_up_256(o_per_split * mem_cap)
+        + _round_up_256(lse_per_split * mem_cap)
+        + meta_bytes
+        > _SPLIT_SCRATCH_BUDGET_BYTES
+    ):
+        mem_cap -= 1
+    return mem_cap
+
+
+def _split_kv_max_splits(query: RelativeDecodeQuery, base: RelativeDecodeConfig) -> int:
+    return min(MAX_SPLITS, max(base.max_splits, _split_kv_budget_cap(query)))
 
 
 def _default_split_ladder(

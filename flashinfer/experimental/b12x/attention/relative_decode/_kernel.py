@@ -499,6 +499,7 @@ class RelativeDecodeKernel:
         mGated: cute.Tensor,  # [T, Hq, 128] bf16 (used when split_kv=False)
         mOPart: cute.Tensor,  # [T, Hq, S, 128] f32
         mLsePart: cute.Tensor,  # [T, Hq, S, 2] f32 (m_s, d_s)
+        mMetaStatus: cute.Tensor,  # [1 + max_batch] i32
         sm_scale: Float32,
         stream: cuda.CUstream,
     ):
@@ -534,6 +535,7 @@ class RelativeDecodeKernel:
             mGated,
             mOPart,
             mLsePart,
+            mMetaStatus,
             tma_atom_K,
             tma_atom_V,
             sm_scale,
@@ -566,6 +568,7 @@ class RelativeDecodeKernel:
         mGated: cute.Tensor,
         mOPart: cute.Tensor,
         mLsePart: cute.Tensor,
+        mMetaStatus: cute.Tensor,
         tma_atom_K: cute.CopyAtom,
         tma_atom_V: cute.CopyAtom,
         sm_scale: Float32,
@@ -578,10 +581,11 @@ class RelativeDecodeKernel:
         num_reqs, _, num_splits = cute.arch.grid_dim()
         tidx = lane + warp * Int32(32)
 
-        cu0_64 = Int64(mCuSeqlensQ[0])
+        if mMetaStatus[0] != Int32(0):
+            _exit_thread()
+
         total_cap64 = Int64(mGated.shape[0])
         total_live64 = Int64(mCuSeqlensQ[num_reqs])
-        num_reqs64 = Int64(num_reqs)
         block_stride64 = Int64(self.num_warps * 32)
 
         SharedStorage = self._get_shared_storage_cls()
@@ -590,42 +594,6 @@ class RelativeDecodeKernel:
         sBadWarp = storage.bad_warp.get_tensor(
             cute.make_layout((self.num_warps,), stride=(1,))
         )
-
-        # Validate global cumulative-length monotonicity before any padding or compute write.
-        bad_local = Int32(0)
-        if tidx == Int32(0):
-            if (
-                cu0_64 != Int64(0)
-                or total_live64 < Int64(0)
-                or total_live64 > total_cap64
-            ):
-                bad_local = Int32(1)
-        r_chk64 = Int64(tidx)
-        while r_chk64 < num_reqs64:
-            r_i32 = Int32(r_chk64)
-            c0_64 = Int64(mCuSeqlensQ[r_i32])
-            c1_64 = Int64(mCuSeqlensQ[r_i32 + Int32(1)])
-            dl_64 = c1_64 - c0_64
-            if (
-                c0_64 < Int64(0)
-                or dl_64 < Int64(0)
-                or c1_64 > total_cap64
-                or dl_64 > Int64(self.max_q_per_req)
-                or dl_64 > Int64(16)
-                or dl_64 * Int64(self.group_size) > Int64(NCW * 16)
-            ):
-                bad_local = Int32(1)
-            r_chk64 += block_stride64
-        warp_bad = cute.arch.warp_reduction_sum(bad_local)
-        if lane == Int32(0):
-            sBadWarp[warp] = warp_bad
-        cute.arch.sync_threads()
-        cta_bad = Int32(0)
-        for w_idx in cutlass.range_constexpr(self.num_warps):
-            cta_bad = cta_bad | sBadWarp[w_idx]
-        cute.arch.sync_threads()
-        if cta_bad != Int32(0):
-            _exit_thread()
 
         # Zero padded output rows if split_kv=False once cumulative bounds are verified.
         if const_expr(not self.split_kv):
@@ -809,20 +777,8 @@ class RelativeDecodeKernel:
                 ):
                     bad_cache_local = Int32(1)
             if const_expr(self.commit_ring):
-                if state_row64 >= Int64(0):
-                    j_chk64 = Int64(tidx)
-                    while j_chk64 < num_reqs64:
-                        j_i32 = Int32(j_chk64)
-                        if j_i32 != request_idx:
-                            jq_len64 = Int64(mCuSeqlensQ[j_i32 + Int32(1)]) - Int64(
-                                mCuSeqlensQ[j_i32]
-                            )
-                            if (
-                                jq_len64 > Int64(0)
-                                and Int64(mStateRows[j_i32]) == state_row64
-                            ):
-                                bad_cache_local = Int32(1)
-                        j_chk64 += block_stride64
+                if tidx == Int32(0) and mMetaStatus[Int32(1) + request_idx] != Int32(0):
+                    bad_cache_local = Int32(1)
         else:
             page_table_width64 = Int64(mPageTable.shape[1])
             first_write_page64 = start64 // Int64(self.page_or_window)
@@ -1847,7 +1803,6 @@ class RelativeDecodeMergeKernel:
 
         SharedStorage.__annotations__ = {
             "acc": cute.struct.MemRange[Float32, self.warps_per_row * 128],
-            "bad_warp": cute.struct.MemRange[cutlass.Int32, self.warps_per_row],
         }
         return cute.struct(SharedStorage)
 
@@ -1861,10 +1816,11 @@ class RelativeDecodeMergeKernel:
         mGate: cute.Tensor,  # [T, Hq, 128] bf16
         mSink: cute.Tensor,  # [1|T, Hq] bf16
         mGated: cute.Tensor,  # [T, Hq, 128] bf16
+        mMetaStatus: cute.Tensor,  # [1 + max_batch] i32
         stream: cuda.CUstream,
     ):
         self.kernel(
-            mOPart, mLsePart, mStarts, mCuSeqlensQ, mGate, mSink, mGated
+            mOPart, mLsePart, mStarts, mCuSeqlensQ, mGate, mSink, mGated, mMetaStatus
         ).launch(
             grid=(mStarts.shape[0], self.max_q_per_req, self.num_q_heads),
             block=[32, self.warps_per_row, 1],
@@ -1881,57 +1837,23 @@ class RelativeDecodeMergeKernel:
         mGate: cute.Tensor,
         mSink: cute.Tensor,
         mGated: cute.Tensor,
+        mMetaStatus: cute.Tensor,
     ):
         STAGE = self.stage_rows
         WPR = self.warps_per_row
         lane, warp_y, _ = cute.arch.thread_idx()
         request_idx, token_local, head = cute.arch.block_idx()
         num_reqs, _, _ = cute.arch.grid_dim()
-        tidx = lane + warp_y * Int32(32)
 
-        cu0_64 = Int64(mCuSeqlensQ[0])
+        if mMetaStatus[0] != Int32(0):
+            _exit_thread()
+
         total_cap64 = Int64(mGated.shape[0])
         total_live64 = Int64(mCuSeqlensQ[num_reqs])
-        num_reqs64 = Int64(num_reqs)
-        block_stride64 = Int64(WPR * 32)
 
         SharedStorage = self._get_shared_storage_cls()
         smem = cutlass.utils.SmemAllocator()
         storage = smem.allocate(SharedStorage)
-        sBadWarp = storage.bad_warp.get_tensor(cute.make_layout((WPR,), stride=(1,)))
-
-        bad_local = Int32(0)
-        if tidx == Int32(0):
-            if (
-                cu0_64 != Int64(0)
-                or total_live64 < Int64(0)
-                or total_live64 > total_cap64
-            ):
-                bad_local = Int32(1)
-        r_chk64 = Int64(tidx)
-        while r_chk64 < num_reqs64:
-            r_i32 = Int32(r_chk64)
-            c0_64 = Int64(mCuSeqlensQ[r_i32])
-            c1_64 = Int64(mCuSeqlensQ[r_i32 + Int32(1)])
-            dl_64 = c1_64 - c0_64
-            if (
-                c0_64 < Int64(0)
-                or dl_64 < Int64(0)
-                or c1_64 > total_cap64
-                or dl_64 > Int64(self.max_q_per_req)
-                or dl_64 > Int64(16)
-            ):
-                bad_local = Int32(1)
-            r_chk64 += block_stride64
-        warp_bad = cute.arch.warp_reduction_sum(bad_local)
-        if lane == Int32(0):
-            sBadWarp[warp_y] = warp_bad
-        cute.arch.sync_threads()
-        cta_bad = Int32(0)
-        for w_idx in cutlass.range_constexpr(WPR):
-            cta_bad = cta_bad | sBadWarp[w_idx]
-        if cta_bad != Int32(0):
-            _exit_thread()
 
         # Zero padded output rows once (request 0, token_local 0, warp 0) when bounds are valid.
         if request_idx == Int32(0) and token_local == Int32(0) and warp_y == Int32(0):
@@ -2199,9 +2121,146 @@ class RelativeDecodeMergeKernel:
             )
 
 
+class RelativeDecodeMetadataCheckKernel:
+    """Single-CTA stream-ordered validation pass for relative_decode metadata.
+
+    Writes ``mMetaStatus[0] = 0`` when ``cu_seqlens_q`` is monotonic and within
+    capacity/shape bounds, or ``1`` otherwise (suppressing all writes across both
+    forward and merge grids). For committed-ring windowed mode, also writes
+    ``mMetaStatus[1 + r] = 1`` for any active request colliding with another
+    active request's ``state_rows[r]`` so forward CTAs check collisions in O(1).
+    """
+
+    def __init__(
+        self,
+        *,
+        group_size: int,
+        max_q_per_req: int,
+        is_window: bool,
+        commit_ring: bool,
+        num_consumer_warps: int,
+    ):
+        self.group_size = group_size
+        self.max_q_per_req = max_q_per_req
+        self.is_window = is_window
+        self.commit_ring = commit_ring
+        self.ncw = num_consumer_warps
+        self.num_warps = 4
+
+    def _get_shared_storage_cls(self):
+        class SharedStorage:
+            pass
+
+        SharedStorage.__annotations__ = {
+            "bad_warp": cute.struct.MemRange[cutlass.Int32, self.num_warps],
+        }
+        return cute.struct(SharedStorage)
+
+    @cute.jit
+    def __call__(
+        self,
+        mCuSeqlensQ: cute.Tensor,  # [B + 1] i32
+        mStateRows: cute.Tensor,  # [B] i64 (dummy when not commit_ring)
+        mMetaStatus: cute.Tensor,  # [1 + max_batch] i32
+        total_cap: Int32,
+        stream: cuda.CUstream,
+    ):
+        self.kernel(mCuSeqlensQ, mStateRows, mMetaStatus, total_cap).launch(
+            grid=(1, 1, 1),
+            block=[32, self.num_warps, 1],
+            stream=stream,
+        )
+
+    @cute.kernel
+    def kernel(
+        self,
+        mCuSeqlensQ: cute.Tensor,
+        mStateRows: cute.Tensor,
+        mMetaStatus: cute.Tensor,
+        total_cap: Int32,
+    ):
+        NCW = self.ncw
+        lane, warp, _ = cute.arch.thread_idx()
+        tidx = lane + warp * Int32(32)
+        block_stride64 = Int64(self.num_warps * 32)
+        num_reqs64 = Int64(mCuSeqlensQ.shape[0]) - Int64(1)
+        total_cap64 = Int64(total_cap)
+
+        SharedStorage = self._get_shared_storage_cls()
+        smem = cutlass.utils.SmemAllocator()
+        storage = smem.allocate(SharedStorage)
+        sBadWarp = storage.bad_warp.get_tensor(
+            cute.make_layout((self.num_warps,), stride=(1,))
+        )
+
+        cu0_64 = Int64(mCuSeqlensQ[0])
+        total_live64 = Int64(mCuSeqlensQ[Int32(num_reqs64)])
+        bad_local = Int32(0)
+        if tidx == Int32(0):
+            if (
+                cu0_64 != Int64(0)
+                or total_live64 < Int64(0)
+                or total_live64 > total_cap64
+            ):
+                bad_local = Int32(1)
+        r_chk64 = Int64(tidx)
+        while r_chk64 < num_reqs64:
+            r_i32 = Int32(r_chk64)
+            c0_64 = Int64(mCuSeqlensQ[r_i32])
+            c1_64 = Int64(mCuSeqlensQ[r_i32 + Int32(1)])
+            dl_64 = c1_64 - c0_64
+            if (
+                c0_64 < Int64(0)
+                or dl_64 < Int64(0)
+                or c1_64 > total_cap64
+                or dl_64 > Int64(self.max_q_per_req)
+                or dl_64 > Int64(16)
+                or dl_64 * Int64(self.group_size) > Int64(NCW * 16)
+            ):
+                bad_local = Int32(1)
+            r_chk64 += block_stride64
+        warp_bad = cute.arch.warp_reduction_sum(bad_local)
+        if lane == Int32(0):
+            sBadWarp[warp] = warp_bad
+        cute.arch.sync_threads()
+        cta_bad = Int32(0)
+        for w_idx in cutlass.range_constexpr(self.num_warps):
+            cta_bad = cta_bad | sBadWarp[w_idx]
+        if tidx == Int32(0):
+            mMetaStatus[0] = cutlass.select_(cta_bad != Int32(0), Int32(1), Int32(0))
+
+        if const_expr(self.is_window and self.commit_ring):
+            if cta_bad == Int32(0):
+                r_sr64 = Int64(tidx)
+                while r_sr64 < num_reqs64:
+                    r_i32 = Int32(r_sr64)
+                    qlen_r = Int64(mCuSeqlensQ[r_i32 + Int32(1)]) - Int64(
+                        mCuSeqlensQ[r_i32]
+                    )
+                    sr_r = Int64(mStateRows[r_i32])
+                    dup = Int32(0)
+                    if qlen_r > Int64(0) and sr_r >= Int64(0):
+                        j_chk64 = Int64(0)
+                        while j_chk64 < num_reqs64:
+                            j_i32 = Int32(j_chk64)
+                            if j_i32 != r_i32:
+                                qlen_j = Int64(mCuSeqlensQ[j_i32 + Int32(1)]) - Int64(
+                                    mCuSeqlensQ[j_i32]
+                                )
+                                if (
+                                    qlen_j > Int64(0)
+                                    and Int64(mStateRows[j_i32]) == sr_r
+                                ):
+                                    dup = Int32(1)
+                            j_chk64 += Int64(1)
+                    mMetaStatus[Int32(1) + r_i32] = dup
+                    r_sr64 += block_stride64
+
+
 __all__ = [
     "RelativeDecodeKernel",
     "RelativeDecodeMergeKernel",
+    "RelativeDecodeMetadataCheckKernel",
     "SMEM_LIMIT",
     "default_max_splits",
 ]
