@@ -444,7 +444,7 @@ class _State:
             raise ValueError("eager_bf16 row strides exceed int32 bounds")
         return resolved_scale
 
-    def bind(
+    def _bind_impl(
         self,
         *,
         scratch,
@@ -464,9 +464,9 @@ class _State:
         attention_sink_bias=None,
         block_indices=None,
         block_offsets=None,
+        validate: bool,
     ):
         from ._preparation import VarlenBinding, _explicit_max_seqlen
-        from b12x.attention._shared.contiguous import api as contiguous
 
         if plan is not None and not isinstance(plan, Plan):
             raise TypeError("plan must be a Plan or None")
@@ -492,42 +492,7 @@ class _State:
             require_tensor(out, name="out")
         if lse is not None:
             require_tensor(lse, name="lse")
-        if (
-            min(q.shape, default=0) <= 0
-            or min(k.shape, default=0) <= 0
-            or min(v.shape, default=0) <= 0
-        ):
-            raise ValueError(
-                "eager_bf16 requires positive tensor row capacities; represent empty segments in cumulative lengths"
-            )
-        qshape, kshape, vshape, cqshape, ckshape, device, dtype = (
-            contiguous._validate_varlen_inputs(
-                q,
-                k,
-                v,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                allow_row_padding=False,
-            )
-        )
-        validate_extents(qshape, kshape, vshape, cqshape, ckshape)
         invocation = self.plan.invocation
-        if device != self.plan.device or dtype != torch.bfloat16:
-            raise ValueError(
-                "eager_bf16 binding device or dtype differs from prepared plan"
-            )
-        for name, shape in (
-            ("q", qshape),
-            ("k", kshape),
-            ("v", vshape),
-            ("cu_seqlens_q", cqshape),
-            ("cu_seqlens_k", ckshape),
-        ):
-            capacity = tuple(invocation[name + "_shape"])
-            if shape[1:] != capacity[1:] or shape[0] > capacity[0]:
-                raise ValueError(
-                    f"{name} shape exceeds or differs from eager_bf16 prepared capacity"
-                )
         for name, length in (
             ("max_seqlen_q", max_seqlen_q),
             ("max_seqlen_k", max_seqlen_k),
@@ -537,12 +502,13 @@ class _State:
                 and _explicit_max_seqlen(length, name=name) > invocation[name]
             ):
                 raise ValueError(f"{name} exceeds eager_bf16 prepared capacity")
-        scale = validate_softmax_scale(softmax_scale, head_dim=qshape[-1])
+        rows, heads, q_head_dim = invocation["q_shape"]
+        v_head_dim = invocation["v_shape"][-1]
+        scale = validate_softmax_scale(softmax_scale, head_dim=q_head_dim)
         arena = scratch_tensor(
             scratch, self.scratch_plan.scratch_specs(), owner="eager_bf16 attention"
         )
         offsets, _ = _layout(invocation)
-        rows, heads, _ = invocation["q_shape"]
         shape = (heads, rows)
         private_lse, maximum, inverse = (
             arena.narrow(0, offset, math.prod(shape) * 4)
@@ -552,32 +518,71 @@ class _State:
         )
         return_lse = lse is not None or out is None
         lse_from_scratch = out is not None and lse is None
-        with torch.cuda.device(device):
-            if out is None:
-                out = torch.empty(
-                    (qshape[0], heads, vshape[-1]), device=device, dtype=dtype
+        if out is None or lse is None:
+            if (
+                min(q.shape, default=0) <= 0
+                or min(k.shape, default=0) <= 0
+                or min(v.shape, default=0) <= 0
+            ):
+                raise ValueError(
+                    "eager_bf16 requires positive tensor row capacities; represent empty segments in cumulative lengths"
                 )
-            if lse is None:
-                lse = (
-                    torch.empty((heads, rows), device=device, dtype=torch.float32)
-                    if return_lse
-                    else private_lse
-                )[:, : qshape[0]]
-        self._validate_live_tensors(
-            q=q,
-            k=k,
-            v=v,
-            output=out,
-            lse=lse,
-            maximum=maximum,
-            inverse=inverse,
-            cu_q=cu_seqlens_q,
-            cu_k=cu_seqlens_k,
-            arena=arena,
-            lse_from_scratch=lse_from_scratch,
-            scale=scale,
-            check_inference_mutation=False,
-        )
+            if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
+                raise ValueError("eager_bf16 expects packed rank-3 q/k/v tensors")
+            for name, tensor in (("q", q), ("k", k), ("v", v)):
+                if tensor.dtype not in (torch.float16, torch.bfloat16):
+                    raise TypeError(
+                        f"eager_bf16 {name} must be float16 or bfloat16, got {tensor.dtype}"
+                    )
+            if (
+                q.device != self.plan.device
+                or k.device != self.plan.device
+                or v.device != self.plan.device
+                or q.dtype != torch.bfloat16
+                or k.dtype != torch.bfloat16
+                or v.dtype != torch.bfloat16
+            ):
+                raise ValueError(
+                    "eager_bf16 binding device or dtype differs from prepared plan"
+                )
+            for name, tensor in (("q", q), ("k", k), ("v", v)):
+                capacity = tuple(invocation[name + "_shape"])
+                t_shape = tuple(tensor.shape)
+                if t_shape[1:] != capacity[1:] or t_shape[0] > capacity[0]:
+                    raise ValueError(
+                        f"{name} shape exceeds or differs from eager_bf16 prepared capacity"
+                    )
+            with torch.cuda.device(self.plan.device):
+                if out is None:
+                    out = torch.empty(
+                        (q.shape[0], heads, v_head_dim),
+                        device=self.plan.device,
+                        dtype=torch.bfloat16,
+                    )
+                if lse is None:
+                    lse = (
+                        torch.empty(
+                            (heads, rows), device=self.plan.device, dtype=torch.float32
+                        )
+                        if return_lse
+                        else private_lse
+                    )[:, : q.shape[0]]
+        if validate:
+            self._validate_live_tensors(
+                q=q,
+                k=k,
+                v=v,
+                output=out,
+                lse=lse,
+                maximum=maximum,
+                inverse=inverse,
+                cu_q=cu_seqlens_q,
+                cu_k=cu_seqlens_k,
+                arena=arena,
+                lse_from_scratch=lse_from_scratch,
+                scale=scale,
+                check_inference_mutation=False,
+            )
         binding = _Binding(
             q,
             k,
@@ -599,6 +604,84 @@ class _State:
             return_lse=return_lse,
             _scratch=arena,
             _lse_from_scratch=lse_from_scratch,
+        )
+
+    def bind(
+        self,
+        *,
+        scratch,
+        out=None,
+        lse=None,
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k=None,
+        plan=None,
+        max_seqlen_q=None,
+        max_seqlen_k=None,
+        softmax_scale=None,
+        causal=None,
+        window_size=None,
+        attention_sink_bias=None,
+        block_indices=None,
+        block_offsets=None,
+    ):
+        return self._bind_impl(
+            scratch=scratch,
+            out=out,
+            lse=lse,
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            plan=plan,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            attention_sink_bias=attention_sink_bias,
+            block_indices=block_indices,
+            block_offsets=block_offsets,
+            validate=True,
+        )
+
+    def _bind_for_run_out(
+        self,
+        *,
+        scratch,
+        out,
+        lse,
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        softmax_scale,
+        attention_sink_bias,
+        block_indices,
+        block_offsets,
+    ):
+        return self._bind_impl(
+            scratch=scratch,
+            out=out,
+            lse=lse,
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=softmax_scale,
+            attention_sink_bias=attention_sink_bias,
+            block_indices=block_indices,
+            block_offsets=block_offsets,
+            validate=False,
         )
 
     def run(self, binding):

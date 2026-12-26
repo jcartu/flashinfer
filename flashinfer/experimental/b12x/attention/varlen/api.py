@@ -12,12 +12,11 @@ from b12x.preparation.types import plan_from_handle, require_prepared
 from ..._lib.gating import default_is_supported
 from . import META
 from ._contracts import (
-    check_alignment,
     check_autograd_and_views,
-    check_storage_bounds,
     require_tensor,
     require_writable_disjoint,
     validate_sink_dtype,
+    validate_sink_storage_tensor,
     validate_softmax_scale,
 )
 from ._preparation import (
@@ -50,22 +49,14 @@ def _validate_run_out_sink_storage(plan: Plan, state, sink_storage, device):
         raise ValueError(
             "sink_storage is required when attention_sink_bias requires conversion"
         )
-    require_tensor(sink_storage, name="sink_storage")
     if not isinstance(state, _VarlenState):
         raise ValueError("sink_storage requires a prepared flash varlen state")
-    expected_heads = int(plan.invocation["q_shape"][-2])
-    if (
-        sink_storage.ndim != 1
-        or int(sink_storage.shape[0]) != expected_heads
-        or sink_storage.dtype != torch.float32
-        or sink_storage.device != device
-        or not sink_storage.is_contiguous()
-    ):
-        raise ValueError(
-            "sink_storage must be a contiguous float32 CUDA tensor matching num_q_heads"
-        )
-    check_storage_bounds(sink_storage, name="sink_storage")
-    check_alignment(sink_storage, alignment=4, name="sink_storage")
+    validate_sink_storage_tensor(
+        sink_storage,
+        num_q_heads=int(plan.invocation["q_shape"][-2]),
+        device=device,
+        check_bounds_and_align=True,
+    )
     return replace(state, sink_storage=sink_storage)
 
 
@@ -91,7 +82,7 @@ def _run_out(
     block_offsets: torch.Tensor | None,
     max_q: int,
     max_k: int,
-    softmax_scale: float,
+    softmax_scale: torch.types.Number,
     handle: int,
 ) -> None:
     if type(handle) is not int:
@@ -111,8 +102,8 @@ def _run_out(
     state = _validate_run_out_sink_storage(plan, state, sink_storage, q.device)
     max_q = _explicit_max_seqlen(max_q, name="max_seqlen_q")
     max_k = _explicit_max_seqlen(max_k, name="max_seqlen_k")
-    scale = validate_softmax_scale(softmax_scale, head_dim=int(q.shape[-1]))
-    binding = state.bind(
+    scale = validate_softmax_scale(softmax_scale, head_dim=int(plan.query.q_head_dim))
+    binding = state._bind_for_run_out(
         q=q,
         k=k,
         v=v,
@@ -346,18 +337,12 @@ def _run_out_fake(
             f"sink_storage mismatch: plan expects requires_copy={requires_copy}"
         )
     if sink_storage is not None:
-        ss_len = (
-            _concrete_int(sink_storage.shape[0]) if sink_storage.ndim == 1 else None
+        validate_sink_storage_tensor(
+            sink_storage,
+            num_q_heads=q_cap[1],
+            device=None,
+            check_bounds_and_align=False,
         )
-        if (
-            sink_storage.ndim != 1
-            or (ss_len is not None and ss_len != q_cap[1])
-            or sink_storage.dtype != torch.float32
-            or not sink_storage.is_contiguous()
-        ):
-            raise ValueError(
-                "sink_storage must be a contiguous float32 tensor matching num_q_heads"
-            )
     block_sparse = bool(inv.get("block_sparse", False))
     if not block_sparse:
         if block_indices is not None or block_offsets is not None:
@@ -381,19 +366,19 @@ def _run_out_fake(
                 raise ValueError(
                     f"{name} must be contiguous CUDA int32 with capacity {cap}"
                 )
-    if _concrete_int(max_q) is not None:
+    if not isinstance(max_q, torch.SymInt):
         resolved_max_q = _explicit_max_seqlen(max_q, name="max_seqlen_q")
         if resolved_max_q > int(inv["max_seqlen_q"]):
             raise ValueError(
                 f"max_seqlen_q mismatch: plan has {inv['max_seqlen_q']}, got {resolved_max_q}"
             )
-    if _concrete_int(max_k) is not None:
+    if not isinstance(max_k, torch.SymInt):
         resolved_max_k = _explicit_max_seqlen(max_k, name="max_seqlen_k")
         if resolved_max_k > int(inv["max_seqlen_k"]):
             raise ValueError(
                 f"max_seqlen_k mismatch: plan has {inv['max_seqlen_k']}, got {resolved_max_k}"
             )
-    if isinstance(softmax_scale, (int, float, bool)):
+    if not isinstance(softmax_scale, torch.SymFloat):
         validate_softmax_scale(softmax_scale, head_dim=q_cap[2])
     all_tensors = (
         ("q", q),
@@ -487,16 +472,28 @@ def run_out(
     resolved_max_q = (
         query.max_seqlen_q
         if max_seqlen_q is None
-        else _explicit_max_seqlen(max_seqlen_q, name="max_seqlen_q")
+        else (
+            max_seqlen_q
+            if isinstance(max_seqlen_q, torch.SymInt)
+            else _explicit_max_seqlen(max_seqlen_q, name="max_seqlen_q")
+        )
     )
     resolved_max_k = (
         query.max_seqlen_k
         if max_seqlen_k is None
-        else _explicit_max_seqlen(max_seqlen_k, name="max_seqlen_k")
+        else (
+            max_seqlen_k
+            if isinstance(max_seqlen_k, torch.SymInt)
+            else _explicit_max_seqlen(max_seqlen_k, name="max_seqlen_k")
+        )
     )
-    resolved_scale = validate_softmax_scale(
-        softmax_scale,
-        head_dim=int(query.q_head_dim),
+    resolved_scale = (
+        softmax_scale
+        if isinstance(softmax_scale, torch.SymFloat)
+        else validate_softmax_scale(
+            softmax_scale,
+            head_dim=int(query.q_head_dim),
+        )
     )
     sink_storage = (
         getattr(state, "sink_storage", None)

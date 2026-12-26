@@ -33,6 +33,7 @@ from ._contracts import (
     validate_cuda_ordinal,
     validate_int32_bound,
     validate_sink_dtype,
+    validate_sink_storage_tensor,
     validate_softmax_scale,
     validate_window_size,
 )
@@ -272,19 +273,12 @@ def _validate_sink_binding_state(
             or bound_sink is not state.sink_storage
         ):
             raise ValueError("prepared attention sink_storage mismatch")
-        require_tensor(sink_storage, name="sink_storage")
-        if (
-            sink_storage.ndim != 1
-            or int(sink_storage.shape[0]) != int(state.plan.q_shape[-2])
-            or sink_storage.dtype != torch.float32
-            or sink_storage.device != state.plan.device
-            or not sink_storage.is_contiguous()
-        ):
-            raise ValueError(
-                "sink_storage must be a contiguous float32 CUDA tensor matching num_q_heads"
-            )
-        check_storage_bounds(sink_storage, name="sink_storage")
-        check_alignment(sink_storage, alignment=4, name="sink_storage")
+        validate_sink_storage_tensor(
+            sink_storage,
+            num_q_heads=int(state.plan.q_shape[-2]),
+            device=state.plan.device,
+            check_bounds_and_align=True,
+        )
         return sink_source, sink_storage
 
     if sink_source is not None or sink_storage is not None:
@@ -302,6 +296,65 @@ def _validate_sink_binding_state(
     check_storage_bounds(bound_sink, name="attention_sink_bias")
     check_alignment(bound_sink, alignment=4, name="attention_sink_bias")
     return bound_sink, None
+
+
+def _validate_live_binding_buffers(
+    *,
+    bounds_tensors: tuple[tuple[str, torch.Tensor], ...],
+    align16_tensors: tuple[tuple[str, torch.Tensor], ...],
+    align4_tensors: tuple[tuple[str, torch.Tensor], ...],
+    all_tensors: tuple[tuple[str, torch.Tensor | None], ...],
+    readonly: tuple[tuple[str, torch.Tensor | None], ...],
+    output: torch.Tensor,
+    lse: torch.Tensor,
+    scratch: torch.Tensor | None,
+    writable_sink: torch.Tensor | None,
+    lse_from_scratch: bool,
+    check_inference_mutation: bool,
+) -> None:
+    for name, tensor in bounds_tensors:
+        check_storage_bounds(tensor, name=name)
+    for name, tensor in align16_tensors:
+        check_alignment(tensor, alignment=16, name=name)
+    for name, tensor in align4_tensors:
+        check_alignment(tensor, alignment=4, name=name)
+    writable_names = {"out", "lse"}
+    if lse_from_scratch and scratch is not None:
+        writable_names.add("scratch")
+    if writable_sink is not None:
+        writable_names.add("sink_storage")
+    check_autograd_and_views(
+        all_tensors,
+        writable_names=frozenset(writable_names),
+        check_inference_mutation=check_inference_mutation,
+    )
+    if lse_from_scratch and scratch is not None:
+        require_writable_disjoint(
+            (
+                ("out", output),
+                ("scratch", scratch),
+                ("sink_storage", writable_sink),
+            ),
+            readonly,
+        )
+        require_writable_disjoint(
+            (
+                ("out", output),
+                ("lse", lse),
+                ("sink_storage", writable_sink),
+            ),
+            readonly,
+        )
+    else:
+        require_writable_disjoint(
+            (
+                ("out", output),
+                ("lse", lse),
+                ("scratch", scratch),
+                ("sink_storage", writable_sink),
+            ),
+            readonly,
+        )
 
 
 @dataclass(frozen=True)
@@ -404,75 +457,44 @@ class _BatchedState:
             sink_storage=binding.sink_storage,
             bound_sink=inner.attention_sink_bias,
         )
-        for name, tensor in (
-            ("q", inner.q),
-            ("k", inner.k),
-            ("v", inner.v),
-            ("out", inner.output),
-            ("lse", inner.lse),
-        ):
-            check_storage_bounds(tensor, name=name)
-        for name, tensor in (
-            ("q", inner.q),
-            ("k", inner.k),
-            ("v", inner.v),
-            ("out", inner.output),
-        ):
-            check_alignment(tensor, alignment=16, name=name)
-        check_alignment(inner.lse, alignment=4, name="lse")
-        all_tensors = (
-            ("q", inner.q),
-            ("k", inner.k),
-            ("v", inner.v),
-            ("out", inner.output),
-            ("lse", inner.lse),
-            ("scratch", scratch),
-            ("attention_sink_bias", readonly_sink),
-            ("sink_storage", writable_sink),
-        )
-        writable_names = {"out", "lse"}
-        if binding._lse_from_scratch and scratch is not None:
-            writable_names.add("scratch")
-        if writable_sink is not None:
-            writable_names.add("sink_storage")
-        check_autograd_and_views(
-            all_tensors,
-            writable_names=frozenset(writable_names),
+        _validate_live_binding_buffers(
+            bounds_tensors=(
+                ("q", inner.q),
+                ("k", inner.k),
+                ("v", inner.v),
+                ("out", inner.output),
+                ("lse", inner.lse),
+            ),
+            align16_tensors=(
+                ("q", inner.q),
+                ("k", inner.k),
+                ("v", inner.v),
+                ("out", inner.output),
+            ),
+            align4_tensors=(("lse", inner.lse),),
+            all_tensors=(
+                ("q", inner.q),
+                ("k", inner.k),
+                ("v", inner.v),
+                ("out", inner.output),
+                ("lse", inner.lse),
+                ("scratch", scratch),
+                ("attention_sink_bias", readonly_sink),
+                ("sink_storage", writable_sink),
+            ),
+            readonly=(
+                ("q", inner.q),
+                ("k", inner.k),
+                ("v", inner.v),
+                ("attention_sink_bias", readonly_sink),
+            ),
+            output=inner.output,
+            lse=inner.lse,
+            scratch=scratch,
+            writable_sink=writable_sink,
+            lse_from_scratch=binding._lse_from_scratch,
             check_inference_mutation=check_inference_mutation,
         )
-        readonly = (
-            ("q", inner.q),
-            ("k", inner.k),
-            ("v", inner.v),
-            ("attention_sink_bias", readonly_sink),
-        )
-        if binding._lse_from_scratch and scratch is not None:
-            require_writable_disjoint(
-                (
-                    ("out", inner.output),
-                    ("scratch", scratch),
-                    ("sink_storage", writable_sink),
-                ),
-                readonly,
-            )
-            require_writable_disjoint(
-                (
-                    ("out", inner.output),
-                    ("lse", inner.lse),
-                    ("sink_storage", writable_sink),
-                ),
-                readonly,
-            )
-        else:
-            require_writable_disjoint(
-                (
-                    ("out", inner.output),
-                    ("lse", inner.lse),
-                    ("scratch", scratch),
-                    ("sink_storage", writable_sink),
-                ),
-                readonly,
-            )
 
     def bind(
         self,
@@ -722,92 +744,60 @@ class _VarlenState:
             sink_storage=binding.sink_storage,
             bound_sink=inner.attention_sink_bias,
         )
-        for name, tensor in (
-            ("q", inner.q),
-            ("k", inner.k),
-            ("v", inner.v),
-            ("cu_seqlens_q", inner.cu_seqlens_q),
-            ("cu_seqlens_k", inner.cu_seqlens_k),
-            ("out", inner.output),
-            ("lse", inner.lse),
-        ):
-            check_storage_bounds(tensor, name=name)
-        for name, tensor in (
-            ("q", inner.q),
-            ("k", inner.k),
-            ("v", inner.v),
-            ("out", inner.output),
-        ):
-            check_alignment(tensor, alignment=16, name=name)
-        for name, tensor in (
-            ("lse", inner.lse),
-            ("cu_seqlens_q", inner.cu_seqlens_q),
-            ("cu_seqlens_k", inner.cu_seqlens_k),
-        ):
-            check_alignment(tensor, alignment=4, name=name)
-        all_tensors = (
-            ("q", inner.q),
-            ("k", inner.k),
-            ("v", inner.v),
-            ("cu_seqlens_q", inner.cu_seqlens_q),
-            ("cu_seqlens_k", inner.cu_seqlens_k),
-            ("out", inner.output),
-            ("lse", inner.lse),
-            ("scratch", scratch),
-            ("attention_sink_bias", readonly_sink),
-            ("sink_storage", writable_sink),
-            ("block_indices", block_indices),
-            ("block_offsets", block_offsets),
-        )
-        writable_names = {"out", "lse"}
-        if binding._lse_from_scratch and scratch is not None:
-            writable_names.add("scratch")
-        if writable_sink is not None:
-            writable_names.add("sink_storage")
-        check_autograd_and_views(
-            all_tensors,
-            writable_names=frozenset(writable_names),
+        _validate_live_binding_buffers(
+            bounds_tensors=(
+                ("q", inner.q),
+                ("k", inner.k),
+                ("v", inner.v),
+                ("cu_seqlens_q", inner.cu_seqlens_q),
+                ("cu_seqlens_k", inner.cu_seqlens_k),
+                ("out", inner.output),
+                ("lse", inner.lse),
+            ),
+            align16_tensors=(
+                ("q", inner.q),
+                ("k", inner.k),
+                ("v", inner.v),
+                ("out", inner.output),
+            ),
+            align4_tensors=(
+                ("lse", inner.lse),
+                ("cu_seqlens_q", inner.cu_seqlens_q),
+                ("cu_seqlens_k", inner.cu_seqlens_k),
+            ),
+            all_tensors=(
+                ("q", inner.q),
+                ("k", inner.k),
+                ("v", inner.v),
+                ("cu_seqlens_q", inner.cu_seqlens_q),
+                ("cu_seqlens_k", inner.cu_seqlens_k),
+                ("out", inner.output),
+                ("lse", inner.lse),
+                ("scratch", scratch),
+                ("attention_sink_bias", readonly_sink),
+                ("sink_storage", writable_sink),
+                ("block_indices", block_indices),
+                ("block_offsets", block_offsets),
+            ),
+            readonly=(
+                ("q", inner.q),
+                ("k", inner.k),
+                ("v", inner.v),
+                ("cu_seqlens_q", inner.cu_seqlens_q),
+                ("cu_seqlens_k", inner.cu_seqlens_k),
+                ("attention_sink_bias", readonly_sink),
+                ("block_indices", block_indices),
+                ("block_offsets", block_offsets),
+            ),
+            output=inner.output,
+            lse=inner.lse,
+            scratch=scratch,
+            writable_sink=writable_sink,
+            lse_from_scratch=binding._lse_from_scratch,
             check_inference_mutation=check_inference_mutation,
         )
-        readonly = (
-            ("q", inner.q),
-            ("k", inner.k),
-            ("v", inner.v),
-            ("cu_seqlens_q", inner.cu_seqlens_q),
-            ("cu_seqlens_k", inner.cu_seqlens_k),
-            ("attention_sink_bias", readonly_sink),
-            ("block_indices", block_indices),
-            ("block_offsets", block_offsets),
-        )
-        if binding._lse_from_scratch and scratch is not None:
-            require_writable_disjoint(
-                (
-                    ("out", inner.output),
-                    ("scratch", scratch),
-                    ("sink_storage", writable_sink),
-                ),
-                readonly,
-            )
-            require_writable_disjoint(
-                (
-                    ("out", inner.output),
-                    ("lse", inner.lse),
-                    ("sink_storage", writable_sink),
-                ),
-                readonly,
-            )
-        else:
-            require_writable_disjoint(
-                (
-                    ("out", inner.output),
-                    ("lse", inner.lse),
-                    ("scratch", scratch),
-                    ("sink_storage", writable_sink),
-                ),
-                readonly,
-            )
 
-    def bind(
+    def _bind_impl(
         self,
         *,
         plan: Plan | None = None,
@@ -827,6 +817,7 @@ class _VarlenState:
         attention_sink_bias=None,
         block_indices=None,
         block_offsets=None,
+        validate: bool,
     ):
         if plan is not None and not isinstance(plan, Plan):
             raise TypeError("plan must be a Plan or None")
@@ -859,9 +850,10 @@ class _VarlenState:
         resolved_scale = validate_softmax_scale(
             softmax_scale, head_dim=int(q.shape[-1])
         )
-        block_indices, block_offsets = _validate_sparse_csr_tensors(
-            self.plan, block_indices, block_offsets
-        )
+        if validate:
+            block_indices, block_offsets = _validate_sparse_csr_tensors(
+                self.plan, block_indices, block_offsets
+            )
         arena = scratch_tensor(
             scratch,
             self.scratch_plan.scratch_specs(),
@@ -903,8 +895,87 @@ class _VarlenState:
             _scratch=arena,
             _lse_from_scratch=lse_from_scratch,
         )
-        self._validate_live_binding(wrapped, check_inference_mutation=False)
+        if validate:
+            self._validate_live_binding(wrapped, check_inference_mutation=False)
         return wrapped
+
+    def bind(
+        self,
+        *,
+        plan: Plan | None = None,
+        scratch,
+        out=None,
+        lse=None,
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k=None,
+        max_seqlen_q=None,
+        max_seqlen_k=None,
+        softmax_scale=None,
+        causal=None,
+        window_size=None,
+        attention_sink_bias=None,
+        block_indices=None,
+        block_offsets=None,
+    ):
+        return self._bind_impl(
+            plan=plan,
+            scratch=scratch,
+            out=out,
+            lse=lse,
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            attention_sink_bias=attention_sink_bias,
+            block_indices=block_indices,
+            block_offsets=block_offsets,
+            validate=True,
+        )
+
+    def _bind_for_run_out(
+        self,
+        *,
+        scratch,
+        out,
+        lse,
+        q,
+        k,
+        v,
+        cu_seqlens_q,
+        cu_seqlens_k,
+        max_seqlen_q,
+        max_seqlen_k,
+        softmax_scale,
+        attention_sink_bias,
+        block_indices,
+        block_offsets,
+    ):
+        return self._bind_impl(
+            scratch=scratch,
+            out=out,
+            lse=lse,
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=max_seqlen_q,
+            max_seqlen_k=max_seqlen_k,
+            softmax_scale=softmax_scale,
+            attention_sink_bias=attention_sink_bias,
+            block_indices=block_indices,
+            block_offsets=block_offsets,
+            validate=False,
+        )
 
     def run(self, binding):
         if not isinstance(binding, VarlenBinding):

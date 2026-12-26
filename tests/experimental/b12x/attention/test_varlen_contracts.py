@@ -798,6 +798,370 @@ def test_run_out_fake_enforces_contracts_and_supports_symint(monkeypatch):
                 plan_obj.handle,
             )
 
+        # Public varlen.run_out forwards unbacked SymInt max_seqlen_* AND unbacked
+        # SymFloat softmax_scale directly through the registered custom_op dispatcher
+        # into _run_out_fake without concretization or monkeypatching.
+        sym_k = shape_env.create_unbacked_symint()
+        sym_scale = shape_env.create_unbacked_symfloat()
+        varlen.run_out(
+            q_sym,
+            k,
+            v,
+            cu_q,
+            cu_seqlens_k=cu_k,
+            out=out,
+            lse=lse,
+            scratch=scratch,
+            plan=plan_obj,
+            max_seqlen_q=sym_q,
+            max_seqlen_k=sym_k,
+            softmax_scale=sym_scale,
+        )
+
+        # Direct _run_out_fake rejects bool max_q/max_k and bool/non-numeric softmax_scale.
+        with pytest.raises(TypeError, match="max_seqlen_q"):
+            varlen_api._run_out_fake(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                out,
+                lse,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                True,
+                32,
+                0.1,
+                plan_obj.handle,
+            )
+        with pytest.raises(TypeError, match="max_seqlen_k"):
+            varlen_api._run_out_fake(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                out,
+                lse,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                True,
+                0.1,
+                plan_obj.handle,
+            )
+        for bad_scale in (True, "bad"):
+            with pytest.raises(TypeError, match="softmax_scale"):
+                varlen_api._run_out_fake(
+                    q,
+                    k,
+                    v,
+                    cu_q,
+                    cu_k,
+                    out,
+                    lse,
+                    scratch,
+                    None,
+                    None,
+                    None,
+                    None,
+                    32,
+                    32,
+                    bad_scale,
+                    plan_obj.handle,
+                )
+
+
+@pytest.mark.cpu_only
+def test_run_out_single_validation_precomputed_spans_and_0d_q_cpu(monkeypatch):
+    from dataclasses import dataclass
+
+    from b12x._lib.scratch import scratch_buffer_spec
+    from b12x.attention.varlen import _contracts as contracts_mod
+    from b12x.attention.varlen import _eager_bf16 as eager_mod
+    from b12x.attention.varlen import _preparation as prep_mod
+    from b12x.attention.varlen import api as varlen_api
+    from b12x.preparation import FrozenMapping, MemoryRequirements, Plan
+
+    assert not hasattr(contracts_mod, "require_exact_int")
+
+    # require_writable_disjoint computes tensor_byte_span once per active tensor, not per pair.
+    writable = [
+        ("out", torch.empty((4, 4), dtype=torch.bfloat16)),
+        ("lse", torch.empty((4, 4), dtype=torch.float32)),
+        ("scratch", torch.empty((64,), dtype=torch.uint8)),
+    ]
+    readonly = [
+        ("q", torch.empty((4, 4), dtype=torch.bfloat16)),
+        ("k", torch.empty((4, 4), dtype=torch.bfloat16)),
+        ("v", torch.empty((4, 4), dtype=torch.bfloat16)),
+        ("cu_q", torch.empty((2,), dtype=torch.int32)),
+        ("cu_k", torch.empty((2,), dtype=torch.int32)),
+    ]
+    span_calls = 0
+    orig_span = contracts_mod.tensor_byte_span
+
+    def _counting_span(tensor):
+        nonlocal span_calls
+        span_calls += 1
+        return orig_span(tensor)
+
+    monkeypatch.setattr(contracts_mod, "tensor_byte_span", _counting_span)
+    contracts_mod.require_writable_disjoint(writable, readonly)
+    assert span_calls == len(writable) + len(readonly)
+
+    # Real _VarlenState._bind_for_run_out + run invokes _validate_live_binding once,
+    # public bind rejects _validate=False, and 0-D q raises ValueError (not IndexError).
+    query = _base_query(variant="varlen")
+    invocation = FrozenMapping(
+        {
+            "variant": "varlen",
+            "math_mode": "flash",
+            "dtype": "bfloat16",
+            "q_shape": (32, 4, 128),
+            "k_shape": (32, 4, 128),
+            "v_shape": (32, 4, 128),
+            "cu_seqlens_q_shape": (3,),
+            "cu_seqlens_k_shape": (3,),
+            "q_stride": (512, 128, 1),
+            "k_stride": (512, 128, 1),
+            "v_stride": (512, 128, 1),
+            "causal": False,
+            "window_size_left": -1,
+            "window_size_right": -1,
+            "has_attention_sink_bias": False,
+            "sink_requires_copy": False,
+            "max_seqlen_q": 32,
+            "max_seqlen_k": 32,
+            "block_sparse": False,
+            "num_q_tiles": 0,
+            "total_blocks_cap": 0,
+            "per_segment_tiles": False,
+        }
+    )
+    plan_obj = Plan(
+        contract=TUNING,
+        query=query,
+        invocation=invocation,
+        _compile_jobs=lambda _c, _d: (),
+        _memory_requirements=lambda _c, _d: MemoryRequirements(),
+        _materialize=lambda _s, _d: None,
+        _device=torch.device("cpu"),
+    )
+    spec = scratch_buffer_spec(
+        "varlen_contiguous_attention.scratch",
+        nbytes=4 * 32 * 4,
+        device=torch.device("cpu"),
+    )
+    native_plan = SimpleNamespace(
+        device=torch.device("cpu"),
+        has_attention_sink_bias=False,
+        block_sparse=False,
+        q_shape=(32, 4, 128),
+    )
+
+    @dataclass(frozen=True)
+    class _FakeNativeBinding:
+        q: torch.Tensor
+        output: torch.Tensor
+        lse: torch.Tensor | None
+        attention_sink_bias: torch.Tensor | None = None
+
+    class _NoopScratchPlan:
+        def scratch_specs(self):
+            return (spec,)
+
+        def bind(self, **kwargs):
+            return _FakeNativeBinding(
+                q=kwargs["q"],
+                output=kwargs["out"],
+                lse=kwargs["lse"],
+                attention_sink_bias=kwargs["attention_sink_bias"],
+            )
+
+    real_state = prep_mod._VarlenState(native_plan, _NoopScratchPlan(), None)
+    monkeypatch.setattr(varlen_api, "require_prepared", lambda *_a, **_kw: real_state)
+    monkeypatch.setattr(prep_mod, "require_prepared", lambda *_a, **_kw: real_state)
+
+    class _NoopDeviceCtx:
+        def __enter__(self):
+            return None
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(torch.cuda, "device", lambda _d: _NoopDeviceCtx())
+    validate_calls: list[bool] = []
+
+    def _spy_validate(self, binding, *, check_inference_mutation):
+        validate_calls.append(check_inference_mutation)
+
+    monkeypatch.setattr(prep_mod._VarlenState, "_validate_live_binding", _spy_validate)
+    from b12x.attention._shared.contiguous import api as contiguous_api
+
+    monkeypatch.setattr(
+        contiguous_api,
+        "b12x_varlen_attention_forward",
+        lambda *, binding, **_kw: (binding.output, binding.lse),
+    )
+
+    q = torch.empty((32, 4, 128), dtype=torch.bfloat16)
+    k = torch.empty((32, 4, 128), dtype=torch.bfloat16)
+    v = torch.empty((32, 4, 128), dtype=torch.bfloat16)
+    cu = torch.tensor([0, 16, 32], dtype=torch.int32)
+    out = torch.empty_like(q)
+    lse = torch.empty((4, 32), dtype=torch.float32)
+    scratch = torch.empty((spec.shape[0],), dtype=torch.uint8)
+
+    varlen_api._run_out(
+        q,
+        k,
+        v,
+        cu,
+        cu,
+        out,
+        lse,
+        scratch,
+        None,
+        None,
+        None,
+        None,
+        32,
+        32,
+        128**-0.5,
+        plan_obj.handle,
+    )
+    assert validate_calls == [True]
+
+    # Public varlen.bind rejects _validate=False (cannot bypass bind-time validation).
+    with pytest.raises(TypeError, match="_validate"):
+        varlen.bind(
+            plan_obj,
+            scratch=scratch,
+            out=out,
+            lse=lse,
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu,
+            _validate=False,
+        )
+
+    # Direct _run_out with 0-D q against real _VarlenState raises ValueError (not IndexError).
+    q_0d = torch.tensor(0.0, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="rank-3"):
+        varlen_api._run_out(
+            q_0d,
+            k,
+            v,
+            cu,
+            cu,
+            out,
+            lse,
+            scratch,
+            None,
+            None,
+            None,
+            None,
+            32,
+            32,
+            128**-0.5,
+            plan_obj.handle,
+        )
+
+    # eager_bf16 rejects huge expanded V shape before allocating out, rejects FP32 with
+    # TypeError consistently when out is omitted, and rejects _validate=False on public bind.
+    eager_inv = {
+        "q_shape": (32, 4, 128),
+        "k_shape": (32, 4, 128),
+        "v_shape": (32, 4, 128),
+        "cu_seqlens_q_shape": (3,),
+        "cu_seqlens_k_shape": (3,),
+        "max_seqlen_q": 32,
+        "max_seqlen_k": 32,
+    }
+    eager_plan = eager_mod._Plan(eager_inv, (), torch.device("cpu"))
+    _, eager_nbytes = eager_mod._layout(eager_inv)
+    eager_spec = scratch_buffer_spec(
+        "eager_bf16_attention.scratch",
+        nbytes=eager_nbytes,
+        device=torch.device("cpu"),
+        alignment=16,
+    )
+    eager_state = eager_mod._State(
+        eager_plan, SimpleNamespace(scratch_specs=lambda: (eager_spec,))
+    )
+    eager_scratch = torch.empty(eager_spec.shape, dtype=eager_spec.dtype)
+
+    huge_v = torch.empty((1, 1, 1), dtype=torch.bfloat16).expand(32, 4, 1 << 33)
+    with pytest.raises(ValueError, match="capacity"):
+        eager_state.bind(
+            scratch=eager_scratch,
+            out=None,
+            q=q,
+            k=k,
+            v=huge_v,
+            cu_seqlens_q=cu,
+        )
+    q_f32 = torch.empty((32, 4, 128), dtype=torch.float32)
+    with pytest.raises(TypeError, match="bfloat16"):
+        eager_state.bind(
+            scratch=eager_scratch,
+            out=None,
+            q=q_f32,
+            k=q_f32,
+            v=q_f32,
+            cu_seqlens_q=cu,
+        )
+    with pytest.raises(TypeError, match="_validate"):
+        eager_state.bind(
+            scratch=eager_scratch,
+            out=out,
+            lse=lse,
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens_q=cu,
+            _validate=False,
+        )
+
+    # Real eager_bf16._State._bind_for_run_out + run invokes _validate_live_tensors once.
+    eager_validate_calls: list[bool] = []
+
+    def _spy_eager_validate(self, **kwargs):
+        eager_validate_calls.append(kwargs["check_inference_mutation"])
+        return kwargs["scale"]
+
+    monkeypatch.setattr(eager_mod._State, "_validate_live_tensors", _spy_eager_validate)
+    monkeypatch.setattr(eager_mod, "current_cuda_stream", lambda: 0)
+    monkeypatch.setattr(varlen_api, "require_prepared", lambda *_a, **_kw: eager_state)
+    varlen_api._run_out(
+        q,
+        k,
+        v,
+        cu,
+        cu,
+        out,
+        lse,
+        eager_scratch,
+        None,
+        None,
+        None,
+        None,
+        32,
+        32,
+        128**-0.5,
+        plan_obj.handle,
+    )
+    assert eager_validate_calls == [True]
+
 
 def _make_varlen_tensors(device: torch.device, *, rows=64, heads=4, dim=128):
     torch.manual_seed(1234)

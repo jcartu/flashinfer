@@ -29,22 +29,6 @@ def require_exact_bool(value: object, *, name: str) -> bool:
     return value
 
 
-def require_exact_int(
-    value: object,
-    *,
-    name: str,
-    minimum: int | None = None,
-    maximum: int | None = None,
-) -> int:
-    if type(value) is not int:
-        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
-    if minimum is not None and value < minimum:
-        raise ValueError(f"{name} must be >= {minimum}, got {value}")
-    if maximum is not None and value > maximum:
-        raise ValueError(f"{name} must be <= {maximum}, got {value}")
-    return value
-
-
 def require_tensor(value: object, *, name: str) -> torch.Tensor:
     if not isinstance(value, torch.Tensor):
         raise TypeError(f"{name} must be a torch.Tensor, got {type(value).__name__}")
@@ -135,6 +119,32 @@ def validate_sink_dtype(sink: torch.Tensor | None) -> None:
             "attention_sink_bias must have dtype float32, bfloat16, or float16, "
             f"got {sink.dtype}"
         )
+
+
+def validate_sink_storage_tensor(
+    sink_storage: object,
+    *,
+    num_q_heads: int,
+    device: torch.device | None = None,
+    check_bounds_and_align: bool = True,
+) -> torch.Tensor:
+    tensor = require_tensor(sink_storage, name="sink_storage")
+    shape0 = tensor.shape[0] if tensor.ndim == 1 else None
+    length_mismatch = type(shape0) is int and shape0 != num_q_heads
+    if (
+        tensor.ndim != 1
+        or length_mismatch
+        or tensor.dtype != torch.float32
+        or (device is not None and tensor.device != device)
+        or not tensor.is_contiguous()
+    ):
+        raise ValueError(
+            "sink_storage must be a contiguous float32 CUDA tensor matching num_q_heads"
+        )
+    if check_bounds_and_align:
+        check_storage_bounds(tensor, name="sink_storage")
+        check_alignment(tensor, alignment=4, name="sink_storage")
+    return tensor
 
 
 def validate_int32_bound(value: int, *, name: str) -> None:
@@ -265,23 +275,73 @@ def spans_overlap(
     return span_a[0] < span_b[1] and span_b[0] < span_a[1]
 
 
+def _span_entry(
+    name: str, tensor: torch.Tensor
+) -> tuple[
+    str, torch.Tensor, torch.device, bool, tuple[int, int] | None, object | None
+]:
+    fake = is_fake_tensor(tensor)
+    if fake:
+        return (
+            name,
+            tensor,
+            tensor.device,
+            True,
+            _fake_storage_byte_span(tensor),
+            tensor.untyped_storage(),
+        )
+    return (name, tensor, tensor.device, False, tensor_byte_span(tensor), None)
+
+
+def _entries_overlap(
+    first: tuple[
+        str, torch.Tensor, torch.device, bool, tuple[int, int] | None, object | None
+    ],
+    second: tuple[
+        str, torch.Tensor, torch.device, bool, tuple[int, int] | None, object | None
+    ],
+) -> bool:
+    _, tensor_a, dev_a, fake_a, span_a, storage_a = first
+    _, tensor_b, dev_b, fake_b, span_b, storage_b = second
+    if dev_a != dev_b:
+        return False
+    if fake_a or fake_b:
+        if tensor_a is tensor_b:
+            return True
+        sa = storage_a if fake_a else tensor_a.untyped_storage()
+        sb = storage_b if fake_b else tensor_b.untyped_storage()
+        if sa is not sb:
+            return False
+        rel_a = span_a if fake_a else _fake_storage_byte_span(tensor_a)
+        rel_b = span_b if fake_b else _fake_storage_byte_span(tensor_b)
+        if rel_a is None or rel_b is None:
+            return False
+        if rel_a[0] == rel_a[1] or rel_b[0] == rel_b[1]:
+            return False
+        return rel_a[0] < rel_b[1] and rel_b[0] < rel_a[1]
+    if span_a is None or span_b is None:
+        return False
+    return span_a[0] < span_b[1] and span_b[0] < span_a[1]
+
+
 def require_writable_disjoint(
     writable: Iterable[tuple[str, torch.Tensor | None]],
     readonly: Iterable[tuple[str, torch.Tensor | None]],
 ) -> None:
-    active_writable = [(name, t) for name, t in writable if t is not None]
-    active_readonly = [(name, t) for name, t in readonly if t is not None]
-    for name, tensor in active_writable:
-        if not is_fake_tensor(tensor) and has_internal_overlap(tensor):
+    writable_entries = [_span_entry(name, t) for name, t in writable if t is not None]
+    for name, tensor, _, is_fake, _, _ in writable_entries:
+        if not is_fake and has_internal_overlap(tensor):
             raise ValueError(f"{name} must not have internal storage overlap")
-    for idx, (name_a, tensor_a) in enumerate(active_writable):
-        for name_b, tensor_b in active_writable[idx + 1 :]:
-            if spans_overlap(tensor_a, tensor_b):
-                raise ValueError(f"{name_a} must not overlap {name_b} storage")
-        for name_r, tensor_r in active_readonly:
-            if spans_overlap(tensor_a, tensor_r):
+    readonly_entries = [_span_entry(name, t) for name, t in readonly if t is not None]
+    for idx, entry_a in enumerate(writable_entries):
+        name_a = entry_a[0]
+        for entry_b in writable_entries[idx + 1 :]:
+            if _entries_overlap(entry_a, entry_b):
+                raise ValueError(f"{name_a} must not overlap {entry_b[0]} storage")
+        for entry_r in readonly_entries:
+            if _entries_overlap(entry_a, entry_r):
                 raise ValueError(
-                    f"{name_a} must not overlap {name_r} input or workspace storage"
+                    f"{name_a} must not overlap {entry_r[0]} input or workspace storage"
                 )
 
 
