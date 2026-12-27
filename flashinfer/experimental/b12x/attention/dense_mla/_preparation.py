@@ -33,6 +33,7 @@ from ._scratch import (
     revalidate_binding,
 )
 from ._tuning import DenseMlaConfig, DenseMlaQuery, TUNING
+from .planner import Budget
 
 
 _OPERANDS = (
@@ -384,9 +385,9 @@ def _caps(query: DenseMlaQuery, config: DenseMlaConfig, device: torch.device) ->
         causal=query.causal,
         use_cuda_graph=query.use_cuda_graph,
         partial_dtype=_dtype(query.partial_dtype),
-        budget=__import__(
-            "b12x.attention.dense_mla.planner", fromlist=["Budget"]
-        ).Budget(max_splits=config.max_splits, max_partial_rows=query.max_partial_rows),
+        budget=Budget(
+            max_splits=config.max_splits, max_partial_rows=query.max_partial_rows
+        ),
     )
 
 
@@ -567,9 +568,9 @@ class _DenseMlaState:
             )
             try:
                 if quantizer is not None:
-                    quantizer.run(binding.query_quant)
+                    quantizer._run_validated(binding.query_quant)
                     wrote_scratch = True
-                return dense.run(binding)
+                return dense._run_validated(binding)
             except BaseException:
                 if (
                     wrote_scratch

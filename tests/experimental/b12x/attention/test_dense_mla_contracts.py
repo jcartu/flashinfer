@@ -1332,10 +1332,11 @@ def test_strided_compile_factory_binds_fake_tensors_without_data_ptr(monkeypatch
 
         # Direct native binding with the full fake arena must also succeed without data_ptr.
         q_tail = (
-            storage[
-                layout.query_offset_bytes : layout.query_offset_bytes
-                + rows * caps.num_q_heads * 576
-            ]
+            storage.narrow(
+                0,
+                layout.query_offset_bytes,
+                rows * caps.num_q_heads * 576,
+            )
             .view(FP8)
             .view(rows, caps.num_q_heads, 576)
         )
@@ -1354,7 +1355,7 @@ def test_strided_compile_factory_binds_fake_tensors_without_data_ptr(monkeypatch
 
         # Overlapping views within the same fake scratch prefix are still rejected.
         q_bad = (
-            storage[: rows * caps.num_q_heads * 576]
+            storage.narrow(0, 0, rows * caps.num_q_heads * 576)
             .view(FP8)
             .view(rows, caps.num_q_heads, 576)
         )
@@ -1749,6 +1750,36 @@ def test_gpu_strided_run_revalidates_and_preflights_before_writing_scratch():
     )
     assert torch.equal(q_fp8_u8, before)
 
+    # Rebinding both query_quant.output and native.q to an external matching-shape
+    # buffer must still be rejected as outside the planned quantization scratch.
+    ext_q_out = torch.empty(saved_q_out_shape, dtype=FP8, device=device)
+    saved_nq_storage = binding.native.q.untyped_storage()
+    saved_nq_offset = int(binding.native.q.storage_offset())
+    saved_nq_shape = tuple(binding.native.q.shape)
+    saved_nq_stride = tuple(binding.native.q.stride())
+    binding.query_quant.output.set_(
+        ext_q_out.untyped_storage(), 0, saved_q_out_shape, saved_q_out_stride
+    )
+    binding.native.q.set_(
+        ext_q_out.untyped_storage(), 0, saved_nq_shape, saved_nq_stride
+    )
+    with pytest.raises(ValueError, match="query_quant.output"):
+        sparse_mla_strided.run_decode(binding=binding)
+    torch.cuda.synchronize(device)
+    binding.query_quant.output.set_(
+        saved_q_out_storage,
+        saved_q_out_offset,
+        saved_q_out_shape,
+        saved_q_out_stride,
+    )
+    binding.native.q.set_(
+        saved_nq_storage,
+        saved_nq_offset,
+        saved_nq_shape,
+        saved_nq_stride,
+    )
+    assert torch.equal(q_fp8_u8, before)
+
     # Shrink detached index_remap.logical_indices to verify preflight rejects before remap launch.
     assert binding.index_remap is not None
     saved_idx_storage = binding.index_remap.logical_indices.untyped_storage()
@@ -1815,7 +1846,7 @@ def test_strided_and_dense_reference_saturate_overflowing_scaled_queries():
         torch.testing.assert_close(
             strided_lse,
             torch.full_like(strided_lse, expected_lse_val),
-            atol=1e-6,
+            atol=0.0,
             rtol=1e-5,
         )
 
@@ -1830,7 +1861,509 @@ def test_strided_and_dense_reference_saturate_overflowing_scaled_queries():
             q_scale=q_scale,
         )
         torch.testing.assert_close(strided_out, dense_out)
-        torch.testing.assert_close(strided_lse, dense_lse, atol=1e-6, rtol=1e-5)
+        torch.testing.assert_close(strided_lse, dense_lse, atol=0.0, rtol=1e-5)
+
+
+def test_validate_launch_rejects_out_of_range_active_splits(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    caps = _cpu_caps(
+        num_q_heads=8,
+        max_total_q=1,
+        max_batch=1,
+        max_cache_tokens=128,
+        max_page_table_width=2,
+        num_cache_pages=2,
+    )
+    plan = plan_dense_mla_scratch(caps, num_splits=2)
+    scratch_buf = torch.empty(plan.layout.nbytes, dtype=torch.uint8)
+    binding = plan.bind(
+        scratch=scratch_buf,
+        q=torch.empty(1, 8, caps.head_dim, dtype=torch.bfloat16),
+        kv_cache=torch.empty(
+            2, caps.page_size, caps.physical_record_width, dtype=torch.bfloat16
+        ),
+        output=torch.empty(1, 8, caps.v_head_dim, dtype=torch.bfloat16),
+        page_table=torch.zeros(1, 2, dtype=torch.int32),
+        cache_seqlens=torch.tensor([1], dtype=torch.int32),
+        cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
+        active_splits=2,
+    )
+    launchers = _kernel.DenseMlaLaunchers(
+        signature=_kernel._signature(binding),
+        forward=object(),
+        merge=object(),
+    )
+    launchers.validate_launch(binding)
+    for bad_splits in (0, -1, 3):
+        bad_binding = replace(binding, active_splits=bad_splits)
+        with pytest.raises(ValueError, match="active_splits"):
+            launchers.validate_launch(bad_binding)
+    with pytest.raises(TypeError, match="active_splits"):
+        launchers.validate_launch(replace(binding, active_splits=True))
+
+
+def test_revalidate_binding_fast_path_and_mutation_fallback(monkeypatch):
+    from b12x.attention.dense_mla import _layout as layout_mod
+    from b12x.attention.dense_mla import _scratch as scratch_mod
+
+    caps = _cpu_caps(
+        num_q_heads=8,
+        max_total_q=2,
+        max_batch=1,
+        max_cache_tokens=128,
+        max_page_table_width=2,
+        num_cache_pages=2,
+    )
+    plan = plan_dense_mla_scratch(caps, num_splits=2)
+    scratch_buf = torch.empty(plan.layout.nbytes, dtype=torch.uint8)
+    q = torch.empty(2, 8, caps.head_dim, dtype=torch.bfloat16)
+    kv_cache = torch.empty(
+        2, caps.page_size, caps.physical_record_width, dtype=torch.bfloat16
+    )
+    output = torch.empty(2, 8, caps.v_head_dim, dtype=torch.bfloat16)
+    page_table = torch.zeros(1, 2, dtype=torch.int32)
+    cache_seqlens = torch.tensor([1], dtype=torch.int32)
+    cu_seqlens_q = torch.tensor([0, 2], dtype=torch.int32)
+    binding = plan.bind(
+        scratch=scratch_buf,
+        q=q,
+        kv_cache=kv_cache,
+        output=output,
+        page_table=page_table,
+        cache_seqlens=cache_seqlens,
+        cu_seqlens_q=cu_seqlens_q,
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            scratch_mod,
+            "_validate_binding",
+            lambda **_kw: (_ for _ in ()).throw(
+                AssertionError("_validate_binding should not run on fast path")
+            ),
+        )
+        revalidate_binding(binding, expected_caps=caps, expected_layout=plan.layout)
+
+    # make_smem_layout is cached across repeated calls with identical args.
+    layout_a = layout_mod.make_smem_layout(query_tile=1, fp8=True, qk_dim=576)
+    layout_b = layout_mod.make_smem_layout(query_tile=1, fp8=True, qk_dim=576)
+    assert layout_a is layout_b
+
+    # dataclasses.replace resets init=False fast-path cache and revalidates without allocating a Binding.
+    replaced = replace(binding, active_splits=1)
+    assert replaced._validated_snapshot is None
+    assert (
+        scratch_mod._validate_binding(
+            scratch=replaced.scratch,
+            q=replaced.q,
+            kv_cache=replaced.kv_cache,
+            output=replaced.output,
+            page_table=replaced.page_table,
+            cache_seqlens=replaced.cache_seqlens,
+            cu_seqlens_q=replaced.cu_seqlens_q,
+            kv_scale=replaced.kv_scale,
+            q_scale=replaced.q_scale,
+            sm_scale=replaced.sm_scale,
+            active_splits=replaced.active_splits,
+            revalidating=True,
+            disjoint_cache=replaced._disjoint_cache,
+        )
+        is None
+    )
+
+    # Post-bind .data dtype mutation with identical ptr/shape/stride falls back and rejects.
+    cache_seqlens.data = cache_seqlens.view(torch.float32)
+    with pytest.raises(TypeError, match="cache_seqlens"):
+        revalidate_binding(binding)
+
+    # StaticFp8QuantLauncher.run validates runtime tensor shape/storage, max_numel,
+    # and undetached autograd/forward-AD dual contracts before launch.
+    from b12x.attention._shared import static_fp8_quant
+
+    q_src = torch.empty((1, 8, 16), dtype=torch.bfloat16)
+    q_dst = torch.empty((1, 8, 16), dtype=FP8)
+    q_sc = torch.ones((1,), dtype=torch.float32)
+    with pytest.raises(ValueError, match="max_numel"):
+        static_fp8_quant.bind(source=q_src, output=q_dst, scale=q_sc, max_numel=2**31)
+    q_bd = static_fp8_quant.bind(
+        source=q_src, output=q_dst, scale=q_sc, max_numel=q_src.numel()
+    )
+    q_bd.output.data = torch.empty((1, 4, 16), dtype=FP8)
+    with pytest.raises(TypeError, match="source shape"):
+        static_fp8_quant._validate_runtime_binding(q_bd)
+
+    q_grad = torch.empty((1, 8, 16), dtype=torch.bfloat16, requires_grad=True)
+    q_dst2 = torch.empty((1, 8, 16), dtype=FP8)
+    q_grad_bd = static_fp8_quant.bind(
+        source=q_grad, output=q_dst2, scale=q_sc, max_numel=q_grad.numel()
+    )
+    assert q_grad_bd.source.requires_grad
+    with torch.enable_grad():
+        with pytest.raises(RuntimeError, match="autograd"):
+            static_fp8_quant._validate_runtime_binding(q_grad_bd)
+    with torch.autograd.forward_ad.dual_level():
+        dual_q = torch.autograd.forward_ad.make_dual(
+            torch.ones((1, 8, 16), dtype=torch.bfloat16),
+            torch.ones((1, 8, 16), dtype=torch.bfloat16),
+        )
+        dual_bd = static_fp8_quant.bind(
+            source=dual_q, output=q_dst2, scale=q_sc, max_numel=dual_q.numel()
+        )
+        with torch.no_grad():
+            with pytest.raises(RuntimeError, match="forward-mode AD dual"):
+                static_fp8_quant._validate_runtime_binding(dual_bd)
+
+    # Strided autograd contract also sees undetached query_quant.source, and
+    # _validate_strided_remap rejects misaligned/undersized remap inputs before fast path.
+    from b12x.attention.sparse_mla import strided as sparse_mla_strided
+
+    fake_strided_bd = SimpleNamespace(
+        native=SimpleNamespace(q=q_dst2), query_quant=q_grad_bd, index_remap=None
+    )
+    with torch.enable_grad():
+        with pytest.raises(RuntimeError, match="autograd"):
+            sparse_mla_strided._check_strided_autograd_contract(fake_strided_bd)
+    native_q_grad = torch.empty((1, 8, 16), dtype=FP8, requires_grad=True)
+    fake_strided_native_grad = SimpleNamespace(
+        native=SimpleNamespace(q=native_q_grad),
+        query_quant=static_fp8_quant.bind(
+            source=q_src, output=q_dst2, scale=q_sc, max_numel=q_src.numel()
+        ),
+        index_remap=None,
+    )
+    with torch.no_grad():
+        with pytest.raises(RuntimeError, match="autograd"):
+            sparse_mla_strided._check_strided_autograd_contract(
+                fake_strided_native_grad
+            )
+    with torch.autograd.forward_ad.dual_level():
+        dual_q2 = torch.autograd.forward_ad.make_dual(
+            torch.ones((1, 8, 16), dtype=torch.bfloat16),
+            torch.ones((1, 8, 16), dtype=torch.bfloat16),
+        )
+        dual_strided_bd = SimpleNamespace(
+            native=SimpleNamespace(q=q_dst2),
+            query_quant=static_fp8_quant.bind(
+                source=dual_q2, output=q_dst2, scale=q_sc, max_numel=dual_q2.numel()
+            ),
+            index_remap=None,
+        )
+        with torch.no_grad():
+            with pytest.raises(RuntimeError, match="dual"):
+                sparse_mla_strided._check_strided_autograd_contract(dual_strided_bd)
+
+    bad_logical = torch.empty((1, 2048), dtype=torch.int32)
+    bad_logical.untyped_storage().resize_(16)
+    phys = torch.empty((1, 2048), dtype=torch.int32)
+    cnts = torch.empty((1,), dtype=torch.int32)
+    fake_remap_bd = SimpleNamespace(
+        native=SimpleNamespace(
+            q=torch.empty((1, 16, 576), dtype=FP8),
+            page_table=phys,
+            cache_seqlens=cnts,
+        ),
+        index_remap=SimpleNamespace(
+            max_q_rows=1,
+            request_relative=False,
+            logical_indices=bad_logical,
+            physical_indices=phys,
+            selected_counts=cnts,
+            input_counts=cnts,
+        ),
+    )
+    with pytest.raises(ValueError, match="out of storage bounds"):
+        sparse_mla_strided._validate_strided_remap(
+            fake_remap_bd, device=torch.device("cpu")
+        )
+
+    # _increment_unique_versions must be a no-op during compile_only_launches().
+    from b12x._lib.compile_plan import compile_only_launches
+    from b12x.attention.dense_mla import _kernel as dense_kernel
+
+    v_tensor = torch.zeros((4,), dtype=torch.bfloat16)
+    v0 = int(v_tensor._version)
+    with compile_only_launches():
+        dense_kernel._increment_unique_versions([v_tensor])
+    assert int(v_tensor._version) == v0
+
+    # revalidate_binding must reject a mixed binding whose query_quant.max_numel is too small.
+    mixed_caps = _cpu_caps(
+        q_dtype=torch.bfloat16,
+        kv_dtype=FP8,
+        num_q_heads=16,
+        max_total_q=1,
+        max_batch=1,
+        max_cache_tokens=64,
+        max_page_table_width=1,
+        num_cache_pages=1,
+    )
+    mixed_plan = plan_dense_mla_scratch(mixed_caps, num_splits=1)
+    m_scratch = torch.empty(mixed_plan.layout.nbytes, dtype=torch.uint8)
+    m_q = torch.empty((1, 16, 576), dtype=torch.bfloat16)
+    m_kv = torch.empty((1, 64, 576), dtype=FP8)
+    m_out = torch.empty((1, 16, 512), dtype=torch.bfloat16)
+    m_pt = torch.zeros((1, 1), dtype=torch.int32)
+    m_cl = torch.tensor([1], dtype=torch.int32)
+    m_cu = torch.tensor([0, 1], dtype=torch.int32)
+    m_sc = torch.ones((1,), dtype=torch.float32)
+    m_bd = mixed_plan.bind(
+        scratch=m_scratch,
+        q=m_q,
+        kv_cache=m_kv,
+        output=m_out,
+        page_table=m_pt,
+        cache_seqlens=m_cl,
+        cu_seqlens_q=m_cu,
+        kv_scale=m_sc,
+        q_scale=m_sc,
+    )
+    assert m_bd.query_quant is not None
+    shrunk_qq = replace(m_bd.query_quant, max_numel=4)
+    bad_m_bd = replace(m_bd, query_quant=shrunk_qq)
+    with pytest.raises(ValueError, match="max_numel"):
+        revalidate_binding(bad_m_bd)
+
+
+def test_strided_disjoint_cache_and_compile_device_scoping_cpu(monkeypatch):
+    from contextlib import contextmanager
+    from b12x.attention.dense_mla import _scratch as scratch_mod
+    from b12x.attention.sparse_mla import strided as sparse_mla_strided
+
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(shared_memory_per_block_optin=101_376),
+    )
+    monkeypatch.setattr(scratch_mod, "get_active_sm_count", lambda _dev: 128)
+
+    # 1. Verify compile_strided_sparse_mla enters torch.cuda.device(target_device).
+    entered_devices: list[torch.device] = []
+
+    @contextmanager
+    def _track_device(dev):
+        entered_devices.append(torch.device(dev))
+        yield
+
+    monkeypatch.setattr(torch.cuda, "device", _track_device)
+    monkeypatch.setattr(
+        sparse_mla_strided,
+        "compile_strided_sparse_mla",
+        sparse_mla_strided.compile_strided_sparse_mla,
+    )
+    from b12x.attention._shared import static_fp8_quant
+    from b12x.attention.dense_mla import _kernel as dense_kernel
+    from b12x.attention.sparse_mla import _paged_index_remap
+
+    monkeypatch.setattr(
+        dense_kernel,
+        "_compile_entries",
+        lambda _binding: ("fwd", "mrg"),
+    )
+    monkeypatch.setattr(
+        static_fp8_quant,
+        "compile",
+        lambda **_kw: None,
+    )
+    monkeypatch.setattr(
+        static_fp8_quant,
+        "resolve_static_fp8_quant_launcher",
+        lambda **_kw: SimpleNamespace(compiled="qnt"),
+    )
+    monkeypatch.setattr(
+        _paged_index_remap,
+        "_compile",
+        lambda **_kw: "rmp",
+    )
+    monkeypatch.setattr(
+        _paged_index_remap,
+        "_resolve_launcher",
+        lambda **_kw: SimpleNamespace(compiled="rmp"),
+    )
+    caps = sparse_mla_strided.Caps(
+        device="cuda:0",
+        num_q_heads=16,
+        tp_size=8,
+        max_q_rows=2,
+        num_cache_blocks=8,
+    )
+    programs = sparse_mla_strided.compile_strided_sparse_mla(caps, 0)
+    assert "decode" in programs and "quantizer" in programs
+    assert torch.device("cuda", 0) in entered_devices
+
+    # 2. Verify _check_strided_workspace_disjoint caches on hit and invalidates on mutation.
+    orig_check = sparse_mla_strided._check_writable_disjoint
+    calls = {"count": 0}
+
+    def _counting_check(*args, **kwargs):
+        calls["count"] += 1
+        return orig_check(*args, **kwargs)
+
+    monkeypatch.setattr(sparse_mla_strided, "_check_writable_disjoint", _counting_check)
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    layout = sparse_mla_strided._materialize_layout(caps)
+    with FakeTensorMode():
+        dev = torch.device("cuda", 0)
+        (spec,) = layout.scratch_specs()
+        storage = torch.empty(spec.shape, dtype=spec.dtype, device=dev)
+        rows = caps.max_q_rows
+        q = torch.empty((rows, caps.num_q_heads, 576), dtype=torch.bfloat16, device=dev)
+        cache = torch.empty((caps.num_cache_blocks, 64, 1088), dtype=FP8, device=dev)
+        output = torch.empty(
+            (rows, caps.num_q_heads, 512), dtype=torch.bfloat16, device=dev
+        )
+        indices = torch.empty((rows, 2048), dtype=torch.int32, device=dev)
+        counts = torch.empty((rows,), dtype=torch.int32, device=dev)
+        cu = torch.empty((rows + 1,), dtype=torch.int32, device=dev)
+        scale = torch.empty((1,), dtype=torch.float32, device=dev)
+        flat_cache, _, _ = sparse_mla_strided._physical_record_view(layout, cache)
+        binding = sparse_mla_strided._bind_native(
+            layout,
+            scratch_storage=storage,
+            q=q,
+            flat_cache=flat_cache,
+            original_cache=cache,
+            output=output,
+            record_indices=indices,
+            selected_counts=counts,
+            cu_seqlens_q=cu,
+            kv_scale=scale,
+            q_scale=scale,
+        )
+        assert calls["count"] == 1
+        sparse_mla_strided._check_strided_workspace_disjoint(binding)
+        assert calls["count"] == 1
+        # Mutate cu_seqlens_q to alias the strided query_quant tail and verify invalidation.
+        cu_bad = storage.narrow(0, layout.query_offset_bytes, (rows + 1) * 4).view(
+            torch.int32
+        )
+        mutated = replace(binding, native=replace(binding.native, cu_seqlens_q=cu_bad))
+        mutated._disjoint_cache[:] = binding._disjoint_cache
+        with pytest.raises(ValueError, match="overlap"):
+            sparse_mla_strided._check_strided_workspace_disjoint(mutated)
+        assert calls["count"] == 2
+        assert mutated._disjoint_cache == []
+
+
+@torch.no_grad()
+def test_gpu_subnormal_q_scale_quantizer_and_mla_parity():
+    from b12x.attention._shared import static_fp8_quant
+    from b12x.attention.sparse_mla import strided as sparse_mla_strided
+
+    device = require_b12x()
+    # Direct _StaticFp8QuantKernel parity on subnormal q_scale (0 < scale < 2^-126)
+    # with zero and nonzero elements must return finite 0.0 / +/-448.0 (never NaN).
+    for scale_val in (float(2**-128), float(2**-125)):
+        q_src = torch.zeros((1, 16, 576), dtype=torch.bfloat16, device=device)
+        q_src[:, :, 0] = 1.0
+        q_src[:, :, 1] = -1.0
+        q_out = torch.empty_like(q_src, dtype=FP8)
+        q_scale = torch.tensor([scale_val], dtype=torch.float32, device=device)
+        q_binding = static_fp8_quant.bind(
+            source=q_src,
+            output=q_out,
+            scale=q_scale,
+            max_numel=q_src.numel(),
+        )
+        launcher = static_fp8_quant.resolve_static_fp8_quant_launcher(binding=q_binding)
+        launcher.run(q_binding)
+        torch.cuda.synchronize(device)
+        out_f32 = q_out.float()
+        assert torch.isfinite(out_f32).all()
+        assert torch.equal(out_f32[:, :, 0], torch.full((1, 16), 448.0, device=device))
+        assert torch.equal(out_f32[:, :, 1], torch.full((1, 16), -448.0, device=device))
+        assert torch.equal(out_f32[:, :, 2:], torch.zeros((1, 16, 574), device=device))
+
+    # End-to-end mixed BF16/E4M3 dense MLA GPU parity with subnormal q_scale = 2^-128.
+    plan, ops = _gpu_case(
+        device,
+        batch=1,
+        q_per_req=1,
+        heads=8,
+        page_size=64,
+        pages_per_req=1,
+        num_pages=1,
+        kv_dtype=FP8,
+        q_dtype=torch.bfloat16,
+        splits=1,
+    )
+    ops["q"].zero_()
+    ops["q"][:, :, 0] = 1.0
+    ops["q"][:, :, 1] = -1.0
+    ops["kv_cache"].zero_()
+    ops["kv_cache"][0, 0, 0] = 1.0
+    ops["cache_seqlens"].fill_(1)
+    ops["q_scale"].fill_(float(2**-128))
+    ops["kv_scale"].fill_(1.0)
+    with _prepared_scope():
+        binding = _bind(plan, **ops)
+        out, lse = dense_mla.run(binding=binding)
+        torch.cuda.synchronize(device)
+    ref_out, ref_lse = dense_mla.reference(
+        ops["q"],
+        ops["kv_cache"],
+        ops["page_table"],
+        ops["cache_seqlens"],
+        ops["cu_seqlens_q"],
+        sm_scale=ops["sm_scale"],
+        kv_scale=ops["kv_scale"],
+        q_scale=ops["q_scale"],
+    )
+    assert torch.isfinite(out).all() and torch.isfinite(lse).all()
+    torch.testing.assert_close(out, ref_out, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(lse, ref_lse, atol=0.0, rtol=1e-5)
+
+    # End-to-end strided sparse MLA GPU parity with subnormal q_scale = 2^-128.
+    caps = sparse_mla_strided.Caps(
+        device=device,
+        num_q_heads=16,
+        tp_size=8,
+        max_q_rows=1,
+        num_cache_blocks=1,
+    )
+    s_plan = sparse_mla_strided.plan(caps)
+    s_q = torch.zeros((1, 16, 576), dtype=torch.bfloat16, device=device)
+    s_q[:, :, 0] = 1.0
+    s_kv = torch.zeros((1, 64, 1088), dtype=FP8, device=device)
+    s_kv[0, 0, 0] = 1.0
+    s_out = torch.empty((1, 16, 512), dtype=torch.bfloat16, device=device)
+    s_indices = torch.full((1, 2048), -1, dtype=torch.int32, device=device)
+    s_indices[0, 0] = 0
+    s_counts = torch.tensor([1], dtype=torch.int32, device=device)
+    s_cu = torch.tensor([0, 1], dtype=torch.int32, device=device)
+    s_kv_scale = torch.tensor([1.0], dtype=torch.float32, device=device)
+    s_q_scale = torch.tensor([float(2**-128)], dtype=torch.float32, device=device)
+    with _prepared_scope():
+        s_state = sparse_mla_strided._state_for(s_plan, s_kv.device)
+        s_scratch = [
+            torch.empty(spec.shape, dtype=spec.dtype, device=device)
+            for spec in s_state.scratch_specs()
+        ]
+        s_binding = sparse_mla_strided.bind(
+            s_plan,
+            scratch=s_scratch,
+            q=s_q,
+            kv_cache=s_kv,
+            output=s_out,
+            selected_indices=s_indices,
+            selected_counts=s_counts,
+            cu_seqlens_q=s_cu,
+            kv_scale=s_kv_scale,
+            q_scale=s_q_scale,
+        )
+        s_gpu_out, s_gpu_lse = sparse_mla_strided.run_decode(binding=s_binding)
+        torch.cuda.synchronize(device)
+    s_ref_out, s_ref_lse = sparse_mla_strided.reference(
+        s_q,
+        s_kv,
+        s_indices,
+        s_counts,
+        kv_scale=s_kv_scale,
+        q_scale=s_q_scale,
+    )
+    assert torch.isfinite(s_gpu_out).all() and torch.isfinite(s_gpu_lse).all()
+    torch.testing.assert_close(s_gpu_out, s_ref_out, atol=1e-2, rtol=1e-2)
+    torch.testing.assert_close(s_gpu_lse, s_ref_lse, atol=0.0, rtol=1e-5)
 
 
 @torch.no_grad()
@@ -1857,7 +2390,7 @@ def test_gpu_matching_precision_failure_after_forward_bumps_scratch_version(
         def _boom(_binding):
             raise RuntimeError("injected merge launch failure")
 
-        monkeypatch.setattr(_kernel, "_merge_launch", _boom)
+        monkeypatch.setattr(_kernel, "_merge_launch_args", _boom)
         with pytest.raises(RuntimeError, match="injected merge launch failure"):
             dense_mla.run(binding=binding)
         assert int(binding.runtime.scratch.shared_scratch._version) > ver_before

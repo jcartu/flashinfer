@@ -23,6 +23,14 @@ from b12x._lib.scratch_layout import (
 from b12x._lib.utils.device import _offline_compile_active, get_active_sm_count
 
 from .._shared import static_fp8_quant
+from .._shared._tensor_contracts import (
+    check_disjoint_cached as _check_disjoint_cached,
+    fake_storage_key as _fake_storage_key,
+    is_fake_tensor as _is_fake_tensor,
+    same_tensor_address as _same_tensor_address,
+    tensor_alignment_ok as _tensor_alignment_ok,
+    tensor_byte_offset as _tensor_byte_offset,
+)
 from .planner import (
     Budget,
     _MAX_CACHE_TOKENS,
@@ -43,37 +51,6 @@ from ._reference import (
 
 _FP8 = torch.float8_e4m3fn
 _MAX_QUANT_NUMEL = (1 << 31) - 1024
-
-
-def _is_fake_tensor(tensor: torch.Tensor) -> bool:
-    return getattr(tensor, "fake_mode", None) is not None
-
-
-def _fake_storage_key(tensor: torch.Tensor) -> int:
-    storage = tensor.untyped_storage()
-    cdata = getattr(storage, "_cdata", None)
-    return int(cdata) if cdata is not None else id(storage)
-
-
-def _tensor_byte_offset(tensor: torch.Tensor) -> int:
-    return int(tensor.storage_offset()) * int(tensor.element_size())
-
-
-def _tensor_alignment_ok(tensor: torch.Tensor, alignment: int) -> bool:
-    if _is_fake_tensor(tensor):
-        return _tensor_byte_offset(tensor) % alignment == 0
-    return int(tensor.data_ptr()) % alignment == 0
-
-
-def _same_tensor_address(a: torch.Tensor, b: torch.Tensor) -> bool:
-    if _is_fake_tensor(a) or _is_fake_tensor(b):
-        return (
-            _is_fake_tensor(a)
-            and _is_fake_tensor(b)
-            and _fake_storage_key(a) == _fake_storage_key(b)
-            and _tensor_byte_offset(a) == _tensor_byte_offset(b)
-        )
-    return int(a.data_ptr()) == int(b.data_ptr())
 
 
 def _parse_cuda_device_string_ordinal(
@@ -515,6 +492,18 @@ class Binding:
     _disjoint_cache: list[object] = field(
         default_factory=list, repr=False, compare=False
     )
+    _validated_snapshot: tuple[object, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _validated_meta: tuple[object, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _autograd_writable: tuple[tuple[str, torch.Tensor], ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _autograd_all: tuple[tuple[str, torch.Tensor], ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
 
 def _require_tensor(name: str, value: object) -> torch.Tensor:
@@ -913,12 +902,15 @@ def _check_autograd_contract(
     *,
     check_inference_mutation: bool = False,
 ) -> None:
-    for name, tensor in all_operands:
-        _, tangent = torch.autograd.forward_ad.unpack_dual(tensor)
-        if tangent is not None:
-            raise RuntimeError(
-                f"dense_mla does not support forward-mode autograd ({name} is a dual tensor)"
-            )
+    dual_active = getattr(torch.autograd.forward_ad, "_current_level", 0) >= 0
+    if dual_active:
+        for name, tensor in all_operands:
+            _, tangent = torch.autograd.forward_ad.unpack_dual(tensor)
+            if tangent is not None:
+                raise RuntimeError(
+                    f"dense_mla does not support forward-mode autograd ({name} is a dual tensor)"
+                )
+    inference_enabled = torch.is_inference_mode_enabled()
     for name, tensor in writable:
         if tensor.requires_grad:
             raise RuntimeError(
@@ -926,9 +918,9 @@ def _check_autograd_contract(
             )
         if (
             check_inference_mutation
+            and not inference_enabled
             and tensor.numel() > 0
             and tensor.is_inference()
-            and not torch.is_inference_mode_enabled()
         ):
             raise RuntimeError(
                 f"Cannot mutate inference tensor {name} outside torch.inference_mode()"
@@ -1105,6 +1097,33 @@ def _expected_layout_for_scratch(scratch: Scratch) -> _ScratchLayout:
     )
 
 
+def _scratch_matches_caps(
+    scratch: Scratch, expected_caps: Caps, authoritative_layout: _ScratchLayout
+) -> bool:
+    return (
+        scratch.device == expected_caps.device
+        and scratch.mode == expected_caps.mode
+        and scratch.q_dtype == expected_caps.q_dtype
+        and scratch.kv_dtype == expected_caps.kv_dtype
+        and scratch.num_q_heads == expected_caps.num_q_heads
+        and scratch.page_size == expected_caps.page_size
+        and scratch.max_total_q == expected_caps.max_total_q
+        and scratch.max_batch == expected_caps.max_batch
+        and scratch.max_cache_tokens == expected_caps.max_cache_tokens
+        and scratch.max_page_table_width == expected_caps.max_page_table_width
+        and scratch.num_cache_pages == expected_caps.num_cache_pages
+        and scratch.physical_record_width == expected_caps.physical_record_width
+        and scratch.head_dim == expected_caps.head_dim
+        and scratch.v_head_dim == expected_caps.v_head_dim
+        and scratch.window_size == expected_caps.window_size
+        and scratch.causal == expected_caps.causal
+        and scratch.partial_dtype == expected_caps.partial_dtype
+        and scratch.num_splits == authoritative_layout.num_splits
+        and scratch.chunks_per_split == authoritative_layout.chunks_per_split
+        and scratch.query_tile == _query_tile(expected_caps)
+    )
+
+
 def _validate_scratch_contract(
     scratch: Scratch,
     storage: torch.Tensor,
@@ -1124,32 +1143,10 @@ def _validate_scratch_contract(
         raise ValueError(
             "dense MLA scratch.layout does not match authoritative planned layout"
         )
-    if expected_caps is not None:
-        if (
-            scratch.device != expected_caps.device
-            or scratch.mode != expected_caps.mode
-            or scratch.q_dtype != expected_caps.q_dtype
-            or scratch.kv_dtype != expected_caps.kv_dtype
-            or scratch.num_q_heads != expected_caps.num_q_heads
-            or scratch.page_size != expected_caps.page_size
-            or scratch.max_total_q != expected_caps.max_total_q
-            or scratch.max_batch != expected_caps.max_batch
-            or scratch.max_cache_tokens != expected_caps.max_cache_tokens
-            or scratch.max_page_table_width != expected_caps.max_page_table_width
-            or scratch.num_cache_pages != expected_caps.num_cache_pages
-            or scratch.physical_record_width != expected_caps.physical_record_width
-            or scratch.head_dim != expected_caps.head_dim
-            or scratch.v_head_dim != expected_caps.v_head_dim
-            or scratch.window_size != expected_caps.window_size
-            or scratch.causal != expected_caps.causal
-            or scratch.partial_dtype != expected_caps.partial_dtype
-            or scratch.num_splits != authoritative_layout.num_splits
-            or scratch.chunks_per_split != authoritative_layout.chunks_per_split
-            or scratch.query_tile != _query_tile(expected_caps)
-        ):
-            raise ValueError(
-                "dense MLA scratch metadata differs from its prepared plan"
-            )
+    if expected_caps is not None and not _scratch_matches_caps(
+        scratch, expected_caps, authoritative_layout
+    ):
+        raise ValueError("dense MLA scratch metadata differs from its prepared plan")
     layout = authoritative_layout
     if int(storage.numel()) < layout.nbytes:
         raise ValueError(
@@ -1395,19 +1392,11 @@ def _validate_binding(
     writable_tuple = tuple(writable)
     all_operands_tuple = tuple(all_operands)
     snapshot = _disjoint_snapshot(writable_tuple, all_operands_tuple)
-    if (
-        disjoint_cache is None
-        or len(disjoint_cache) != 1
-        or disjoint_cache[0] != snapshot
-    ):
-        try:
-            _check_writable_disjoint(writable_tuple, all_operands_tuple)
-        except BaseException:
-            if disjoint_cache is not None:
-                disjoint_cache.clear()
-            raise
-        if disjoint_cache is not None:
-            disjoint_cache[:] = [snapshot]
+    _check_disjoint_cached(
+        disjoint_cache,
+        snapshot,
+        lambda: _check_writable_disjoint(writable_tuple, all_operands_tuple),
+    )
     autograd_writable = list(writable)
     autograd_all = list(all_operands)
     if not scratch.external_lse:
@@ -1434,22 +1423,31 @@ def _validate_binding(
         tuple(autograd_all),
         check_inference_mutation=revalidating,
     )
+    if revalidating:
+        return None
 
     query_quant = None
     native_q = q
-    if not revalidating and q.dtype != cache.dtype:
+    if q.dtype != cache.dtype:
         if scratch.quantized_q is None:
             raise RuntimeError("dense MLA query quantization scratch is missing")
         if q_scale_raw is None:
             raise RuntimeError("dense MLA query quantization scale is missing")
         native_q = scratch.quantized_q[: int(q.shape[0])]
         query_quant = static_fp8_quant.bind(
-            source=q.detach(),
+            source=q,
             output=native_q,
-            scale=q_scale_raw.detach(),
+            scale=q_scale_raw,
             max_numel=(scratch.max_total_q * scratch.num_q_heads * scratch.head_dim),
         )
-    return Binding(
+        autograd_writable.append(("native_q", native_q))
+        autograd_all.append(("native_q", native_q))
+        autograd_writable.append(("query_quant.output", query_quant.output))
+        autograd_all.append(("query_quant.output", query_quant.output))
+        autograd_all.append(("query_quant.source", query_quant.source))
+        autograd_all.append(("query_quant.scale", query_quant.scale))
+    source_q = q if q.dtype != cache.dtype else raw_q
+    binding = Binding(
         scratch=scratch,
         q=native_q,
         kv_cache=cache,
@@ -1462,9 +1460,175 @@ def _validate_binding(
         sm_scale=sm_scale,
         active_splits=active_splits,
         query_quant=query_quant,
-        source_q=q if (not revalidating and q.dtype != cache.dtype) else raw_q,
+        source_q=source_q,
         _disjoint_cache=[snapshot],
     )
+    _populate_binding_validation_cache(
+        binding,
+        autograd_writable=tuple(autograd_writable),
+        autograd_all=tuple(autograd_all),
+    )
+    return binding
+
+
+def _binding_tracked_tensors(binding: Binding) -> tuple[torch.Tensor | None, ...]:
+    scratch = binding.scratch
+    qq = binding.query_quant
+    return (
+        binding.q,
+        binding.kv_cache,
+        binding.output,
+        binding.page_table,
+        binding.cache_seqlens,
+        binding.cu_seqlens_q,
+        binding.kv_scale,
+        binding.q_scale,
+        scratch.shared_scratch,
+        scratch.final_lse,
+        scratch.partial_output,
+        scratch.partial_lse,
+        scratch.quantized_q,
+        binding.source_q,
+        None if qq is None else qq.source,
+        None if qq is None else qq.output,
+        None if qq is None else qq.scale,
+    )
+
+
+def _capture_tensor_entry(tensor: torch.Tensor | None) -> object:
+    if tensor is None:
+        return None
+    is_fake = _is_fake_tensor(tensor)
+    if is_fake:
+        loc0 = _fake_storage_key(tensor)
+        loc1 = _tensor_byte_offset(tensor)
+    else:
+        loc0 = tensor.data_ptr()
+        loc1 = 0
+    return (
+        tensor,
+        is_fake,
+        loc0,
+        loc1,
+        tensor.untyped_storage().nbytes(),
+        tensor.shape,
+        tensor.stride(),
+        tensor.storage_offset(),
+        tensor.dtype,
+        tensor.device,
+        tensor.layout,
+    )
+
+
+def _populate_binding_validation_cache(
+    binding: Binding,
+    *,
+    autograd_writable: tuple[tuple[str, torch.Tensor], ...],
+    autograd_all: tuple[tuple[str, torch.Tensor], ...],
+) -> None:
+    tracked = _binding_tracked_tensors(binding)
+    all_plain = all(t is None or type(t) is torch.Tensor for t in tracked)
+    if all_plain:
+        snap = tuple(_capture_tensor_entry(t) for t in tracked)
+    else:
+        with torch._C.DisableTorchFunctionSubclass():
+            snap = tuple(_capture_tensor_entry(t) for t in tracked)
+    meta = (
+        binding.scratch,
+        binding.sm_scale,
+        binding.active_splits,
+        binding.query_quant,
+        binding.source_q,
+        all_plain,
+    )
+    object.__setattr__(binding, "_validated_snapshot", snap)
+    object.__setattr__(binding, "_validated_meta", meta)
+    object.__setattr__(binding, "_autograd_writable", autograd_writable)
+    object.__setattr__(binding, "_autograd_all", autograd_all)
+
+
+def _tensor_entry_matches(tensor: torch.Tensor | None, entry: object) -> bool:
+    if entry is None:
+        return tensor is None
+    if tensor is None:
+        return False
+    (
+        orig,
+        is_fake,
+        loc0,
+        loc1,
+        nbytes,
+        shape,
+        stride,
+        offset,
+        dtype,
+        dev,
+        layout,
+    ) = entry
+    if tensor is not orig:
+        return False
+    cur_fake = _is_fake_tensor(tensor)
+    if cur_fake != is_fake:
+        return False
+    if cur_fake:
+        if _fake_storage_key(tensor) != loc0 or _tensor_byte_offset(tensor) != loc1:
+            return False
+    elif tensor.data_ptr() != loc0:
+        return False
+    return (
+        tensor.untyped_storage().nbytes() == nbytes
+        and tensor.shape == shape
+        and tensor.stride() == stride
+        and tensor.storage_offset() == offset
+        and tensor.dtype is dtype
+        and tensor.device == dev
+        and tensor.layout is layout
+        and not tensor.is_neg()
+        and not tensor.is_conj()
+    )
+
+
+def _binding_fast_path_matches(
+    binding: Binding,
+    *,
+    expected_caps: Caps | None,
+    expected_layout: _ScratchLayout | None,
+) -> bool:
+    snap = binding._validated_snapshot
+    meta = binding._validated_meta
+    if (
+        snap is None
+        or meta is None
+        or binding._autograd_writable is None
+        or binding._autograd_all is None
+    ):
+        return False
+    orig_scratch, orig_sm_scale, orig_splits, orig_qq, orig_src_q, all_plain = meta
+    if (
+        binding.scratch is not orig_scratch
+        or type(binding.sm_scale) is not float
+        or binding.sm_scale != orig_sm_scale
+        or type(binding.active_splits) is not int
+        or binding.active_splits != orig_splits
+        or binding.query_quant is not orig_qq
+        or binding.source_q is not orig_src_q
+    ):
+        return False
+    if expected_layout is not None and binding.scratch.layout != expected_layout:
+        return False
+    if expected_caps is not None and not _scratch_matches_caps(
+        binding.scratch,
+        expected_caps,
+        expected_layout if expected_layout is not None else binding.scratch.layout,
+    ):
+        return False
+    tracked = _binding_tracked_tensors(binding)
+    if len(tracked) != len(snap):
+        return False
+    if all_plain:
+        return all(_tensor_entry_matches(t, e) for t, e in zip(tracked, snap))
+    with torch._C.DisableTorchFunctionSubclass():
+        return all(_tensor_entry_matches(t, e) for t, e in zip(tracked, snap))
 
 
 def revalidate_binding(
@@ -1472,12 +1636,27 @@ def revalidate_binding(
     *,
     expected_caps: Caps | None = None,
     expected_layout: _ScratchLayout | None = None,
-) -> None:
-    """Re-validate a runtime Binding before kernel launch (catches post-bind mutation)."""
+) -> bool:
+    """Re-validate a runtime Binding before kernel launch (catches post-bind mutation).
+
+    Returns ``True`` when the cached geometry snapshot matched (fast path) and
+    ``False`` when full revalidation ran.
+    """
     if not isinstance(binding, Binding):
         raise TypeError("binding must be dense_mla._scratch.Binding")
     if not isinstance(binding.scratch, Scratch):
         raise TypeError("binding.scratch must be dense_mla.Scratch")
+    if _binding_fast_path_matches(
+        binding,
+        expected_caps=expected_caps,
+        expected_layout=expected_layout,
+    ):
+        _check_autograd_contract(
+            binding._autograd_writable,
+            binding._autograd_all,
+            check_inference_mutation=True,
+        )
+        return True
     scratch = binding.scratch
     raw_q: torch.Tensor | None = None
     if scratch.q_dtype != scratch.kv_dtype:
@@ -1507,6 +1686,16 @@ def revalidate_binding(
                 "mixed BF16/E4M3 dense MLA source_q differs from query_quant.source"
             )
         _storage_bounds(binding.query_quant.source, name="query_quant.source")
+        if (
+            type(binding.query_quant.max_numel) is not int
+            or not 0
+            < binding.query_quant.max_numel
+            <= static_fp8_quant._MAX_QUANT_NUMEL
+            or raw_q.numel() > binding.query_quant.max_numel
+        ):
+            raise ValueError(
+                "mixed BF16/E4M3 dense MLA query_quant.max_numel is out of bounds"
+            )
         expected_q_slice = scratch.quantized_q[: int(binding.q.shape[0])]
         if (
             not _same_tensor_address(binding.q, expected_q_slice)
@@ -1550,6 +1739,7 @@ def revalidate_binding(
         existing_query_quant=binding.query_quant,
         disjoint_cache=binding._disjoint_cache,
     )
+    return False
 
 
 def _materialize(

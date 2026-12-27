@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import cutlass
 import cutlass.cute as cute
@@ -35,11 +36,8 @@ class SmemLayout:
     total_bytes: int
 
 
-def make_smem_layout(
-    *, query_tile: int, fp8: bool, qk_dim: int = K3_QK_DIM
-) -> SmemLayout:
-    query_tile = _require_exact_int("query_tile", query_tile)
-    fp8 = _require_exact_bool("fp8", fp8)
+@lru_cache(maxsize=64)
+def _make_smem_layout_cached(query_tile: int, fp8: bool, qk_dim: int) -> SmemLayout:
     if query_tile not in (1, 2, 4):
         raise ValueError("dense MLA query_tile must be 1, 2, or 4")
     if query_tile == 4 and not fp8:
@@ -50,7 +48,6 @@ def make_smem_layout(
     # opt-in SMEM limit exposed by RTX PRO 6000 Blackwell.  BF16 retains the
     # same producer/consumer transaction protocol with one stage; the primary
     # E4M3 serving path keeps the latency-hiding double buffer.
-    qk_dim = _require_exact_int("qk_dim", qk_dim)
     if qk_dim <= 0 or qk_dim % 32:
         raise ValueError("dense MLA qk_dim must be a positive multiple of 32")
     if qk_dim == 1088 and not fp8:
@@ -107,6 +104,16 @@ def make_smem_layout(
     )
 
 
+def make_smem_layout(
+    *, query_tile: int, fp8: bool, qk_dim: int = K3_QK_DIM
+) -> SmemLayout:
+    query_tile = _require_exact_int("query_tile", query_tile)
+    fp8 = _require_exact_bool("fp8", fp8)
+    qk_dim = _require_exact_int("qk_dim", qk_dim)
+    return _make_smem_layout_cached(query_tile, fp8, qk_dim)
+
+
+@lru_cache(maxsize=64)
 def get_shared_storage_cls(layout: SmemLayout):
     """Return the typed storage for one dtype/query-tile specialization."""
 

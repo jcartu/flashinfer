@@ -102,9 +102,6 @@ def _signature(binding: Binding) -> tuple[object, ...]:
         scratch.page_size,
         scratch.max_total_q,
         scratch.max_batch,
-        scratch.max_cache_tokens,
-        scratch.max_page_table_width,
-        scratch.num_cache_pages,
         scratch.query_tile,
         scratch.num_splits,
         scratch.chunks_per_split,
@@ -126,6 +123,8 @@ def _signature(binding: Binding) -> tuple[object, ...]:
 
 
 def _increment_unique_versions(tensors: list[torch.Tensor | None]) -> None:
+    if compile_only_launches_enabled():
+        return
     live = [
         tensor
         for tensor in tensors
@@ -189,28 +188,8 @@ class _MergeLaunch:
     spec: KernelCompileSpec
 
 
-def _forward_launch(binding: Binding) -> _ForwardLaunch:
+def _forward_launch_args(binding: Binding) -> tuple[object, ...]:
     scratch = binding.scratch
-    fp8 = binding.q.dtype == _FP8
-    layout = make_smem_layout(
-        query_tile=scratch.query_tile,
-        fp8=fp8,
-        qk_dim=scratch.head_dim,
-    )
-    entry = DenseMlaForwardKernel(
-        layout=layout,
-        page_size=scratch.page_size,
-        num_heads=scratch.num_q_heads,
-        num_splits=scratch.num_splits,
-        chunks_per_split=scratch.chunks_per_split,
-        query_tile=scratch.query_tile,
-        fp8=fp8,
-        qk_dim=scratch.head_dim,
-        value_dim=scratch.v_head_dim,
-        window_size=scratch.window_size,
-        causal=scratch.causal,
-    )
-
     q_bytes = _byte_base_pointer(binding.q)
     cache_bytes = _byte_base_pointer(binding.kv_cache)
     page_table = binding.page_table.reshape(-1)
@@ -220,13 +199,19 @@ def _forward_launch(binding: Binding) -> _ForwardLaunch:
         scratch.partial_output if scratch.partial_output is not None else output
     )
     partial_lse = scratch.partial_lse if scratch.partial_lse is not None else final_lse
-    unused_scale_storage = final_lse.reshape(-1)[:1]
-    kv_scale = (
-        binding.kv_scale if binding.kv_scale is not None else unused_scale_storage
-    )
-    q_scale = binding.q_scale if binding.q_scale is not None else unused_scale_storage
+    if binding.kv_scale is None or binding.q_scale is None:
+        unused_scale_storage = final_lse.reshape(-1).narrow(0, 0, 1)
+        kv_scale = (
+            binding.kv_scale if binding.kv_scale is not None else unused_scale_storage
+        )
+        q_scale = (
+            binding.q_scale if binding.q_scale is not None else unused_scale_storage
+        )
+    else:
+        kv_scale = binding.kv_scale
+        q_scale = binding.q_scale
     stream = _stream_for_device(binding.q.device)
-    args = (
+    return (
         _to_cute(
             q_bytes,
             cutlass.Uint8,
@@ -279,6 +264,31 @@ def _forward_launch(binding: Binding) -> _ForwardLaunch:
         Int32(binding.active_splits),
         stream,
     )
+
+
+def _forward_launch(binding: Binding) -> _ForwardLaunch:
+    scratch = binding.scratch
+    fp8 = binding.q.dtype == _FP8
+    layout = make_smem_layout(
+        query_tile=scratch.query_tile,
+        fp8=fp8,
+        qk_dim=scratch.head_dim,
+    )
+    entry = DenseMlaForwardKernel(
+        layout=layout,
+        page_size=scratch.page_size,
+        num_heads=scratch.num_q_heads,
+        num_splits=scratch.num_splits,
+        chunks_per_split=scratch.chunks_per_split,
+        query_tile=scratch.query_tile,
+        fp8=fp8,
+        qk_dim=scratch.head_dim,
+        value_dim=scratch.v_head_dim,
+        window_size=scratch.window_size,
+        causal=scratch.causal,
+    )
+    output = binding.output
+    args = _forward_launch_args(binding)
     spec = KernelCompileSpec.from_fields(
         "attention.dense_mla.forward",
         16,
@@ -328,19 +338,12 @@ def _forward_launch(binding: Binding) -> _ForwardLaunch:
     return _ForwardLaunch(entry=entry, args=args, spec=spec)
 
 
-def _merge_launch(binding: Binding) -> _MergeLaunch | None:
+def _merge_launch_args(binding: Binding) -> tuple[object, ...]:
     scratch = binding.scratch
-    if scratch.num_splits == 1:
-        return None
     assert scratch.partial_output is not None
     assert scratch.partial_lse is not None
-    entry = DenseMlaMergeKernel(
-        scratch.num_splits,
-        scratch.v_head_dim,
-        partial_fp32=_partial_fp32(scratch),
-    )
     stream = _stream_for_device(binding.q.device)
-    args = (
+    return (
         _to_cute(
             scratch.partial_output,
             _partial_cute_dtype(scratch),
@@ -357,6 +360,20 @@ def _merge_launch(binding: Binding) -> _MergeLaunch | None:
         Int32(binding.active_splits),
         stream,
     )
+
+
+def _merge_launch(binding: Binding) -> _MergeLaunch | None:
+    scratch = binding.scratch
+    if scratch.num_splits == 1:
+        return None
+    assert scratch.partial_output is not None
+    assert scratch.partial_lse is not None
+    entry = DenseMlaMergeKernel(
+        scratch.num_splits,
+        scratch.v_head_dim,
+        partial_fp32=_partial_fp32(scratch),
+    )
+    args = _merge_launch_args(binding)
     spec = KernelCompileSpec.from_fields(
         "attention.dense_mla.merge",
         6,
@@ -430,6 +447,17 @@ class DenseMlaLaunchers:
     def validate_launch(self, binding: Binding) -> None:
         if _signature(binding) != self.signature:
             raise ValueError("dense MLA binding differs from its prepared launcher")
+        if isinstance(binding.active_splits, bool) or not isinstance(
+            binding.active_splits, int
+        ):
+            raise TypeError(
+                f"active_splits must be an int, got {type(binding.active_splits).__name__}"
+            )
+        if not 1 <= binding.active_splits <= binding.scratch.num_splits:
+            raise ValueError(
+                "active_splits must be in the planned range "
+                f"[1, {binding.scratch.num_splits}], got {binding.active_splits}"
+            )
         if (
             binding.scratch.num_splits > 1
             and binding.active_splits > 1
@@ -439,31 +467,32 @@ class DenseMlaLaunchers:
                 "prepared dense MLA binding is missing its merge launcher"
             )
 
+    def _run_validated(self, binding: Binding) -> tuple[torch.Tensor, torch.Tensor]:
+        wrote_scratch = False
+        wrote_output = False
+        try:
+            run_compiled(self.forward, _forward_launch_args(binding))
+            if binding.scratch.num_splits == 1 or binding.active_splits == 1:
+                wrote_output = True
+            else:
+                wrote_scratch = True
+                assert self.merge is not None
+                run_compiled(self.merge, _merge_launch_args(binding))
+                wrote_output = True
+            _bump_versions(binding)
+        except BaseException:
+            if wrote_output:
+                _bump_versions(binding)
+            elif wrote_scratch:
+                _bump_scratch_version(binding)
+            raise
+        rows = int(binding.q.shape[0])
+        return binding.output, binding.scratch.final_lse[:rows]
+
     def run(self, binding: Binding) -> tuple[torch.Tensor, torch.Tensor]:
         self.validate_launch(binding)
         with torch.cuda.device(binding.q.device):
-            wrote_scratch = False
-            wrote_output = False
-            try:
-                forward = _forward_launch(binding)
-                run_compiled(self.forward, forward.args)
-                if binding.scratch.num_splits == 1 or binding.active_splits == 1:
-                    wrote_output = True
-                else:
-                    wrote_scratch = True
-                    merge = _merge_launch(binding)
-                    assert merge is not None
-                    run_compiled(self.merge, merge.args)
-                    wrote_output = True
-                _bump_versions(binding)
-            except BaseException:
-                if wrote_output:
-                    _bump_versions(binding)
-                elif wrote_scratch:
-                    _bump_scratch_version(binding)
-                raise
-        rows = int(binding.q.shape[0])
-        return binding.output, binding.scratch.final_lse[:rows]
+            return self._run_validated(binding)
 
 
 def resolve_dense_mla_launchers(*, binding: Binding) -> DenseMlaLaunchers:
@@ -504,6 +533,7 @@ def run_dense_mla(
         raise RuntimeError(
             "dense MLA execution is not prepared; resolve launchers before run"
         )
+    compiled_quant = None
     if binding.query_quant is not None:
         quant_sig = static_fp8_quant._signature(binding.query_quant)
         with static_fp8_quant._LOCK:
@@ -517,18 +547,19 @@ def run_dense_mla(
         wrote_output = False
         try:
             if binding.query_quant is not None:
-                static_fp8_quant.run(binding=binding.query_quant)
+                assert compiled_quant is not None
+                run_compiled(
+                    compiled_quant,
+                    static_fp8_quant._launch_args(binding.query_quant),
+                )
                 wrote_scratch = True
-            forward = _forward_launch(binding)
-            run_compiled(compiled_forward, forward.args)
+            run_compiled(compiled_forward, _forward_launch_args(binding))
             if binding.scratch.num_splits == 1 or binding.active_splits == 1:
                 wrote_output = True
             else:
                 wrote_scratch = True
                 assert compiled_merge is not None
-                merge = _merge_launch(binding)
-                assert merge is not None
-                run_compiled(compiled_merge, merge.args)
+                run_compiled(compiled_merge, _merge_launch_args(binding))
                 wrote_output = True
             _bump_versions(binding)
         except BaseException:
