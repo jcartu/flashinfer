@@ -201,3 +201,55 @@ def test_fp8_q0_route_skips_unrouted(path, num_tokens, top_k, num_experts, patte
     unrouted = topk_ids < 0
     assert bool((workspace.dst_rows[unrouted] == -1).all().item())
     assert bool((workspace.scale_dst_rows[unrouted] == -1).all().item())
+
+
+def test_fp8_q0_route_int64_row_offsets_above_2_pow_31():
+    """Verify _fp8_q0_route_direct_kernel addresses q_out rows past 2**31 elements without int32 wrap."""
+    _skip_if_not_sm120()
+    free_bytes, _ = torch.cuda.mem_get_info()
+    stride_m = 1 << 24
+    target_row = 128  # 128 * (1 << 24) == 2**31 elements (would wrap negative in int32!)
+    hidden_size = 256
+    needed_elems = target_row * stride_m + hidden_size
+    if free_bytes < needed_elems + (1 << 30):
+        pytest.skip("requires at least 3 GiB free CUDA memory")
+
+    import triton
+
+    from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_fp8_q0_route_triton import (
+        DIRECT_BLOCK_K,
+        TILE_K,
+        _fp8_q0_route_direct_kernel,
+    )
+
+    x = torch.randn((1, hidden_size), device="cuda", dtype=torch.bfloat16)
+    q_ref, s_ref = _quantize_reference(x)
+    q_flat = torch.empty((needed_elems,), device="cuda", dtype=torch.float8_e4m3fn)
+    dst_rows = torch.tensor([[target_row]], device="cuda", dtype=torch.int32)
+    scale_dst_rows = torch.tensor([[0]], device="cuda", dtype=torch.int32)
+    scale_out = torch.empty((hidden_size // TILE_K, 4), device="cuda", dtype=torch.float32)
+
+    _fp8_q0_route_direct_kernel[(1, triton.cdiv(hidden_size, DIRECT_BLOCK_K))](
+        x,
+        dst_rows,
+        scale_dst_rows,
+        q_flat,
+        scale_out,
+        hidden_size,
+        1,
+        TILE_K,
+        DIRECT_BLOCK_K,
+        DIRECT_BLOCK_K // TILE_K,
+        hidden_size // TILE_K,
+        x.stride(0),
+        x.stride(1),
+        stride_m,
+        1,
+        scale_out.stride(0),
+        scale_out.stride(1),
+        num_warps=4,
+    )
+    torch.cuda.synchronize()
+    got_q = q_flat[target_row * stride_m : target_row * stride_m + hidden_size]
+    assert torch.equal(got_q.view(torch.uint8), q_ref[0].view(torch.uint8))
+    assert torch.equal(scale_out[:, 0], s_ref[0])

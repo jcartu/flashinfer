@@ -229,32 +229,34 @@ def _fp8_q0_route_direct_kernel(
     s_som: tl.constexpr,
     s_sok: tl.constexpr,
 ):
-    token_idx = tl.program_id(0)
+    token_idx = tl.program_id(0).to(tl.int64)
     direct_block = tl.program_id(1)
     tile_ids = tl.arange(0, num_tiles)
     k_lane = tl.arange(0, tile_k)
     cols = direct_block * direct_block_k + tile_ids[:, None] * tile_k + k_lane[None, :]
     valid_cols = cols < hidden_size
-    values = tl.load(x + token_idx * s_xm + cols * s_xk, mask=valid_cols, other=0.0).to(
-        tl.float32
-    )
+    cols64 = cols.to(tl.int64)
+    values = tl.load(
+        x + token_idx * s_xm + cols64 * s_xk, mask=valid_cols, other=0.0
+    ).to(tl.float32)
     amax = tl.maximum(tl.max(tl.abs(values), axis=1), 1.0e-4)
     scales = amax / 448.0
     quant = (values * (1.0 / scales[:, None])).to(q_out.dtype.element_ty)
     scale_blocks = direct_block * num_tiles + tile_ids
+    scale_blocks64 = scale_blocks.to(tl.int64)
     for slot_idx in tl.static_range(0, top_k):
         pair_idx = token_idx * top_k + slot_idx
-        routed_row = tl.load(dst_rows + pair_idx)
-        scale_row = tl.load(scale_dst_rows + pair_idx)
+        routed_row = tl.load(dst_rows + pair_idx).to(tl.int64)
+        scale_row = tl.load(scale_dst_rows + pair_idx).to(tl.int64)
         # dst_rows is -1 for an unrouted (negative expert id) pair: no row to fill.
         routed = routed_row >= 0
         tl.store(
-            q_out + routed_row * s_qom + cols * s_qok,
+            q_out + routed_row * s_qom + cols64 * s_qok,
             quant,
             mask=valid_cols & routed,
         )
         tl.store(
-            scale_out + scale_blocks * s_som + scale_row * s_sok,
+            scale_out + scale_blocks64 * s_som + scale_row * s_sok,
             scales,
             mask=(scale_blocks < num_scale_blocks) & routed,
         )

@@ -218,16 +218,17 @@ def _mxfp8_q0_route_direct_kernel(
     use_gdc: tl.constexpr,
     launch_pdl: tl.constexpr,
 ):
-    token_idx = tl.program_id(0)
+    token_idx = tl.program_id(0).to(tl.int64)
     k_block_1024 = tl.program_id(1)
     tile_ids = tl.arange(0, num_tile_per_pack_sf * 2)
     k_tile = tile_ids[:, None]
     k_lane = tl.arange(0, tile_k)[None, :]
     cols = k_block_1024 * direct_block_k + k_tile * tile_k + k_lane
     valid_cols = cols < hidden_size
-    x_vals = tl.load(x + token_idx * s_xm + cols * s_xk, mask=valid_cols, other=0.0).to(
-        tl.float32
-    )
+    cols64 = cols.to(tl.int64)
+    x_vals = tl.load(
+        x + token_idx * s_xm + cols64 * s_xk, mask=valid_cols, other=0.0
+    ).to(tl.float32)
     amax = tl.maximum(tl.max(tl.abs(x_vals), axis=1), 1.0e-4)
     sf = amax / 448.0
     bits = sf.to(tl.int32, bitcast=True)
@@ -242,18 +243,18 @@ def _mxfp8_q0_route_direct_kernel(
     packed_sf1 = tl.sum(
         tl.where(tile_ids >= num_tile_per_pack_sf, exp << bit_shift, 0), axis=0
     )
-    scale_block0 = k_block_1024 * 2
+    scale_block0 = k_block_1024.to(tl.int64) * 2
     scale_block1 = scale_block0 + 1
     if use_gdc:
         tl.extra.cuda.gdc_launch_dependents()
     for slot_idx in tl.static_range(0, top_k):
         pair_idx = token_idx * top_k + slot_idx
-        routed_row = tl.load(dst_rows + pair_idx)
-        scale_row = tl.load(scale_dst_rows + pair_idx)
+        routed_row = tl.load(dst_rows + pair_idx).to(tl.int64)
+        scale_row = tl.load(scale_dst_rows + pair_idx).to(tl.int64)
         # dst_rows is -1 for an unrouted (negative expert id) pair: no row to fill.
         routed = routed_row >= 0
         tl.store(
-            q_out + routed_row * s_qom + cols * s_qok,
+            q_out + routed_row * s_qom + cols64 * s_qok,
             q_vals,
             mask=valid_cols & routed,
         )

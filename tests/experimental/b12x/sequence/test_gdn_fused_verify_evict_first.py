@@ -71,9 +71,81 @@ def test_gdn_fused_verify_evict_first_source_contract() -> None:
     assert "ld_global_nc_l2_hint_v4_u32" in sgdn_calls
     assert "ld_global_nc_v4_u32" not in sgdn_calls
 
-    # Both compile-spec versions bumped to v4 at all compile sites.
-    assert src.count('"sequence.gdn_decode.scalar_gdn_fused_verify", 4,') == 2
-    assert src.count('"sequence.gdn_decode.kda_fused_verify", 4,') == 2
+    # Compile-spec versions bumped to v5 at all compile sites (3D grid mapping).
+    spec_versions: dict[str, list[int]] = {}
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "from_key"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, int)
+        ):
+            spec_versions.setdefault(node.args[0].value, []).append(node.args[1].value)
+    assert spec_versions.get("sequence.gdn_decode.scalar_gdn_fused_verify") == [5, 5]
+    assert spec_versions.get("sequence.gdn_decode.kda_fused_verify") == [5, 5]
+    assert spec_versions.get("sequence.gdn_decode.scalar_gdn_fused_verify_v") == [5, 5]
+
+
+def test_gdn_fused_verify_3d_grid_avoids_grid_y_overflow() -> None:
+    """Pure-CPU AST check that fused verify maps (tiles, capacity, heads) to 3D grid dims."""
+    src = _KERNEL_PATH.read_text(encoding="utf-8")
+    tree = ast.parse(src, filename=str(_KERNEL_PATH))
+
+    for cls_name, expected_xs, expected_z, expected_unpack in (
+        ("_FusedVerify", ("self.tiles",), "self.heads", ("tile", "request", "head")),
+        ("_ScalarGdnFusedVerify", ("self.tiles",), "self.key_heads", ("tile", "request", "key_head")),
+        (
+            "_ScalarGdnVRecurrenceNormPdl",
+            ("self.tiles", "1"),
+            "Int32(self.value_heads)",
+            ("tile_x", "request_x", "head_x"),
+        ),
+    ):
+        call_fn = _find_func(tree, "__call__", class_name=cls_name)
+        launch_calls: list[ast.Call] = [
+            node
+            for node in ast.walk(call_fn)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "launch"
+        ]
+        assert len(launch_calls) == len(expected_xs), (
+            f"Expected {len(expected_xs)} .launch() sites in {cls_name}.__call__, got {len(launch_calls)}"
+        )
+        got_xs: list[str] = []
+        for launch_call in launch_calls:
+            kw_map = {kw.arg: kw.value for kw in launch_call.keywords}
+            grid_tuple = kw_map.get("grid")
+            assert isinstance(grid_tuple, ast.Tuple) and len(grid_tuple.elts) == 3
+            got_xs.append(ast.unparse(grid_tuple.elts[0]))
+            assert ast.unparse(grid_tuple.elts[1]) == "capacity"
+            assert ast.unparse(grid_tuple.elts[2]) == expected_z
+            if "cluster" in kw_map:
+                cluster_tuple = kw_map["cluster"]
+                assert isinstance(cluster_tuple, ast.Tuple) and len(cluster_tuple.elts) == 3
+                assert ast.unparse(cluster_tuple.elts[1]) == "1"
+                assert ast.unparse(cluster_tuple.elts[2]) == "1"
+        assert tuple(got_xs) == expected_xs, f"{cls_name} grid.x mismatch: {got_xs} != {expected_xs}"
+
+        kernel_fn = _find_func(tree, "kernel", class_name=cls_name)
+        block_idx_assigns = [
+            stmt
+            for stmt in kernel_fn.body
+            if isinstance(stmt, ast.Assign)
+            and isinstance(stmt.value, ast.Call)
+            and ast.unparse(stmt.value) == "cute.arch.block_idx()"
+        ]
+        assert len(block_idx_assigns) == 1
+        targets = block_idx_assigns[0].targets[0]
+        assert isinstance(targets, ast.Tuple) and len(targets.elts) == 3
+        got_unpack = tuple(ast.unparse(e) for e in targets.elts)
+        assert got_unpack == expected_unpack, (
+            f"{cls_name} must unpack {expected_unpack}, got {got_unpack}"
+        )
 
 
 def _require_sm12x_gpu():
@@ -426,6 +498,193 @@ def test_scalar_gdn_and_kda_fused_verify_sass_zero_spill_and_graph(
                 if "LDG.E.CONSTANT" in sass and "desc[UR" in sass:
                     evict_cubins += 1
         assert evict_cubins >= 2
+    finally:
+        fv._compile_fused_verify.cache_clear()
+        b12x_comp.clear_compile_cache()
+
+
+def test_fused_verify_3d_grid_exceeds_grid_y_65535_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """Execute _ScalarGdnFusedVerify with capacity * heads > 65535 on SM12x and verify parity."""
+    torch = _require_sm12x_gpu()
+    from types import SimpleNamespace
+
+    import b12x._lib.compiler as b12x_comp
+    from b12x.preparation import PreparationSession, PreparedCall
+    from b12x.sequence import short_conv
+    from b12x.sequence.gdn_decode import _fused_verify as fv
+    from b12x.sequence.gdn_decode._tuning import GdnQuery
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.manual_seed(17)
+    H = 32
+    D = 128
+    W = 2
+    channels = 3 * H * D
+    slots = 4
+    active_seqs = 2
+    tokens = active_seqs * W
+    large_capacity = 2049  # 2049 * 32 = 65568 > CUDA 65535 gridDim.y limit
+
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(cache_dir))
+    fv._compile_fused_verify.cache_clear()
+    b12x_comp.clear_compile_cache()
+
+    conv_in = torch.randn((tokens, channels), dtype=torch.bfloat16, device=device) * 0.2
+    conv_w = torch.randn((channels, 4), dtype=torch.bfloat16, device=device) * 0.2
+    conv_state_init = (
+        torch.randn((slots, channels, 3 + W - 1), dtype=torch.bfloat16, device=device) * 0.2
+    )
+    state_init = torch.randn((slots, H, D, D), dtype=torch.float32, device=device) * 0.1
+    a_t = torch.randn((tokens, H), dtype=torch.bfloat16, device=device) * 0.2
+    b_t = torch.randn((tokens, H), dtype=torch.bfloat16, device=device) * 0.2
+    z_t = torch.randn((tokens, H, D), dtype=torch.bfloat16, device=device) * 0.2
+    a_log = torch.linspace(-2.0, -0.5, H, dtype=torch.float32, device=device)
+    dt_bias = torch.linspace(-0.2, 0.2, H, dtype=torch.float32, device=device)
+    norm_w = torch.randn((D,), dtype=torch.bfloat16, device=device) * 0.5 + 1.0
+
+    def _run_for_capacity(capacity: int, sub_cache: pathlib.Path):
+        qsl = torch.full((capacity + 1,), tokens, dtype=torch.int32, device=device)
+        qsl[0] = 0
+        qsl[1] = W
+        qsl[2] = tokens
+        slot_ids = torch.zeros((capacity,), dtype=torch.int64, device=device)
+        slot_ids[0] = 1
+        slot_ids[1] = 2
+        is_fresh = torch.zeros((capacity,), dtype=torch.bool, device=device)
+        accepted = torch.zeros((capacity,), dtype=torch.int32, device=device)
+        accepted[0] = 1
+        accepted[1] = 1
+        state_indices = torch.zeros((capacity, W), dtype=torch.int64, device=device)
+        state_indices[0] = 1
+        state_indices[1] = 2
+        num_seqs = torch.tensor([active_seqs], dtype=torch.int32, device=device)
+        num_tokens = torch.tensor([tokens], dtype=torch.int32, device=device)
+        conv_out = torch.empty_like(conv_in)
+        conv_state = conv_state_init.clone()
+        state = state_init.clone()
+        out = torch.full((tokens, H, D), float("nan"), dtype=torch.bfloat16, device=device)
+
+        conv_caps = short_conv.Caps(
+            device=device,
+            mode="decode",
+            channels=channels,
+            kernel_size=4,
+            dilation=1,
+            max_tokens=tokens,
+            max_seqs=capacity,
+            max_state_slots=slots,
+            max_speculative_tokens=W - 1,
+            round_before_silu=True,
+        )
+        conv_plan = short_conv.plan(
+            conv_caps,
+            invocation=short_conv.invocation_from_tensors(
+                x=conv_in,
+                conv_weight=conv_w,
+                conv_state=conv_state,
+                out=conv_out,
+                query_start_loc=qsl,
+                state_slot_ids=slot_ids,
+                state_is_fresh=is_fresh,
+                num_accepted_tokens=accepted,
+                num_seqs=num_seqs,
+                num_tokens=num_tokens,
+            ),
+        )
+        conv = SimpleNamespace(
+            plan=conv_plan,
+            x=conv_in,
+            conv_weight=conv_w,
+            conv_bias=None,
+            conv_state=conv_state,
+            out=conv_out,
+            query_start_loc=qsl,
+            state_slot_ids=slot_ids,
+            state_is_fresh=is_fresh,
+            num_accepted_tokens=accepted,
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+        )
+        query = GdnQuery(
+            gate_activation="silu",
+            qk_l2norm=True,
+            state_dtype="float32",
+            key_heads=H,
+            value_heads=H,
+            max_seqs=capacity,
+            max_tokens=tokens,
+            state_index_columns=W,
+            max_state_slots=slots,
+            null_state_index=0,
+            a_log_dtype="float32",
+            dt_bias_dtype="float32",
+            norm_weight_dtype="bfloat16",
+            state_indices_dtype="int64",
+            decay_mode="scalar_gdn",
+        )
+        binding = SimpleNamespace(
+            plan=SimpleNamespace(query=query),
+            a=a_t,
+            g=a_t,
+            b=b_t,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            recurrent_state=state,
+            query_start_loc=qsl,
+            state_indices=state_indices,
+            num_accepted_tokens=accepted,
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+            z=z_t,
+            output=out,
+            norm_weight=norm_w,
+            delta_cache=torch.zeros((slots, H, W, D), dtype=torch.float32, device=device),
+            keys_cache=torch.zeros((slots, H, W, D), dtype=torch.float32, device=device),
+            decay_cache=torch.zeros((slots, H, W), dtype=torch.float32, device=device),
+            q_norm_scratch=torch.zeros((capacity, H, W, D), dtype=torch.float32, device=device),
+        )
+        fp = fv.plan_kda_fused_verify(
+            query,
+            conv_plan,
+            conv_weight=conv_w,
+            norm_weight=norm_w,
+            conv_state=conv_state,
+            decay_mode="scalar_gdn",
+            round_normalized=True,
+            record_width=W,
+        )
+        with PreparationSession(
+            device=device, autotune=False, compile_workers=0, cache_dir=sub_cache
+        ) as sess:
+            sess.prepare(
+                (
+                    fp.request(
+                        name="sgdn_fv",
+                        prepare_call=lambda _s: PreparedCall(run=lambda: None, output=out),
+                    ),
+                )
+            )
+            prep = fv.prepare_kda_fused_verify(
+                binding, conv, plan=fp, decay_mode="scalar_gdn", round_normalized=True
+            )
+            conv_state.copy_(conv_state_init)
+            state.copy_(state_init)
+            out.fill_(float("nan"))
+            fv.run_kda_fused_verify(prep, scale=D**-0.5, eps=1e-6)
+            torch.cuda.synchronize()
+            return out.clone(), conv_state.clone(), state.clone()
+
+    try:
+        out_small, cs_small, st_small = _run_for_capacity(active_seqs, cache_dir / "small")
+        out_large, cs_large, st_large = _run_for_capacity(large_capacity, cache_dir / "large")
+        assert torch.isfinite(out_large).all()
+        assert torch.equal(out_large, out_small)
+        assert torch.equal(cs_large, cs_small)
+        assert torch.equal(st_large, st_small)
     finally:
         fv._compile_fused_verify.cache_clear()
         b12x_comp.clear_compile_cache()
