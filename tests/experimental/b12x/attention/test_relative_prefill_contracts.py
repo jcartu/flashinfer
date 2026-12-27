@@ -1532,6 +1532,97 @@ def test_autograd_dual_neg_conj_fabricated_binding_and_version_bump_cpu(monkeypa
     with pytest.raises(ValueError, match="different prepared"):
         rp_api.run(serve_bd1)
 
+    # Fast-path hit skips _validate_operands, scratch_specs, _check_no_overlap, and
+    # duplicate api.run _check_concrete_tensor while still rejecting post-bind geometry,
+    # scale, autograd, and wrong-length _raw_scratch mutations.
+    fast_inputs = _make_fake_inputs(state, total_q=2)
+    fast_bd = state.bind(plan=plan, **fast_inputs)
+    with monkeypatch.context() as mp_fast:
+        fail_validate = Mock(
+            side_effect=AssertionError("_validate_operands should not run on fast path")
+        )
+        fail_scratch = Mock(
+            side_effect=AssertionError("scratch_specs should not run on fast path")
+        )
+        fail_overlap = Mock(
+            side_effect=AssertionError("_check_no_overlap should not run on fast path")
+        )
+        fail_concrete = Mock(
+            side_effect=AssertionError(
+                "api._check_concrete_tensor should not run on bound fast path"
+            )
+        )
+        mp_fast.setattr(
+            prep.PreparedRelativePrefill, "_validate_operands", fail_validate
+        )
+        mp_fast.setattr(prep, "scratch_specs", fail_scratch)
+        mp_fast.setattr(prep, "_check_no_overlap", fail_overlap)
+        mp_fast.setattr(rp_api, "_check_concrete_tensor", fail_concrete)
+        assert rp_api.run(fast_bd) is fast_bd.gated
+        assert fail_validate.call_count == 0
+        assert fail_scratch.call_count == 0
+        assert fail_overlap.call_count == 0
+        assert fail_concrete.call_count == 0
+
+    # Post-bind requires_grad_(True) on output is still caught on the fast path.
+    grad_mut_bd = state.bind(plan=plan, **_make_fake_inputs(state, total_q=2))
+    grad_mut_bd.gated.requires_grad_(True)
+    with pytest.raises(RuntimeError, match="must not require grad"):
+        state.run(grad_mut_bd)
+
+    # Post-bind in-place stride/offset mutation via set_() falls back to full validation.
+    set_mut_bd = state_ns.bind(plan=plan_ns, **_make_fake_inputs(state_ns))
+    with torch._C.DisableTorchFunctionSubclass():
+        set_mut_bd.gated.set_(
+            set_mut_bd.gated.untyped_storage(), 0, (2, 4, 128), (0, 128, 1)
+        )
+    v_set0 = set_mut_bd.gated._version
+    with pytest.raises(ValueError, match="internal overlap"):
+        state_ns.run(set_mut_bd)
+    assert set_mut_bd.gated._version == v_set0
+
+    # Fabricated split Binding with wrong-length _raw_scratch raises a domain-specific ValueError.
+    bad_raw_scratch_bd = prep.Binding(
+        plan=plan,
+        q=bd.q,
+        k_cache=bd.k_cache,
+        v_cache=bd.v_cache,
+        page_table=bd.page_table,
+        lengths=bd.lengths,
+        cu_seqlens_q=bd.cu_seqlens_q,
+        bias=bd.bias,
+        gate=bd.gate,
+        sink=bd.sink,
+        gated=wrapped_gated,
+        o_part=bd.o_part,
+        lse_part=bd.lse_part,
+        softmax_scale=bd.softmax_scale,
+        _raw_scratch=(bd._raw_scratch[0],),
+    )
+    with pytest.raises(ValueError, match="_raw_scratch must contain 2 tensors"):
+        state.run(bad_raw_scratch_bd)
+
+    # dataclasses.replace resets init=False fast-path caches so mutated copies revalidate fully.
+    from dataclasses import replace as _dc_replace
+
+    replaced_scratch_bd = _dc_replace(fast_bd, _raw_scratch=(fast_bd._raw_scratch[0],))
+    assert replaced_scratch_bd._validated_geometry is None
+    with pytest.raises(ValueError, match="_raw_scratch must contain 2 tensors"):
+        state.run(replaced_scratch_bd)
+
+    replaced_scale_bd = _dc_replace(
+        fast_bd, softmax_scale=torch.tensor(fast_bd.softmax_scale)
+    )
+    with pytest.raises(TypeError, match="Python real number"):
+        state.run(replaced_scale_bd)
+
+    # Post-bind .data replacement mutating dtype (same ptr/shape/stride) falls back and rejects.
+    dtype_mut_bd = state_ns.bind(plan=plan_ns, **_make_fake_inputs(state_ns))
+    with torch._C.DisableTorchFunctionSubclass():
+        dtype_mut_bd.lengths.data = dtype_mut_bd.lengths.view(torch.float32)
+    with pytest.raises(ValueError, match="lengths must have dtype"):
+        state_ns.run(dtype_mut_bd)
+
 
 @pytest.mark.parametrize("split_kv", [False, True])
 def test_sm120_biased_interior_all_neg_inf_matches_fp32_reference(split_kv):
@@ -1848,16 +1939,13 @@ def test_sm120_version_bump_autograd_and_disjoint_storage(split_kv):
     torch.testing.assert_close(strided_out.float(), ref_strided, rtol=2e-2, atol=2.5e-2)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cuda_staged_window_total_length_exceeding_window_plus_qo_len():
     """Staged-window prefill clamps valid_lo to 0 when total KV length exceeds window_size + qo_len."""
-    if torch.cuda.get_device_capability()[0] < 12:
-        pytest.skip("requires SM120+")
+    device = _require_sm12x_cuda()
     from b12x.attention import relative_prefill as rp
     from b12x.attention.relative_prefill._tuning import RelativePrefillConfig
 
     torch.manual_seed(20261225)
-    device = torch.device("cuda:0")
     hq, hkv, D, P, rel_extent = 4, 2, 128, 64, 16
     window_left = 63
     window_size = window_left + 1

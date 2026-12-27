@@ -194,27 +194,35 @@ def _check_autograd_contract(
 ) -> None:
     grad_enabled = torch.is_grad_enabled()
     inference_enabled = torch.is_inference_mode_enabled()
+    dual_active = getattr(torch.autograd.forward_ad, "_current_level", 0) >= 0
     for name, tensor in outputs:
         if tensor.requires_grad:
             raise RuntimeError(f"relative_prefill {name} must not require grad")
-        if torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None:
+        if (
+            dual_active
+            and torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
+        ):
             raise RuntimeError(
                 f"relative_prefill does not support forward-mode AD dual tensors ({name})"
             )
-        if check_inference_mutation and tensor.is_inference() and not inference_enabled:
+        if check_inference_mutation and not inference_enabled and tensor.is_inference():
             raise RuntimeError(
                 f"relative_prefill cannot mutate inference tensor {name} outside torch.inference_mode()"
             )
-    for name, tensor in inputs:
-        if grad_enabled and tensor.requires_grad:
-            raise RuntimeError(
-                f"relative_prefill does not support autograd for {name}; "
-                "call under torch.no_grad() or torch.inference_mode()"
-            )
-        if torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None:
-            raise RuntimeError(
-                f"relative_prefill does not support forward-mode AD dual tensors ({name})"
-            )
+    if grad_enabled or dual_active:
+        for name, tensor in inputs:
+            if grad_enabled and tensor.requires_grad:
+                raise RuntimeError(
+                    f"relative_prefill does not support autograd for {name}; "
+                    "call under torch.no_grad() or torch.inference_mode()"
+                )
+            if (
+                dual_active
+                and torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
+            ):
+                raise RuntimeError(
+                    f"relative_prefill does not support forward-mode AD dual tensors ({name})"
+                )
 
 
 def _has_internal_overlap(tensor: torch.Tensor) -> bool:
@@ -530,6 +538,54 @@ def scratch_specs(query: RelativePrefillQuery, config: RelativePrefillConfig, de
     )
 
 
+def _capture_validated_geometry(
+    operands: tuple[torch.Tensor, ...], *, all_plain: bool
+) -> tuple[
+    tuple[
+        torch.Tensor,
+        int,
+        int,
+        torch.Size,
+        tuple[int, ...],
+        int,
+        torch.dtype,
+        torch.device,
+        torch.layout,
+    ],
+    ...,
+]:
+    if all_plain:
+        return tuple(
+            (
+                tensor,
+                tensor.data_ptr(),
+                tensor.untyped_storage().nbytes(),
+                tensor.shape,
+                tensor.stride(),
+                tensor.storage_offset(),
+                tensor.dtype,
+                tensor.device,
+                tensor.layout,
+            )
+            for tensor in operands
+        )
+    with torch._C.DisableTorchFunctionSubclass():
+        return tuple(
+            (
+                tensor,
+                tensor.data_ptr(),
+                tensor.untyped_storage().nbytes(),
+                tensor.shape,
+                tensor.stride(),
+                tensor.storage_offset(),
+                tensor.dtype,
+                torch.Tensor.device.__get__(tensor),
+                tensor.layout,
+            )
+            for tensor in operands
+        )
+
+
 @dataclass(frozen=True, kw_only=True)
 class Binding:
     plan: Plan
@@ -554,6 +610,41 @@ class Binding:
         default=(), repr=False, compare=False
     )
     _raw_sink: torch.Tensor | None = field(default=None, repr=False, compare=False)
+    _validated_geometry: (
+        tuple[
+            tuple[
+                torch.Tensor,
+                int,
+                int,
+                torch.Size,
+                tuple[int, ...],
+                int,
+                torch.dtype,
+                torch.device,
+                torch.layout,
+            ],
+            ...,
+        ]
+        | None
+    ) = field(default=None, init=False, repr=False, compare=False)
+    _validated_scale: float | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _all_plain_tensors: bool = field(
+        default=False, init=False, repr=False, compare=False
+    )
+    _validated_raw_scratch: tuple[torch.Tensor, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _validated_raw_sink: torch.Tensor | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _autograd_outputs: tuple[tuple[str, torch.Tensor], ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _autograd_inputs: tuple[tuple[str, torch.Tensor], ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
 
 @dataclass(frozen=True)
@@ -870,6 +961,10 @@ class PreparedRelativePrefill:
         )
         autograd_outputs = outputs
         if cfg.split_kv and raw_scratch:
+            if len(raw_scratch) != 2:
+                raise ValueError(
+                    f"split relative_prefill _raw_scratch must contain 2 tensors, got {len(raw_scratch)}"
+                )
             autograd_outputs = outputs + tuple(
                 zip(("o_part", "lse_part"), raw_scratch, strict=True)
             )
@@ -880,6 +975,84 @@ class PreparedRelativePrefill:
         )
         _check_no_overlap(outputs, inputs)
         return sink, scale
+
+    def _fast_path_matches(self, binding: Binding) -> bool:
+        snap = binding._validated_geometry
+        if (
+            binding._bound_state is not self
+            or snap is None
+            or binding._validated_scale is None
+            or binding._autograd_outputs is None
+            or binding._autograd_inputs is None
+            or binding._validated_raw_scratch is None
+            or type(binding.softmax_scale) is not float
+            or binding.softmax_scale != binding._validated_scale
+            or binding._raw_sink is not binding._validated_raw_sink
+            or len(binding._raw_scratch) != len(binding._validated_raw_scratch)
+            or any(
+                a is not b
+                for a, b in zip(binding._raw_scratch, binding._validated_raw_scratch)
+            )
+        ):
+            return False
+        cur = (
+            binding.q,
+            binding.k_cache,
+            binding.v_cache,
+            binding.page_table,
+            binding.lengths,
+            binding.cu_seqlens_q,
+            binding.bias,
+            binding.gate,
+            binding.sink,
+            binding.gated,
+            binding.o_part,
+            binding.lse_part,
+        )
+        if len(snap) != len(cur):
+            return False
+        if binding._all_plain_tensors:
+            for (
+                tensor,
+                (orig, ptr, nbytes, shape, stride, offset, dtype, dev, layout),
+            ) in zip(cur, snap):
+                if (
+                    tensor is not orig
+                    or tensor.data_ptr() != ptr
+                    or tensor.untyped_storage().nbytes() != nbytes
+                    or tensor.shape != shape
+                    or tensor.stride() != stride
+                    or tensor.storage_offset() != offset
+                    or tensor.dtype is not dtype
+                    or tensor.device != dev
+                    or tensor.layout is not layout
+                    or tensor.is_neg()
+                    or tensor.is_conj()
+                ):
+                    return False
+            return True
+        for tensor, (orig, _, _, _, _, _, _, _, _) in zip(cur, snap):
+            if tensor is not orig or tensor.device != self.device:
+                return False
+        with torch._C.DisableTorchFunctionSubclass():
+            for (
+                tensor,
+                (_, ptr, nbytes, shape, stride, offset, dtype, dev, layout),
+            ) in zip(cur, snap):
+                if (
+                    tensor.data_ptr() != ptr
+                    or tensor.untyped_storage().nbytes() != nbytes
+                    or tensor.shape != shape
+                    or tensor.stride() != stride
+                    or tensor.storage_offset() != offset
+                    or tensor.dtype is not dtype
+                    or torch.Tensor.device.__get__(tensor) != dev
+                    or tensor.layout is not layout
+                    or tensor.is_neg()
+                    or tensor.is_conj()
+                ):
+                    return False
+        return True
 
     def bind(
         self,
@@ -923,7 +1096,51 @@ class PreparedRelativePrefill:
         retained = (
             _RETAINED_PROGRAMS.get() if (in_plan_scope and not is_installed) else None
         )
-        return Binding(
+        raw_sink = sink if sink is not norm_sink else None
+        operands = (
+            q,
+            k_cache,
+            v_cache,
+            page_table,
+            lengths,
+            cu_seqlens_q,
+            bias,
+            gate,
+            norm_sink,
+            gated,
+            o_part,
+            lse_part,
+        )
+        all_plain = (
+            all(type(tensor) is torch.Tensor for tensor in operands)
+            and all(type(tensor) is torch.Tensor for tensor in raw_scratch)
+            and (raw_sink is None or type(raw_sink) is torch.Tensor)
+        )
+        inputs = (
+            ("q", q),
+            ("k_cache", k_cache),
+            ("v_cache", v_cache),
+            ("page_table", page_table),
+            ("lengths", lengths),
+            ("cu_seqlens_q", cu_seqlens_q),
+            ("bias", bias),
+            ("gate", gate),
+            ("sink", norm_sink),
+        )
+        autograd_inputs = (
+            inputs + (("sink", raw_sink),) if raw_sink is not None else inputs
+        )
+        outputs = (
+            (("gated", gated), ("o_part", o_part), ("lse_part", lse_part))
+            if self.config.split_kv
+            else (("gated", gated),)
+        )
+        autograd_outputs = (
+            outputs + tuple(zip(("o_part", "lse_part"), raw_scratch, strict=True))
+            if self.config.split_kv and raw_scratch
+            else outputs
+        )
+        binding = Binding(
             plan=plan,
             q=q,
             k_cache=k_cache,
@@ -941,33 +1158,53 @@ class PreparedRelativePrefill:
             _bound_state=self,
             _retained_ref=None if retained is None else weakref.ref(retained),
             _raw_scratch=raw_scratch,
-            _raw_sink=sink if sink is not norm_sink else None,
+            _raw_sink=raw_sink,
         )
+        object.__setattr__(
+            binding,
+            "_validated_geometry",
+            _capture_validated_geometry(operands, all_plain=all_plain),
+        )
+        object.__setattr__(binding, "_validated_scale", scale)
+        object.__setattr__(binding, "_all_plain_tensors", all_plain)
+        object.__setattr__(binding, "_validated_raw_scratch", raw_scratch)
+        object.__setattr__(binding, "_validated_raw_sink", raw_sink)
+        object.__setattr__(binding, "_autograd_outputs", autograd_outputs)
+        object.__setattr__(binding, "_autograd_inputs", autograd_inputs)
+        return binding
 
     def run(self, binding: Binding) -> torch.Tensor:
         if not isinstance(binding, Binding):
             raise TypeError("binding must be relative_prefill.Binding")
         self._validate_plan_identity(binding.plan, "binding.plan", binding=binding)
-        _, scale = self._validate_operands(
-            q=binding.q,
-            k_cache=binding.k_cache,
-            v_cache=binding.v_cache,
-            page_table=binding.page_table,
-            lengths=binding.lengths,
-            cu_seqlens_q=binding.cu_seqlens_q,
-            bias=binding.bias,
-            gate=binding.gate,
-            sink=binding.sink,
-            gated=binding.gated,
-            o_part=binding.o_part,
-            lse_part=binding.lse_part,
-            softmax_scale=binding.softmax_scale,
-            normalize_sink=False,
-            allow_none_scale=False,
-            check_inference_mutation=True,
-            raw_scratch=binding._raw_scratch,
-            raw_sink=binding._raw_sink,
-        )
+        if self._fast_path_matches(binding):
+            _check_autograd_contract(
+                binding._autograd_outputs,
+                binding._autograd_inputs,
+                check_inference_mutation=True,
+            )
+            scale = binding._validated_scale
+        else:
+            _, scale = self._validate_operands(
+                q=binding.q,
+                k_cache=binding.k_cache,
+                v_cache=binding.v_cache,
+                page_table=binding.page_table,
+                lengths=binding.lengths,
+                cu_seqlens_q=binding.cu_seqlens_q,
+                bias=binding.bias,
+                gate=binding.gate,
+                sink=binding.sink,
+                gated=binding.gated,
+                o_part=binding.o_part,
+                lse_part=binding.lse_part,
+                softmax_scale=binding.softmax_scale,
+                normalize_sink=False,
+                allow_none_scale=False,
+                check_inference_mutation=True,
+                raw_scratch=binding._raw_scratch,
+                raw_sink=binding._raw_sink,
+            )
         with torch.cuda.device(self.device):
             stream = current_cuda_stream()
             run_compiled(

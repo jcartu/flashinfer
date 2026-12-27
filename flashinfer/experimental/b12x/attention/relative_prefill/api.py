@@ -93,7 +93,16 @@ def run(binding: Binding) -> torch.Tensor:
         raise TypeError(
             f"binding.plan must be a Plan, got {type(binding.plan).__name__}"
         )
-    _check_concrete_tensor("q", binding.q)
+    snap = binding._validated_geometry
+    if (
+        binding._bound_state is None
+        or snap is None
+        or not snap
+        or binding.q is not snap[0][0]
+        or not isinstance(binding.q, torch.Tensor)
+        or binding.q.device.type != "cuda"
+    ):
+        _check_concrete_tensor("q", binding.q)
     return require_prepared(binding.plan, _COMPONENT, binding.q.device).run(binding)
 
 
