@@ -703,18 +703,24 @@ def _capture_binding_entries(
     binding: Binding,
     raw_scratch: tuple[tuple[str, torch.Tensor], ...] | None,
     raw_sink: torch.Tensor | None,
-) -> tuple[tuple, ...]:
-    entries = [
-        _capture_tensor_entry(attr, getattr(binding, attr))
-        for attr in _BINDING_TENSOR_ATTRS
-    ]
+    *,
+    internal_dummies: dict[str, torch.Tensor] | None = None,
+) -> tuple[tuple[tuple, ...], tuple[tuple[str, torch.Tensor], ...]]:
+    entries: list[tuple] = []
+    dummy_attrs: list[tuple[str, torch.Tensor]] = []
+    for attr in _BINDING_TENSOR_ATTRS:
+        tensor = getattr(binding, attr)
+        if internal_dummies is not None and tensor is internal_dummies.get(attr):
+            dummy_attrs.append((attr, tensor))
+        else:
+            entries.append(_capture_tensor_entry(attr, tensor))
     if raw_sink is not None and raw_sink is not binding.sink:
         entries.append(_capture_tensor_entry(None, raw_sink))
     if raw_scratch is not None:
         for slot_name, raw_buf in raw_scratch:
             if raw_buf is not getattr(binding, slot_name):
                 entries.append(_capture_tensor_entry(None, raw_buf))
-    return tuple(entries)
+    return tuple(entries), tuple(dummy_attrs)
 
 
 def _binding_entries_match_live(binding: Binding, entries: tuple[tuple, ...]) -> bool:
@@ -782,7 +788,10 @@ class Binding:
     )
     _validated_scale: float | None = field(default=None, repr=False, compare=False)
     _validated_entries: tuple[tuple, ...] | None = field(
-        default=None, repr=False, compare=False
+        default=None, init=False, repr=False, compare=False
+    )
+    _validated_dummy_attrs: tuple[tuple[str, torch.Tensor], ...] = field(
+        default=(), init=False, repr=False, compare=False
     )
     _validated_raw_scratch: tuple[tuple[str, torch.Tensor], ...] | None = field(
         default=None, repr=False, compare=False
@@ -1271,6 +1280,22 @@ class PreparedRelativeDecode:
             live_prepared,
         )
 
+    def _inactive_internal_dummies(self) -> dict[str, torch.Tensor]:
+        dummies: dict[str, torch.Tensor] = {}
+        if not self.config.split_kv:
+            dummies["o_part"] = self.dummy_part[0]
+            dummies["lse_part"] = self.dummy_part[1]
+        if self.query.is_window:
+            dummies["page_table"] = self.dummy_page_table
+            if self.query.commit_ring:
+                dummies["staged_k"] = self.dummy_staged
+                dummies["staged_v"] = self.dummy_staged
+        else:
+            dummies["state_rows"] = self.dummy_state_rows
+            dummies["staged_k"] = self.dummy_staged
+            dummies["staged_v"] = self.dummy_staged
+        return dummies
+
     def _fast_path_valid(self, binding: Binding) -> bool:
         if (
             binding._validated_state_ref is None
@@ -1331,12 +1356,15 @@ class PreparedRelativeDecode:
             or binding.softmax_scale != binding._validated_scale
         ):
             return False
-        if torch.autograd.forward_ad._current_level >= 0:
+        if getattr(torch.autograd.forward_ad, "_current_level", 0) >= 0:
             return False
         if torch.is_grad_enabled() and binding._has_grad_operand:
             return False
         if not torch.is_inference_mode_enabled() and binding._has_inference_writable:
             return False
+        for attr, expected_dummy in binding._validated_dummy_attrs:
+            if getattr(binding, attr) is not expected_dummy:
+                return False
         return _binding_entries_match_live(binding, binding._validated_entries)
 
     def bind(
@@ -1436,10 +1464,14 @@ class PreparedRelativeDecode:
             _has_grad_operand=has_grad,
             _has_inference_writable=has_inf_writable,
         )
-        entries = _capture_binding_entries(
-            binding, binding._validated_raw_scratch, binding._validated_raw_sink
+        entries, dummy_attrs = _capture_binding_entries(
+            binding,
+            binding._validated_raw_scratch,
+            binding._validated_raw_sink,
+            internal_dummies=self._inactive_internal_dummies(),
         )
         object.__setattr__(binding, "_validated_entries", entries)
+        object.__setattr__(binding, "_validated_dummy_attrs", dummy_attrs)
         return binding
 
     def run(self, binding: Binding) -> torch.Tensor:
@@ -1557,7 +1589,7 @@ class PreparedRelativeDecode:
             # so subsequent eager calls return to the fast path.
             if (
                 same_state
-                and torch.autograd.forward_ad._current_level < 0
+                and getattr(torch.autograd.forward_ad, "_current_level", 0) < 0
                 and sink_norm is binding.sink
                 and staged_k_t is binding.staged_k
                 and staged_v_t is binding.staged_v
@@ -1569,8 +1601,11 @@ class PreparedRelativeDecode:
                 refreshed_raw_scratch = (
                     tuple(active_raw_scratch) if active_raw_scratch else None
                 )
-                refreshed_entries = _capture_binding_entries(
-                    binding, refreshed_raw_scratch, raw_sink_active
+                refreshed_entries, refreshed_dummies = _capture_binding_entries(
+                    binding,
+                    refreshed_raw_scratch,
+                    raw_sink_active,
+                    internal_dummies=self._inactive_internal_dummies(),
                 )
                 object.__setattr__(binding, "_validated_scale", scale)
                 object.__setattr__(binding, "_validated_raw_sink", raw_sink_active)
@@ -1587,6 +1622,7 @@ class PreparedRelativeDecode:
                 object.__setattr__(binding, "_has_grad_operand", has_grad)
                 object.__setattr__(binding, "_has_inference_writable", has_inf_writable)
                 object.__setattr__(binding, "_validated_entries", refreshed_entries)
+                object.__setattr__(binding, "_validated_dummy_attrs", refreshed_dummies)
         exec_tensors = {
             "q": binding.q,
             "new_k": binding.new_k,

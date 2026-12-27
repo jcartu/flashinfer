@@ -424,6 +424,28 @@ def test_materialize_device_scoping_scratch_alignment_and_api_guards_cpu(
     assert events[2] == ("load_programs", torch.device("cuda", 3))
     assert events[-1] == ("exit", torch.device("cuda", 3))
 
+    # _capture_binding_entries tracks only inactive placeholder slots holding the
+    # matching internal dummy tensor by identity; a dummy repurposed in a live slot
+    # stays in entries for full metadata validation.
+    dummy_t = torch.empty((1,), dtype=torch.float32)
+    live_t = torch.empty((1,), dtype=torch.bfloat16)
+    fake_binding = SimpleNamespace(
+        **{attr: live_t for attr in prep_mod._BINDING_TENSOR_ATTRS}
+    )
+    fake_binding.o_part = dummy_t
+    fake_binding.lse_part = dummy_t
+    fake_binding.q = dummy_t
+    entries, dummy_attrs = prep_mod._capture_binding_entries(
+        fake_binding,
+        None,
+        None,
+        internal_dummies={"o_part": dummy_t, "lse_part": dummy_t},
+    )
+    entry_attrs = {entry[0] for entry in entries}
+    assert "o_part" not in entry_attrs and "lse_part" not in entry_attrs
+    assert "q" in entry_attrs
+    assert dict(dummy_attrs) == {"o_part": dummy_t, "lse_part": dummy_t}
+
 
 # ---------------------------------------------------------------------------
 # Live SM120 GPU regression tests
