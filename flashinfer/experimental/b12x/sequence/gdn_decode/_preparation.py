@@ -292,7 +292,7 @@ def compile_decode(query_payload, config_payload, ordinal):
                 NULL_STATE_INDEX=int(caps.null_state_index or 0),
                 num_warps=layout.recurrent_num_warps,
                 num_stages=3,
-                grid=(triton.cdiv(128, config.recurrent_block_v), n * caps.value_heads),
+                grid=(triton.cdiv(128, config.recurrent_block_v), caps.value_heads, n),
             )
         else:
             from ._cute_kernels import _compile, _compile_norm_tensors
@@ -536,7 +536,7 @@ class _GdnState:
         stride_r, stride_c = state_indices.stride()
         kda = self._kda
         if kda:
-            self.recurrent[(self._value_tiles, n * q.value_heads, 1)](
+            self.recurrent[(self._value_tiles, q.value_heads, n)](
                 mixed_qkv,
                 a,
                 b,

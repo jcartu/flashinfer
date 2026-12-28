@@ -59,9 +59,8 @@ def _packed_sequential_kda_decode_kernel(
     NULL_STATE_INDEX: tl.constexpr,
 ):
     value_tile = tl.program_id(0)
-    request_value_head = tl.program_id(1)
-    request = request_value_head // VALUE_HEADS
-    value_head = request_value_head % VALUE_HEADS
+    value_head = tl.program_id(1)
+    request = tl.program_id(2)
     key_head = value_head
 
     live_seqs = tl.load(num_seqs).to(tl.int32)
