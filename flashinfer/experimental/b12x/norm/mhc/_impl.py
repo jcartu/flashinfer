@@ -1624,7 +1624,7 @@ def _b12x_mhc_post_pre_impl(
         _state.query.block_k,
         _state.query.block_h,
     )
-    expected_m = _state.query.max_tokens
+    expected_m = None
     partials = None
     if binding is not None:
         if binding.state is not _state:
@@ -1651,20 +1651,14 @@ def _b12x_mhc_post_pre_impl(
         comb_out = binding.comb_buffer
         split_k = int(binding.state.query.split_k)
         pre_out = binding.pre_out
-        if (
-            expected_m is not None
-            and binding.expected_m is not None
-            and int(expected_m) != int(binding.expected_m)
-        ):
-            raise ValueError(
-                "expected_m does not match the mHC binding's expected_m: "
-                f"{expected_m} vs {binding.expected_m}"
-            )
-        if expected_m is None:
-            expected_m = binding.expected_m
+        expected_m = binding.expected_m
 
     tokens, hidden_size, _ = _validate_post_pre_inputs(residual, fn, hc_scale, hc_base)
-    expected_m = _canonicalize_mhc_expected_m(expected_m, min_tokens=tokens)
+    expected_m = _canonicalize_mhc_expected_m(
+        expected_m,
+        min_tokens=tokens,
+        max_tokens=int(_state.query.max_tokens),
+    )
     _validate_norm_weight(norm_weight, hidden_size=hidden_size, device=residual.device)
     pre_mix, pre_out = _lagged_mix_views(
         pre_mix,
