@@ -535,20 +535,20 @@ def emit_scatter(gOut, base, v0, v1, v2, v3, v4, v5, v6, v7):
 
 
 @cute.jit
-def stage_scatter_meta(sTok, sWt, gTok, gWt, m_base, m_valid, tidx, bm):
-    i32 = cutlass.Int32
-    assert bm & (bm - 1) == 0, (
-        f"bm={bm} is not a power of two, so the mask below is not a modulo"
-    )
-    slot = tidx & (bm - 1)
-    safe = min(slot, max(m_valid - i32(1), i32(0)))
-    keep = min(max(m_valid - slot, i32(0)), i32(1))
-    sTok[slot] = gTok[m_base + safe]
-    sWt[slot] = gWt[m_base + safe] * keep.to(cutlass.Float32)
+def stage_scatter_meta(sTok, sWt, gTok, gWt, m_base, m_valid, tidx, bm, mma_threads):
+    # Math warps occupy dense zero-based indices [0, mma_threads); unique ownership
+    # avoids redundant global loads and skips out-of-range padded slots.
+    for i in cutlass.range_constexpr((bm + mma_threads - 1) // mma_threads):
+        slot = tidx + i * mma_threads
+        if slot < m_valid:
+            sTok[slot] = gTok[m_base + slot]
+            sWt[slot] = gWt[m_base + slot]
 
 
 @cute.jit
-def smem_to_gmem_scatter(thr_s2r, sC, sTok, sWt, gOut, tile_mn, n_base, hidden):
+def smem_to_gmem_scatter(
+    thr_s2r, sC, sTok, sWt, gOut, tile_mn, n_base, hidden, m_valid
+):
     bm, bn = tile_mn
     f32 = cutlass.Float32
     tDsC = thr_s2r.partition_S(sC)
@@ -556,19 +556,20 @@ def smem_to_gmem_scatter(thr_s2r, sC, sTok, sWt, gOut, tile_mn, n_base, hidden):
     m_iters, n_iters = cute.size(tDsC, mode=[1]), cute.size(tDsC, mode=[2])
     for mi in cutlass.range_constexpr(m_iters):
         local = tDcD[0, mi, 0][0]
-        tok = sTok[local].to(cutlass.Int64)
-        w = sWt[local].to(f32)
-        for ni in cutlass.range_constexpr(n_iters):
-            src = tDsC[None, mi, ni]
-            reg = cute.make_fragment_like(src)
-            cute.autovec_copy(src, reg)
-            col = n_base + tDcD[0, mi, ni][1]
-            base = tok * hidden.to(cutlass.Int64) + col.to(cutlass.Int64)
-            v0, v1 = w * reg[0].to(f32), w * reg[1].to(f32)
-            v2, v3 = w * reg[2].to(f32), w * reg[3].to(f32)
-            v4, v5 = w * reg[4].to(f32), w * reg[5].to(f32)
-            v6, v7 = w * reg[6].to(f32), w * reg[7].to(f32)
-            emit_scatter(gOut, base, v0, v1, v2, v3, v4, v5, v6, v7)
+        if local < m_valid:
+            tok = sTok[local].to(cutlass.Int64)
+            w = sWt[local].to(f32)
+            for ni in cutlass.range_constexpr(n_iters):
+                src = tDsC[None, mi, ni]
+                reg = cute.make_fragment_like(src)
+                cute.autovec_copy(src, reg)
+                col = n_base + tDcD[0, mi, ni][1]
+                base = tok * hidden.to(cutlass.Int64) + col.to(cutlass.Int64)
+                v0, v1 = w * reg[0].to(f32), w * reg[1].to(f32)
+                v2, v3 = w * reg[2].to(f32), w * reg[3].to(f32)
+                v4, v5 = w * reg[4].to(f32), w * reg[5].to(f32)
+                v6, v7 = w * reg[6].to(f32), w * reg[7].to(f32)
+                emit_scatter(gOut, base, v0, v1, v2, v3, v4, v5, v6, v7)
 
 
 @cute.jit
@@ -596,19 +597,21 @@ def store_wg_scatter(
     cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
     rmem_to_smem(convert_acc(acc, out_dtype), thr_r2s, sC)
     m_base = tile.m_offset + tile.m_block * bm
+    m_valid = min(max(tile.m_boundary - m_base, i32(0)), i32(bm))
     stage_scatter_meta(
         sTok,
         sWt,
         gTok,
         gWt,
         m_base,
-        min(max(tile.m_boundary - m_base, i32(0)), i32(bm)),
+        m_valid,
         tidx,
         bm,
+        mma_threads,
     )
     cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
     smem_to_gmem_scatter(
-        thr_s2r, sC, sTok, sWt, gOut, (bm, bn), tile.n_block * bn, hidden
+        thr_s2r, sC, sTok, sWt, gOut, (bm, bn), tile.n_block * bn, hidden, m_valid
     )
     cute.arch.barrier(barrier_id=epi_bar_id, number_of_threads=mma_threads)
     cute.arch.mbarrier_arrive(epi_empty)

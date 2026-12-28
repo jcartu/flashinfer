@@ -424,3 +424,86 @@ def test_mxfp8_mxfp4_scale_dtype_cache_transition(op_name, first_dtype, monkeypa
         diff = calc_diff(actual.float(), expected.float())
         limit = 8e-3 if op_name in ("fc1", "fc1_q1") else 5e-3
         assert diff < limit, f"{scale_dtype}: calc_diff={diff:.6e}"
+
+
+@pytest.mark.parametrize("tile_m", [32, 64, 128])
+@pytest.mark.parametrize(
+    "case_name",
+    ["single_and_empty", "bm_minus_1", "bm_exact", "bm_plus_1"],
+)
+def test_fc2_finalize_mxfp8_mxfp4_ignores_nan_poisoned_tail(tile_m, case_name):
+    """Padded tail rows containing E4M3FN NaN bytes must not corrupt valid MXFP8xMXFP4 scattered tokens."""
+    skip_if_not_sm120()
+    from flashinfer.fused_moe import cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4
+
+    counts_map = {
+        "single_and_empty": [1, 0, 13, 0],
+        "bm_minus_1": [tile_m - 1],
+        "bm_exact": [tile_m],
+        "bm_plus_1": [tile_m + 1],
+    }
+    counts = counts_map[case_name]
+    hidden, inter = 512, 512
+    a_valid, a_sf, b, b_sf, offsets, gemm_ref = make_inputs(counts, hidden, inter)
+    routed_rows = int(offsets[-1].item())
+    tail_rows = tile_m + 32
+    total_rows = routed_rows + tail_rows
+    num_tokens = routed_rows + 8
+
+    perm = torch.randperm(routed_rows, device="cuda", dtype=torch.int32)
+    weights = torch.linspace(0.25, 1.0, routed_rows, device="cuda", dtype=torch.float32)
+
+    a_clean = torch.zeros((total_rows, inter), dtype=torch.float8_e4m3fn, device="cuda")
+    a_clean[:routed_rows].copy_(a_valid)
+
+    a_poison = torch.full(
+        (total_rows, inter), 0x7F, dtype=torch.uint8, device="cuda"
+    ).view(torch.float8_e4m3fn)
+    a_poison[:routed_rows].copy_(a_valid)
+
+    # Extend packed uint8 scale tensor across the allocated tail.
+    sf_i32 = a_sf.view(torch.int32)
+    extra_cols = compute_padded_offset(total_rows, len(counts)) + tile_m
+    sf_padded = torch.zeros((sf_i32.shape[0], extra_cols), dtype=torch.int32, device="cuda")
+    sf_padded[:, : sf_i32.shape[1]].copy_(sf_i32)
+    sf_u8 = sf_padded.view(torch.uint8)
+
+    out_clean = torch.zeros((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+    out_poison = torch.zeros((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
+
+    cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4(
+        a_clean,
+        sf_u8,
+        b,
+        b_sf,
+        offsets,
+        perm,
+        weights,
+        num_tokens,
+        out=out_clean,
+        tile=(tile_m, 128, 128),
+        tune=False,
+    )
+    cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4(
+        a_poison,
+        sf_u8,
+        b,
+        b_sf,
+        offsets,
+        perm,
+        weights,
+        num_tokens,
+        out=out_poison,
+        tile=(tile_m, 128, 128),
+        tune=False,
+    )
+    torch.cuda.synchronize()
+
+    expected = torch.zeros((num_tokens, hidden), dtype=torch.float32, device="cuda")
+    expected[perm.long()] = gemm_ref.float() * weights[:, None]
+
+    assert torch.isfinite(out_poison).all()
+    assert out_poison[:routed_rows].abs().sum().item() > 0
+    assert torch.equal(out_poison.view(torch.uint16), out_clean.view(torch.uint16))
+    assert calc_diff(out_poison[:routed_rows].float(), expected[:routed_rows]) < 5e-3
+    assert bool((out_poison[routed_rows:] == 0).all().item())
