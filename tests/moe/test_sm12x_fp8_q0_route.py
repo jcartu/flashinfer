@@ -208,7 +208,9 @@ def test_fp8_q0_route_int64_row_offsets_above_2_pow_31():
     _skip_if_not_sm120()
     free_bytes, _ = torch.cuda.mem_get_info()
     stride_m = 1 << 24
-    target_row = 128  # 128 * (1 << 24) == 2**31 elements (would wrap negative in int32!)
+    target_row = (
+        128  # 128 * (1 << 24) == 2**31 elements (would wrap negative in int32!)
+    )
     hidden_size = 256
     needed_elems = target_row * stride_m + hidden_size
     if free_bytes < needed_elems + (1 << 30):
@@ -227,7 +229,9 @@ def test_fp8_q0_route_int64_row_offsets_above_2_pow_31():
     q_flat = torch.empty((needed_elems,), device="cuda", dtype=torch.float8_e4m3fn)
     dst_rows = torch.tensor([[target_row]], device="cuda", dtype=torch.int32)
     scale_dst_rows = torch.tensor([[0]], device="cuda", dtype=torch.int32)
-    scale_out = torch.empty((hidden_size // TILE_K, 4), device="cuda", dtype=torch.float32)
+    scale_out = torch.empty(
+        (hidden_size // TILE_K, 4), device="cuda", dtype=torch.float32
+    )
 
     _fp8_q0_route_direct_kernel[(1, triton.cdiv(hidden_size, DIRECT_BLOCK_K))](
         x,

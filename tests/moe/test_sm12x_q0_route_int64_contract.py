@@ -36,7 +36,11 @@ def _collect_int64_vars(func: ast.FunctionDef) -> set[str]:
     widened: set[str] = set()
     assigns: list[tuple[str, ast.AST]] = []
     for node in ast.walk(func):
-        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
             assigns.append((node.targets[0].id, node.value))
     changed = True
     while changed:

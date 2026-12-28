@@ -173,7 +173,9 @@ def test_mxfp8_q0_route_int64_row_offsets_above_2_pow_31():
     _skip_if_not_sm120()
     free_bytes, _ = torch.cuda.mem_get_info()
     stride_m = 1 << 24
-    target_row = 128  # 128 * (1 << 24) == 2**31 elements (would wrap negative in int32!)
+    target_row = (
+        128  # 128 * (1 << 24) == 2**31 elements (would wrap negative in int32!)
+    )
     hidden_size = 512
     needed_elems = target_row * stride_m + hidden_size
     if free_bytes < needed_elems + (1 << 30):

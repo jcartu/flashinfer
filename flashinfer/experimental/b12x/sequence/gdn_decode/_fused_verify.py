@@ -239,7 +239,7 @@ class _FusedVerify:
             lower,
             eps,
         ).launch(
-            grid=(self.tiles, capacity, self.heads),
+            grid=(self.tiles, self.heads, capacity),
             block=(self.block_v * 8, 1, 1),
             cluster=(self.tiles, 1, 1),
             stream=stream,
@@ -283,11 +283,11 @@ class _FusedVerify:
         lower: Float32,
         eps: Float32,
     ):
-        tile, request, head = cute.arch.block_idx()
+        tile, head, request = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
         tile = Int32(tile)
-        request = Int32(request)
         head = Int32(head)
+        request = Int32(request)
         tid = Int32(tid)
         lane = tid % 32
         warp = tid // 32
@@ -743,7 +743,7 @@ class _ScalarGdnFusedVerify:
             scale,
             eps,
         ).launch(
-            grid=(self.tiles, capacity, self.key_heads),
+            grid=(self.tiles, self.key_heads, capacity),
             block=(self.block_v * 8, 1, 1),
             cluster=(self.tiles, 1, 1),
             stream=stream,
@@ -790,11 +790,11 @@ class _ScalarGdnFusedVerify:
         scale: Float32,
         eps: Float32,
     ):
-        tile, request, key_head = cute.arch.block_idx()
+        tile, key_head, request = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
         tile = Int32(tile)
-        request = Int32(request)
         key_head = Int32(key_head)
+        request = Int32(request)
         tid = Int32(tid)
         lane = tid % 32
         warp = tid // 32
@@ -1621,7 +1621,7 @@ class _ScalarGdnVRecurrenceNormPdl:
         )
         if cutlass.const_expr(self.tiles > 1):
             launch_call.launch(
-                grid=(self.tiles, capacity, Int32(self.value_heads)),
+                grid=(self.tiles, Int32(self.value_heads), capacity),
                 block=(self.threads, 1, 1),
                 cluster=(self.tiles, 1, 1),
                 use_pdl=self.use_pdl,
@@ -1629,7 +1629,7 @@ class _ScalarGdnVRecurrenceNormPdl:
             )
         else:
             launch_call.launch(
-                grid=(1, capacity, Int32(self.value_heads)),
+                grid=(1, Int32(self.value_heads), capacity),
                 block=(self.threads, 1, 1),
                 use_pdl=self.use_pdl,
                 stream=stream,
@@ -1677,11 +1677,11 @@ class _ScalarGdnVRecurrenceNormPdl:
         token_capacity: Int32,
         eps: Float32,
     ):
-        tile_x, request_x, head_x = cute.arch.block_idx()
+        tile_x, head_x, request_x = cute.arch.block_idx()
         tid_x, _, _ = cute.arch.thread_idx()
         tile = Int32(tile_x)
-        request = Int32(request_x)
         head = Int32(head_x)
+        request = Int32(request_x)
         key_head = head // Int32(self.group_size)
         tid = Int32(tid_x)
         lane = tid % Int32(32)

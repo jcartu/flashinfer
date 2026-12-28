@@ -19,6 +19,15 @@ _KERNEL_PATH = (
     / "gdn_decode"
     / "_fused_verify.py"
 )
+_RECOVERY_PATH = (
+    pathlib.Path(__file__).resolve().parents[4]
+    / "flashinfer"
+    / "experimental"
+    / "b12x"
+    / "sequence"
+    / "gdn_decode"
+    / "_recovery.py"
+)
 
 
 def _find_func(
@@ -91,18 +100,53 @@ def test_gdn_fused_verify_evict_first_source_contract() -> None:
 
 
 def test_gdn_fused_verify_3d_grid_avoids_grid_y_overflow() -> None:
-    """Pure-CPU AST check that fused verify maps (tiles, capacity, heads) to 3D grid dims."""
-    src = _KERNEL_PATH.read_text(encoding="utf-8")
-    tree = ast.parse(src, filename=str(_KERNEL_PATH))
+    """Pure-CPU AST check that fused verify and KDA recovery verify map (tiles, heads, capacity)."""
+    fv_tree = ast.parse(
+        _KERNEL_PATH.read_text(encoding="utf-8"), filename=str(_KERNEL_PATH)
+    )
+    rec_tree = ast.parse(
+        _RECOVERY_PATH.read_text(encoding="utf-8"), filename=str(_RECOVERY_PATH)
+    )
 
-    for cls_name, expected_xs, expected_z, expected_unpack in (
-        ("_FusedVerify", ("self.tiles",), "self.heads", ("tile", "request", "head")),
-        ("_ScalarGdnFusedVerify", ("self.tiles",), "self.key_heads", ("tile", "request", "key_head")),
+    for (
+        tree,
+        cls_name,
+        expected_xs,
+        expected_y,
+        expected_clusters,
+        expected_unpack,
+    ) in (
         (
+            fv_tree,
+            "_FusedVerify",
+            ("self.tiles",),
+            "self.heads",
+            (("self.tiles", "1", "1"),),
+            ("tile", "head", "request"),
+        ),
+        (
+            fv_tree,
+            "_ScalarGdnFusedVerify",
+            ("self.tiles",),
+            "self.key_heads",
+            (("self.tiles", "1", "1"),),
+            ("tile", "key_head", "request"),
+        ),
+        (
+            fv_tree,
             "_ScalarGdnVRecurrenceNormPdl",
             ("self.tiles", "1"),
             "Int32(self.value_heads)",
-            ("tile_x", "request_x", "head_x"),
+            (("self.tiles", "1", "1"), None),
+            ("tile_x", "head_x", "request_x"),
+        ),
+        (
+            rec_tree,
+            "_Verify",
+            ("128 // self.block_v",),
+            "self.heads",
+            (None,),
+            ("tile", "head", "request"),
         ),
     ):
         call_fn = _find_func(tree, "__call__", class_name=cls_name)
@@ -117,19 +161,30 @@ def test_gdn_fused_verify_3d_grid_avoids_grid_y_overflow() -> None:
             f"Expected {len(expected_xs)} .launch() sites in {cls_name}.__call__, got {len(launch_calls)}"
         )
         got_xs: list[str] = []
-        for launch_call in launch_calls:
+        for launch_call, expected_cluster in zip(
+            launch_calls, expected_clusters, strict=True
+        ):
             kw_map = {kw.arg: kw.value for kw in launch_call.keywords}
             grid_tuple = kw_map.get("grid")
             assert isinstance(grid_tuple, ast.Tuple) and len(grid_tuple.elts) == 3
             got_xs.append(ast.unparse(grid_tuple.elts[0]))
-            assert ast.unparse(grid_tuple.elts[1]) == "capacity"
-            assert ast.unparse(grid_tuple.elts[2]) == expected_z
-            if "cluster" in kw_map:
-                cluster_tuple = kw_map["cluster"]
-                assert isinstance(cluster_tuple, ast.Tuple) and len(cluster_tuple.elts) == 3
-                assert ast.unparse(cluster_tuple.elts[1]) == "1"
-                assert ast.unparse(cluster_tuple.elts[2]) == "1"
-        assert tuple(got_xs) == expected_xs, f"{cls_name} grid.x mismatch: {got_xs} != {expected_xs}"
+            assert ast.unparse(grid_tuple.elts[1]) == expected_y
+            assert ast.unparse(grid_tuple.elts[2]) == "capacity"
+            if expected_cluster is None:
+                assert "cluster" not in kw_map
+            else:
+                cluster_tuple = kw_map.get("cluster")
+                assert (
+                    isinstance(cluster_tuple, ast.Tuple)
+                    and len(cluster_tuple.elts) == 3
+                )
+                assert (
+                    tuple(ast.unparse(e) for e in cluster_tuple.elts)
+                    == expected_cluster
+                )
+        assert tuple(got_xs) == expected_xs, (
+            f"{cls_name} grid.x mismatch: {got_xs} != {expected_xs}"
+        )
 
         kernel_fn = _find_func(tree, "kernel", class_name=cls_name)
         block_idx_assigns = [
@@ -146,6 +201,21 @@ def test_gdn_fused_verify_3d_grid_avoids_grid_y_overflow() -> None:
         assert got_unpack == expected_unpack, (
             f"{cls_name} must unpack {expected_unpack}, got {got_unpack}"
         )
+
+    rec_specs: dict[str, list[int]] = {}
+    for node in ast.walk(rec_tree):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "from_key"
+            and len(node.args) >= 2
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, int)
+        ):
+            rec_specs.setdefault(node.args[0].value, []).append(node.args[1].value)
+    assert rec_specs.get("sequence.gdn_decode.kda_verify_records") == [4]
 
 
 def _require_sm12x_gpu():
@@ -536,7 +606,8 @@ def test_fused_verify_3d_grid_exceeds_grid_y_65535_limit(
     conv_in = torch.randn((tokens, channels), dtype=torch.bfloat16, device=device) * 0.2
     conv_w = torch.randn((channels, 4), dtype=torch.bfloat16, device=device) * 0.2
     conv_state_init = (
-        torch.randn((slots, channels, 3 + W - 1), dtype=torch.bfloat16, device=device) * 0.2
+        torch.randn((slots, channels, 3 + W - 1), dtype=torch.bfloat16, device=device)
+        * 0.2
     )
     state_init = torch.randn((slots, H, D, D), dtype=torch.float32, device=device) * 0.1
     a_t = torch.randn((tokens, H), dtype=torch.bfloat16, device=device) * 0.2
@@ -566,7 +637,9 @@ def test_fused_verify_3d_grid_exceeds_grid_y_65535_limit(
         conv_out = torch.empty_like(conv_in)
         conv_state = conv_state_init.clone()
         state = state_init.clone()
-        out = torch.full((tokens, H, D), float("nan"), dtype=torch.bfloat16, device=device)
+        out = torch.full(
+            (tokens, H, D), float("nan"), dtype=torch.bfloat16, device=device
+        )
 
         conv_caps = short_conv.Caps(
             device=device,
@@ -642,10 +715,16 @@ def test_fused_verify_3d_grid_exceeds_grid_y_65535_limit(
             z=z_t,
             output=out,
             norm_weight=norm_w,
-            delta_cache=torch.zeros((slots, H, W, D), dtype=torch.float32, device=device),
-            keys_cache=torch.zeros((slots, H, W, D), dtype=torch.float32, device=device),
+            delta_cache=torch.zeros(
+                (slots, H, W, D), dtype=torch.float32, device=device
+            ),
+            keys_cache=torch.zeros(
+                (slots, H, W, D), dtype=torch.float32, device=device
+            ),
             decay_cache=torch.zeros((slots, H, W), dtype=torch.float32, device=device),
-            q_norm_scratch=torch.zeros((capacity, H, W, D), dtype=torch.float32, device=device),
+            q_norm_scratch=torch.zeros(
+                (capacity, H, W, D), dtype=torch.float32, device=device
+            ),
         )
         fp = fv.plan_kda_fused_verify(
             query,
@@ -664,7 +743,9 @@ def test_fused_verify_3d_grid_exceeds_grid_y_65535_limit(
                 (
                     fp.request(
                         name="sgdn_fv",
-                        prepare_call=lambda _s: PreparedCall(run=lambda: None, output=out),
+                        prepare_call=lambda _s: PreparedCall(
+                            run=lambda: None, output=out
+                        ),
                     ),
                 )
             )
@@ -679,8 +760,12 @@ def test_fused_verify_3d_grid_exceeds_grid_y_65535_limit(
             return out.clone(), conv_state.clone(), state.clone()
 
     try:
-        out_small, cs_small, st_small = _run_for_capacity(active_seqs, cache_dir / "small")
-        out_large, cs_large, st_large = _run_for_capacity(large_capacity, cache_dir / "large")
+        out_small, cs_small, st_small = _run_for_capacity(
+            active_seqs, cache_dir / "small"
+        )
+        out_large, cs_large, st_large = _run_for_capacity(
+            large_capacity, cache_dir / "large"
+        )
         assert torch.isfinite(out_large).all()
         assert torch.equal(out_large, out_small)
         assert torch.equal(cs_large, cs_small)

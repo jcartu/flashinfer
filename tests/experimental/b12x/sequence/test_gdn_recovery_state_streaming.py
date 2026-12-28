@@ -72,7 +72,7 @@ def test_gdn_recovery_state_streaming_source_contract() -> None:
     assert "_ld_global_cs_f32" in commit_calls
     assert "_st_global_cs_f32" in commit_calls
 
-    assert '"sequence.gdn_decode.kda_verify_records", 3, key' in src
+    assert '"sequence.gdn_decode.kda_verify_records", 4, key' in src
     assert '"sequence.gdn_decode.kda_commit_records", 2, key' in src
 
 
@@ -306,5 +306,132 @@ def test_gdn_recovery_state_streaming_sass_zero_spill_and_graph(
                 elif has_ldg:
                     verify_ok += 1
         assert verify_ok == 2 and commit_ok == 2
+    finally:
+        b12x_comp.clear_compile_cache()
+
+
+def test_gdn_recovery_verify_3d_grid_exceeds_grid_y_65535_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
+) -> None:
+    """Execute _recovery._Verify with capacity * heads > 65535 on SM12x and verify parity."""
+    torch = _require_sm12x_gpu()
+    from types import SimpleNamespace
+
+    import b12x._lib.compiler as b12x_comp
+    from b12x.sequence import gdn_decode as gdn
+    from b12x.sequence.gdn_decode import _recovery as recovery_mod
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    torch.cuda.set_device(device)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    monkeypatch.setenv("B12X_COMPILE_CACHE_DIR", str(cache_dir))
+    b12x_comp.clear_compile_cache()
+
+    H, W = 32, 2
+    active_seqs = 2
+    large_capacity = 2049  # 2049 * 32 = 65568 > CUDA 65535 gridDim.y limit
+    slots = active_seqs + 2
+    tokens = active_seqs * W
+    torch.manual_seed(91)
+    mixed_qkv = (
+        torch.randn((tokens, 3 * H * 128), dtype=torch.bfloat16, device=device) * 0.2
+    )
+    raw_g = torch.randn((tokens, H, 128), dtype=torch.bfloat16, device=device) * 0.2
+    raw_beta = torch.randn((tokens, H), dtype=torch.bfloat16, device=device) * 0.2
+    z = torch.randn((tokens, H, 128), dtype=torch.bfloat16, device=device) * 0.2
+    a_log = torch.randn((H,), dtype=torch.float32, device=device) * 0.2
+    dt_bias = torch.randn((H, 128), dtype=torch.float32, device=device) * 0.1
+    norm_w = (
+        1.0 + torch.randn((128,), dtype=torch.float32, device=device) * 0.05
+    ).contiguous()
+    state_init = (
+        torch.randn((slots, H, 128, 128), dtype=torch.float32, device=device) * 0.1
+    )
+
+    def _run_verify(capacity: int):
+        qsl = torch.full((capacity + 1,), tokens, dtype=torch.int32, device=device)
+        qsl[0] = 0
+        qsl[1] = W
+        qsl[2] = tokens
+        state_idx = torch.zeros((capacity, W), dtype=torch.int32, device=device)
+        state_idx[0] = 1
+        state_idx[1] = 2
+        accepted = torch.zeros((capacity,), dtype=torch.int32, device=device)
+        accepted[0] = 1
+        accepted[1] = 1
+        num_seqs = torch.tensor([active_seqs], dtype=torch.int32, device=device)
+        num_tokens = torch.tensor([tokens], dtype=torch.int32, device=device)
+        out = torch.full(
+            (tokens, H, 128), float("nan"), dtype=torch.bfloat16, device=device
+        )
+        corr = torch.zeros((slots, H, W, 128), dtype=torch.float32, device=device)
+        kg = torch.zeros((slots, H, W, 256), dtype=torch.bfloat16, device=device)
+        state = state_init.clone()
+        caps = gdn.Caps(
+            device=device,
+            max_tokens=tokens,
+            max_seqs=capacity,
+            max_state_slots=slots,
+            key_heads=H,
+            value_heads=H,
+            state_dtype=torch.float32,
+            gate_activation="sigmoid",
+            state_index_columns=W,
+            null_state_index=0,
+            recover_speculative_state=True,
+        )
+        inv = gdn.invocation_from_tensors(
+            caps,
+            mixed_qkv=mixed_qkv,
+            raw_g=raw_g,
+            raw_beta=raw_beta,
+            z=z,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            norm_weight=norm_w,
+            recurrent_state=state,
+            query_start_loc=qsl,
+            state_indices=state_idx,
+            num_accepted_tokens=accepted,
+            num_seqs=num_seqs,
+            num_tokens=num_tokens,
+            output=out,
+            correction_cache=corr,
+            kg_cache=kg,
+        )
+        query = gdn.plan(caps, invocation=inv).query
+        v_bind = SimpleNamespace(
+            mixed_qkv=mixed_qkv,
+            raw_g=raw_g,
+            raw_beta=raw_beta,
+            A_log=a_log,
+            dt_bias=dt_bias,
+            recurrent_state=state,
+            query_start_loc=qsl,
+            state_indices=state_idx,
+            num_seqs=num_seqs,
+            output=out,
+            correction_cache=corr,
+            kg_cache=kg,
+        )
+        verify_fn, _ = recovery_mod.compile_recovery(
+            query, SimpleNamespace(recurrent_block_v=16)
+        )
+        verify_fn(v_bind, scale=128**-0.5, lower_bound=-5.0)
+        torch.cuda.synchronize()
+        return out.clone(), corr.clone(), kg.clone()
+
+    try:
+        out_small, corr_small, kg_small = _run_verify(active_seqs)
+        out_large, corr_large, kg_large = _run_verify(large_capacity)
+        assert torch.isfinite(out_large).all() and out_large.abs().sum().item() > 0
+        assert corr_large[1:3].abs().sum().item() > 0
+        assert kg_large[1:3].abs().sum().item() > 0
+        assert (corr_large[0] == 0).all() and (corr_large[3] == 0).all()
+        assert (kg_large[0] == 0).all() and (kg_large[3] == 0).all()
+        assert torch.equal(out_large, out_small)
+        assert torch.equal(corr_large, corr_small)
+        assert torch.equal(kg_large, kg_small)
     finally:
         b12x_comp.clear_compile_cache()

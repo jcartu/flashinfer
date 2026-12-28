@@ -120,7 +120,7 @@ class _Verify:
             scale,
             lower,
         ).launch(
-            grid=(128 // self.block_v, capacity * self.heads, 1),
+            grid=(128 // self.block_v, self.heads, capacity),
             block=(self.block_v * 8, 1, 1),
             stream=stream,
         )
@@ -154,10 +154,10 @@ class _Verify:
         # are loaded before the recurrence, so the per-token chain reads only shared
         # memory and registers. Each value keeps the per-token arithmetic: the same
         # lanes, reductions and operation order.
-        tile, request_head, _ = cute.arch.block_idx()
+        tile, head, request = cute.arch.block_idx()
         tid, _, _ = cute.arch.thread_idx()
-        request = Int32(request_head) // self.heads
-        head = Int32(request_head) % self.heads
+        head = Int32(head)
+        request = Int32(request)
         tid = Int32(tid)
         lane = tid % 32
         warp = tid // 32
@@ -526,7 +526,7 @@ def compile_recovery(query, config):
         Float32(-5.0),
         current_cuda_stream(),
         compile_spec=KernelCompileSpec.from_key(
-            "sequence.gdn_decode.kda_verify_records", 3, key
+            "sequence.gdn_decode.kda_verify_records", 4, key
         ),
     )
     ctypes = (Int64,) * 6 + (a_type, bias_type, index_type) + (Int32,) * 4
