@@ -312,8 +312,11 @@ def _map_indexed_pages_args(
         use_request_ids = Int32(0)
 
     output = storage.as_strided((rows, width), (width, 1))
-    if page_table.stride(0) == 0:
-        table_flat = page_table.as_strided((page_table.shape[1],), (1,))
+    if page_table.stride(0) == 0 and (
+        page_table.stride(1) == 1 or page_table.shape[1] <= 1
+    ):
+        span = int(page_table.shape[1]) if page_table.shape[0] > 0 else 0
+        table_flat = page_table.as_strided((span,), (1,))
     elif page_table.is_contiguous():
         table_flat = page_table.view(-1)
     elif page_table.stride(1) == 1 and page_table.stride(0) >= page_table.shape[1]:
