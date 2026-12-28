@@ -6,14 +6,11 @@ import ast
 import pathlib
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
-_EPILOGUE_PATH = (
-    _ROOT
-    / "flashinfer"
-    / "fused_moe"
-    / "cute_dsl"
-    / "blackwell_sm12x"
-    / "_moe_utils"
-    / "moe_epilogue.py"
+_SM12X_DIR = _ROOT / "flashinfer" / "fused_moe" / "cute_dsl" / "blackwell_sm12x"
+_EPILOGUE_PATH = _SM12X_DIR / "_moe_utils" / "moe_epilogue.py"
+_FC2_FINALIZE_PATHS = (
+    _SM12X_DIR / "moe_fp8_fc2_finalize.py",
+    _SM12X_DIR / "moe_mxfp8_mxfp4_fc2_finalize.py",
 )
 
 
@@ -98,3 +95,23 @@ def test_sm12x_moe_scatter_predicates_padded_rows() -> None:
         "cute.arch.barrier",
         "cute.arch.mbarrier_arrive",
     ]
+
+
+def test_sm12x_moe_fc2_finalize_exports_predicated_scatter_capability() -> None:
+    """Verify both SM12x FC2 finalize public modules export SUPPORTS_PREDICATED_FC2_SCATTER = True."""
+    for path in _FC2_FINALIZE_PATHS:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        found_true = False
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                if any(
+                    isinstance(t, ast.Name)
+                    and t.id == "SUPPORTS_PREDICATED_FC2_SCATTER"
+                    for t in stmt.targets
+                ):
+                    assert (
+                        isinstance(stmt.value, ast.Constant)
+                        and stmt.value.value is True
+                    ), f"Expected literal True in {path}"
+                    found_true = True
+        assert found_true, f"SUPPORTS_PREDICATED_FC2_SCATTER = True missing in {path}"

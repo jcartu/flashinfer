@@ -37,6 +37,9 @@ TILES = ((128, GRAN_N), (64, GRAN_N), (32, GRAN_N))
 BK = GRAN_K
 EPIS = SCATTER_EPIS
 DEFAULT_EPI = EpiMethod.WG_SCATTER
+# Signals that WG_SCATTER predicates padded tile rows on local < m_valid,
+# allowing callers to leave unwritten activation tail rows uninitialized.
+SUPPORTS_PREDICATED_FC2_SCATTER = True
 
 
 def resolve_stage(tile, epi=DEFAULT_EPI):
