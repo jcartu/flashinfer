@@ -424,6 +424,307 @@ def test_isocast_validation_rejects_invalid_inputs():
                 max_pages_per_req=4,
             )
         )
+    # CUDA grid.y bounds in validate_query (decode-only plans may exceed transform's 262140 cap)
+    validate_query(
+        IsoCastQuery(
+            num_q_heads=8,
+            num_kv_heads=2,
+            head_dim=128,
+            max_batch=1,
+            max_pages_per_req=65535,
+            max_exact_tokens=262141,
+            include_pack=False,
+        )
+    )
+    validate_query(
+        IsoCastQuery(
+            num_q_heads=8,
+            num_kv_heads=2,
+            head_dim=128,
+            max_batch=1,
+            max_pages_per_req=16383,
+            max_exact_tokens=0,
+            mode="ceiling",
+            include_pack=False,
+        )
+    )
+    with pytest.raises(ValueError, match="max_pages_per_req"):
+        validate_query(
+            IsoCastQuery(
+                num_q_heads=8,
+                num_kv_heads=2,
+                head_dim=128,
+                max_batch=1,
+                max_pages_per_req=16384,
+                max_exact_tokens=0,
+                mode="ceiling",
+                include_pack=False,
+            )
+        )
+    with pytest.raises(ValueError, match="max_pages_per_req"):
+        validate_query(
+            IsoCastQuery(
+                num_q_heads=8,
+                num_kv_heads=2,
+                head_dim=128,
+                max_batch=1,
+                max_pages_per_req=65536,
+                max_exact_tokens=192,
+            )
+        )
+    q_16384 = IsoCastQuery(
+        num_q_heads=8,
+        num_kv_heads=1,
+        head_dim=128,
+        max_batch=1,
+        max_pages_per_req=16384,
+        max_exact_tokens=0,
+        mode="balanced",
+        include_pack=False,
+    )
+    with pytest.raises(ValueError, match="page_tiled=False"):
+        validate_config(q_16384, IsoCastConfig(page_tiled=False))
+    validate_config(q_16384, IsoCastConfig(page_tiled=True))
+
+    # Above 16383 pages, SM120 defaults, tuning choices, and pack compile configs
+    # must stay valid (page_tiled=True) and within CUDA's 65535 Pass-2 grid.y limit.
+    from b12x.preparation import FrozenMapping
+
+    dev_sm120 = _fake_device(188, cc=(12, 0))
+    for pages in (17000, 65535):
+        for effort in ("off", "default", "audit"):
+            q_large = IsoCastQuery(
+                num_q_heads=8,
+                num_kv_heads=1,
+                head_dim=128,
+                max_batch=1,
+                max_pages_per_req=pages,
+                max_exact_tokens=192,
+                mode="balanced",
+                include_pack=True,
+                autotune_effort=effort,
+            )
+            validate_query(q_large)
+            dcfg = default_config(q_large, dev_sm120)
+            assert dcfg.page_tiled is True
+            validate_config(q_large, dcfg, dev_sm120)
+            choices = tuple(
+                cfg for _, cfg in ISOCAST_TUNING.choices(q_large, dev_sm120)
+            )
+            assert dcfg in choices
+            for cfg in choices:
+                assert cfg.page_tiled is True
+                validate_config(q_large, cfg, dev_sm120)
+                _, _, _, k_loc = resolve_splits(
+                    bh=q_large.max_bh,
+                    cells=q_large.max_cells_per_req,
+                    t_ex=q_large.max_exact_tokens,
+                    head_dim=q_large.head_dim,
+                    num_sms=188,
+                    config=cfg,
+                )
+                m2, _, _, _ = resolve_pass2_grid(
+                    bh=q_large.max_bh,
+                    cells=q_large.max_cells_per_req,
+                    head_dim=q_large.head_dim,
+                    num_sms=188,
+                    k_loc=k_loc,
+                    page_tiled=cfg.page_tiled,
+                )
+                assert m2 <= 65535
+        plan_large = isocast.plan(
+            isocast.Caps(
+                device="cuda:0",
+                num_q_heads=8,
+                num_kv_heads=1,
+                head_dim=128,
+                max_batch=1,
+                max_pages_per_req=pages,
+                max_exact_tokens=192,
+                mode="balanced",
+                include_pack=True,
+            )
+        )
+        jobs = plan_large._compile_jobs(IsoCastConfig(page_tiled=True), dev_sm120)
+        assert len(jobs) == 2
+        for job in jobs:
+            job_query = IsoCastQuery(**dict(job.args[0]))
+            job_cfg = IsoCastConfig.from_config(FrozenMapping(job.args[1]))
+            validate_query(job_query)
+            validate_config(job_query, job_cfg, dev_sm120)
+
+
+def test_isocast_rejects_overlapping_output_strides_aliasing_and_grid_overflow():
+    from b12x.attention.isocast._preparation import PreparedIsoCast, _check_no_alias
+
+    query = IsoCastQuery(
+        num_q_heads=8,
+        num_kv_heads=2,
+        head_dim=64,
+        max_batch=2,
+        max_pages_per_req=4,
+        max_exact_tokens=192,
+        mode="balanced",
+        include_pack=True,
+    )
+    cfg = IsoCastConfig()
+    state = PreparedIsoCast(
+        query=query,
+        config=cfg,
+        device=torch.device("cpu"),
+        num_sms=48,
+        decode_programs={},
+        pack_programs={},
+        dummy_buf=torch.zeros((16,), dtype=torch.int64),
+        zero_bh=torch.zeros((query.max_bh,), dtype=torch.float32),
+        bisect_ax_plain=torch.zeros((2 * query.head_dim,), dtype=torch.float32),
+        bisect_ax_phase=torch.zeros((2 * query.head_dim,), dtype=torch.float32),
+    )
+
+    k_in = torch.zeros((1, 2, 8, 64), dtype=torch.bfloat16)
+    v_in = torch.zeros((1, 2, 8, 64), dtype=torch.bfloat16)
+    signs = torch.ones((64,), dtype=torch.float32)
+
+    # Zero head stride via expand() on both writable k_out and v_out must be rejected.
+    k_out_exp = torch.empty((1, 1, 8, 64), dtype=torch.bfloat16).expand(1, 2, 8, 64)
+    v_out_exp = torch.empty((1, 1, 8, 64), dtype=torch.bfloat16).expand(1, 2, 8, 64)
+    with pytest.raises(ValueError, match="k_out/v_out stride"):
+        state.transform_exact(
+            k_in=k_in,
+            v_in=v_in,
+            signs=signs,
+            k_out=k_out_exp,
+            v_out=v_out_exp,
+        )
+
+    # Partially overlapping head stride (4 * D < 8 * D) on k_out/v_out must be rejected.
+    raw_backing = torch.empty((16 * 64,), dtype=torch.bfloat16)
+    k_out_overlap = torch.as_strided(
+        raw_backing, size=(1, 2, 8, 64), stride=(8 * 64, 4 * 64, 64, 1)
+    )
+    v_out_overlap = torch.as_strided(
+        torch.empty((16 * 64,), dtype=torch.bfloat16),
+        size=(1, 2, 8, 64),
+        stride=(8 * 64, 4 * 64, 64, 1),
+    )
+    with pytest.raises(ValueError, match="k_out/v_out stride"):
+        state.transform_exact(
+            k_in=k_in,
+            v_in=v_in,
+            signs=signs,
+            k_out=k_out_overlap,
+            v_out=v_out_overlap,
+        )
+
+    # Zero head stride on writable k_raw_out/v_raw_out must be rejected.
+    k_out_ok = torch.empty((1, 2, 8, 64), dtype=torch.bfloat16)
+    v_out_ok = torch.empty((1, 2, 8, 64), dtype=torch.bfloat16)
+    k_raw_exp = torch.empty((1, 1, 8, 64), dtype=torch.bfloat16).expand(1, 2, 8, 64)
+    v_raw_exp = torch.empty((1, 1, 8, 64), dtype=torch.bfloat16).expand(1, 2, 8, 64)
+    with pytest.raises(ValueError, match="k_raw_out/v_raw_out stride"):
+        state.transform_exact(
+            k_in=k_in,
+            v_in=v_in,
+            signs=signs,
+            k_out=k_out_ok,
+            v_out=v_out_ok,
+            k_raw_out=k_raw_exp,
+            v_raw_out=v_raw_exp,
+        )
+
+    # Interleaved disjoint K/V views on one backing buffer must NOT trigger false alias errors
+    # even above 4096 heads, and disjoint token-offset slices in one buffer must also be allowed.
+    interleaved = torch.empty((1, 2, 2, 8, 64), dtype=torch.bfloat16)
+    _check_no_alias("k_out", interleaved[:, :, 0], (("v_out", interleaved[:, :, 1]),))
+    big_interleaved = torch.empty((513, 8, 2, 1, 64), dtype=torch.bfloat16)
+    _check_no_alias(
+        "k_out", big_interleaved[:, :, 0], (("v_out", big_interleaved[:, :, 1]),)
+    )
+    buf_16 = torch.empty((1, 2, 16, 64), dtype=torch.bfloat16)
+    _check_no_alias("k_out", buf_16[:, :, 8:16, :], (("k_in", buf_16[:, :, :8, :]),))
+    # Different-period disjoint views on one backing buffer must also be allowed.
+    k_raw_diff_p = buf_16[:, 0, :, :].reshape(1, 2, 8, 64)
+    _check_no_alias(
+        "k_out", buf_16[:, :, 5:9, :], (("k_raw_out", k_raw_diff_p[:, :, 1:5, :]),)
+    )
+
+    # Writable output aliasing in transform_exact and compute_sb0_gauge must be rejected.
+    with pytest.raises(ValueError, match="must not alias"):
+        state.transform_exact(
+            k_in=k_in,
+            v_in=v_in,
+            signs=signs,
+            k_out=k_out_ok,
+            v_out=k_out_ok,
+        )
+    with pytest.raises(ValueError, match="must not alias"):
+        state.transform_exact(
+            k_in=k_in,
+            v_in=v_in,
+            signs=signs,
+            k_out=k_in,
+            v_out=v_out_ok,
+        )
+
+    # Decode bind() with k_new/v_new must reject overlapping exact-cache head strides.
+    pool = PagedIsoCastPool.allocate(2, 2, 64, device="cpu")
+    with pytest.raises(ValueError, match="non-overlapping when appending"):
+        state.bind(
+            plan=None,
+            q=torch.empty((1, 8, 1, 64), dtype=torch.bfloat16),
+            k_exact=k_out_exp,
+            v_exact=v_out_exp,
+            pool=pool,
+            page_table=torch.zeros((1, 2), dtype=torch.int32),
+            num_cells_per_req=torch.tensor([16], dtype=torch.int32),
+            t_ex_per_req=torch.tensor([8], dtype=torch.int32),
+            max_cells=16,
+            signs=signs,
+            output=torch.empty((1, 1, 8, 64), dtype=torch.bfloat16),
+            k_new=torch.empty((1, 2, 1, 64), dtype=torch.bfloat16),
+            v_new=torch.empty((1, 2, 1, 64), dtype=torch.bfloat16),
+        )
+    # Decode bind() with k_new/v_new must reject k_exact aliasing v_exact.
+    with pytest.raises(ValueError, match="k_exact must not alias v_exact"):
+        state.bind(
+            plan=None,
+            q=torch.empty((1, 8, 1, 64), dtype=torch.bfloat16),
+            k_exact=k_out_ok,
+            v_exact=k_out_ok,
+            pool=pool,
+            page_table=torch.zeros((1, 2), dtype=torch.int32),
+            num_cells_per_req=torch.tensor([16], dtype=torch.int32),
+            t_ex_per_req=torch.tensor([8], dtype=torch.int32),
+            max_cells=16,
+            signs=signs,
+            output=torch.empty((1, 1, 8, 64), dtype=torch.bfloat16),
+            k_new=torch.empty((1, 2, 1, 64), dtype=torch.bfloat16),
+            v_new=torch.empty((1, 2, 1, 64), dtype=torch.bfloat16),
+        )
+
+    k_sb0 = torch.zeros((1, 2, 16, 64), dtype=torch.bfloat16)
+    lam_d = torch.empty((1, 2, 64), dtype=torch.float32)
+    signs_q = torch.empty((1, 2, 64), dtype=torch.float32)
+    with pytest.raises(ValueError, match="must not alias"):
+        state.compute_sb0_gauge(
+            k_sb0=k_sb0,
+            signs=signs,
+            lam_d_out=lam_d,
+            signs_q_out=signs_q,
+            signs_k_out=signs_q,
+        )
+
+    # Token count exceeding CUDA grid.y=65535 (t_ex > 262140) must be rejected before launch.
+    k_huge = torch.empty((1, 2, 1, 64), dtype=torch.bfloat16).expand(1, 2, 262141, 64)
+    v_huge = torch.empty((1, 2, 1, 64), dtype=torch.bfloat16).expand(1, 2, 262141, 64)
+    with pytest.raises(ValueError, match="CUDA grid limit"):
+        state.transform_exact(
+            k_in=k_huge,
+            v_in=v_huge,
+            signs=signs,
+            k_out=k_out_ok,
+            v_out=v_out_ok,
+        )
 
 
 def test_isocast_reference_fwht_isometry_and_exact_gqa():

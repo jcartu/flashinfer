@@ -306,7 +306,8 @@ def _run_out_fake(
             out_heads = _concrete_int(out.shape[1])
             out_vdim = _concrete_int(out.shape[2])
             if (
-                (q_lead is not None and out_lead is not None and out_lead != q_lead)
+                (out_lead is not None and not (1 <= out_lead <= q_cap[0]))
+                or (q_lead is not None and out_lead is not None and out_lead != q_lead)
                 or (out_heads is not None and out_heads != q_cap[1])
                 or (out_vdim is not None and out_vdim != v_cap[2])
             ):
@@ -326,10 +327,16 @@ def _run_out_fake(
                 )
                 if (
                     (lse_heads is not None and lse_heads != q_cap[1])
+                    or (lse_rows is not None and not (1 <= lse_rows <= q_cap[0]))
                     or (
                         q_lead is not None
                         and lse_rows is not None
                         and lse_rows != q_lead
+                    )
+                    or (
+                        out_lead is not None
+                        and lse_rows is not None
+                        and lse_rows != out_lead
                     )
                     or lse_stride_mismatch
                 ):
@@ -385,6 +392,7 @@ def _run_out_fake(
             raise ValueError(
                 f"out head_dim {out_vdim} does not match v head_dim {v_head_dim}"
             )
+        lse_heads: int | None = None
         if lse is not None:
             if lse.ndim != 2 or lse.dtype != torch.float32:
                 raise ValueError("attention lse must be a rank-2 float32 tensor")
@@ -400,12 +408,76 @@ def _run_out_fake(
                 raise ValueError(
                     f"attention lse heads {lse_heads} does not match q heads {q_heads}"
                 )
+            if (
+                out_heads is not None
+                and lse_heads is not None
+                and lse_heads != out_heads
+            ):
+                raise ValueError(
+                    f"attention lse heads {lse_heads} does not match out heads {out_heads}"
+                )
             if q_lead is not None and lse_rows is not None and lse_rows < q_lead:
                 raise ValueError(
                     f"attention lse columns {lse_rows} must be >= q leading dimension {q_lead}"
                 )
-        expected_q_heads = q_heads
+            if out_lead is not None and lse_rows is not None and lse_rows != out_lead:
+                raise ValueError(
+                    f"attention lse columns {lse_rows} must match out leading dimension {out_lead}"
+                )
+            lse_s0 = _concrete_int(lse.stride(0))
+            lse_s1 = _concrete_int(lse.stride(1))
+            effective_lse_rows = (
+                lse_rows
+                if lse_rows is not None
+                else (out_lead if out_lead is not None else q_lead)
+            )
+            sink_head_hint = (
+                _concrete_int(sink.shape[0])
+                if sink is not None and sink.ndim == 1
+                else None
+            )
+            if (
+                sink_head_hint is None
+                and sink_storage is not None
+                and sink_storage.ndim == 1
+            ):
+                sink_head_hint = _concrete_int(sink_storage.shape[0])
+            effective_lse_heads = (
+                lse_heads
+                if lse_heads is not None
+                else (
+                    q_heads
+                    if q_heads is not None
+                    else (out_heads if out_heads is not None else sink_head_hint)
+                )
+            )
+            lse_multi_head = (
+                effective_lse_heads is not None and effective_lse_heads > 1
+            ) or (kv_heads is not None and kv_heads > 1)
+            min_lse_s0 = effective_lse_rows if effective_lse_rows is not None else 1
+            if (
+                lse_s1 is not None
+                and (effective_lse_rows is None or effective_lse_rows > 1)
+                and lse_s1 != 1
+            ) or (lse_s0 is not None and lse_multi_head and lse_s0 < min_lse_s0):
+                raise ValueError(
+                    f"attention lse strides {tuple(lse.stride())} must be non-overlapping row-major"
+                )
+        expected_q_heads = (
+            q_heads
+            if q_heads is not None
+            else (out_heads if out_heads is not None else lse_heads)
+        )
+        if (
+            expected_q_heads is not None
+            and kv_heads is not None
+            and expected_q_heads % kv_heads != 0
+        ):
+            raise ValueError(
+                f"q heads {expected_q_heads} must be divisible by kv heads {kv_heads}"
+            )
         softmax_head_dim = q_head_dim if q_head_dim is not None else 64
+        symbolic_kv_heads = kv_heads
 
     if scratch.dtype != torch.uint8 or not scratch.is_contiguous():
         raise ValueError("scratch must be a contiguous uint8 tensor")
@@ -495,6 +567,24 @@ def _run_out_fake(
                 raise ValueError(
                     f"sink_storage must be a contiguous rank-1 float32 tensor [{q.shape[1]}]"
                 )
+        inferred_sink_heads = (
+            sink_len
+            if sink_len is not None
+            else (
+                _concrete_int(sink_storage.shape[0])
+                if sink_storage is not None and sink_storage.ndim == 1
+                else None
+            )
+        )
+        if (
+            expected_q_heads is None
+            and inferred_sink_heads is not None
+            and symbolic_kv_heads is not None
+            and inferred_sink_heads % symbolic_kv_heads != 0
+        ):
+            raise ValueError(
+                f"q heads {inferred_sink_heads} must be divisible by kv heads {symbolic_kv_heads}"
+            )
 
     if inv is not None:
         block_sparse = bool(inv.get("block_sparse", False))

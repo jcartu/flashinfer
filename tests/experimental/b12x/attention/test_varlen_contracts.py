@@ -713,6 +713,233 @@ def test_run_out_fake_enforces_contracts_and_supports_symint(monkeypatch):
                 0.1,
                 sym_handle,
             )
+        with pytest.raises(ValueError, match="must match out leading dimension"):
+            varlen_api._run_out_fake(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                out,
+                torch.empty((4, 32), dtype=torch.float32, device="cuda:0"),
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        sym_q_heads = shape_env.create_unbacked_symint()
+        q_sym_h = torch.empty(
+            (32, sym_q_heads, 128), dtype=torch.bfloat16, device="cuda:0"
+        )
+        with pytest.raises(ValueError, match="does not match out heads"):
+            varlen_api._run_out_fake(
+                q_sym_h,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                out,
+                torch.empty((8, 64), dtype=torch.float32, device="cuda:0"),
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        with pytest.raises(ValueError, match="divisible"):
+            varlen_api._run_out_fake(
+                q_sym_h,
+                torch.empty((32, 3, 128), dtype=torch.bfloat16, device="cuda:0"),
+                torch.empty((32, 3, 128), dtype=torch.bfloat16, device="cuda:0"),
+                cu_q,
+                cu_k,
+                out,
+                lse,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        # Concrete sink length infers head count for GQA divisibility when q/out heads are symbolic and lse is None.
+        out_sym_h = torch.empty(
+            (64, sym_q_heads, 128), dtype=torch.bfloat16, device="cuda:0"
+        )
+        with pytest.raises(ValueError, match="divisible"):
+            varlen_api._run_out_fake(
+                q_sym_h,
+                torch.empty((32, 3, 128), dtype=torch.bfloat16, device="cuda:0"),
+                torch.empty((32, 3, 128), dtype=torch.bfloat16, device="cuda:0"),
+                cu_q,
+                cu_k,
+                out_sym_h,
+                None,
+                scratch,
+                torch.empty((4,), dtype=torch.float32, device="cuda:0"),
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        # Concrete eager_bf16 plan with symbolic q rows must still enforce out_lead == lse_rows
+        # and out_lead <= q_cap[0].
+        eager_plan = _make_stub_plan(math_mode="eager_bf16")
+        sym_q_rows = shape_env.create_unbacked_symint()
+        q_sym_r = torch.empty(
+            (sym_q_rows, 4, 128), dtype=torch.bfloat16, device="cuda:0"
+        )
+        lse_eager_bad = torch.empty(
+            (4, 64), dtype=torch.float32, device="cuda:0"
+        ).narrow(1, 0, 16)
+        with pytest.raises(ValueError, match="eager_bf16 query geometry"):
+            varlen_api._run_out_fake(
+                q_sym_r,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                torch.empty((32, 4, 128), dtype=torch.bfloat16, device="cuda:0"),
+                lse_eager_bad,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                eager_plan.handle,
+            )
+        with pytest.raises(ValueError, match="eager_bf16 query geometry"):
+            varlen_api._run_out_fake(
+                q_sym_r,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                torch.empty((65, 4, 128), dtype=torch.bfloat16, device="cuda:0"),
+                None,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                eager_plan.handle,
+            )
+        # Symbolic-handle FakeTensor validation rejects expanded overlapping LSE strides
+        # (including when LSE columns are symbolic while out rows are concrete) and still
+        # accepts valid singleton-head contiguous LSE layouts with stride (1, 1).
+        lse_expanded = torch.empty(
+            (1, 64), dtype=torch.float32, device="cuda:0"
+        ).expand(4, 64)
+        with pytest.raises(ValueError, match="non-overlapping row-major"):
+            varlen_api._run_out_fake(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                out,
+                lse_expanded,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        sym_lse_cols = shape_env.create_unbacked_symint()
+        lse_sym_expanded = torch.empty(
+            (1, sym_lse_cols), dtype=torch.float32, device="cuda:0"
+        ).expand(4, sym_lse_cols)
+        with pytest.raises(ValueError, match="non-overlapping row-major"):
+            varlen_api._run_out_fake(
+                q,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                out,
+                lse_sym_expanded,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        # Even when q/out/lse head counts are all symbolic, kv_heads > 1 implies multi-head LSE.
+        lse_sym_h_expanded = torch.empty(
+            (1, 64), dtype=torch.float32, device="cuda:0"
+        ).expand(sym_q_heads, 64)
+        with pytest.raises(ValueError, match="non-overlapping row-major"):
+            varlen_api._run_out_fake(
+                q_sym_h,
+                k,
+                v,
+                cu_q,
+                cu_k,
+                out_sym_h,
+                lse_sym_h_expanded,
+                scratch,
+                None,
+                None,
+                None,
+                None,
+                32,
+                32,
+                0.1,
+                sym_handle,
+            )
+        q_h1 = torch.empty((32, 1, 128), dtype=torch.bfloat16, device="cuda:0")
+        k_h1 = torch.empty((32, 1, 128), dtype=torch.bfloat16, device="cuda:0")
+        v_h1 = torch.empty((32, 1, 128), dtype=torch.bfloat16, device="cuda:0")
+        out_h1 = torch.empty((64, 1, 128), dtype=torch.bfloat16, device="cuda:0")
+        lse_h1_t = torch.empty((64, 1), dtype=torch.float32, device="cuda:0").T
+        assert lse_h1_t.shape == (1, 64) and lse_h1_t.stride() == (1, 1)
+        varlen_api._run_out_fake(
+            q_h1,
+            k_h1,
+            v_h1,
+            cu_q,
+            cu_k,
+            out_h1,
+            lse_h1_t,
+            scratch,
+            None,
+            None,
+            None,
+            None,
+            32,
+            32,
+            0.1,
+            sym_handle,
+        )
         with pytest.raises(ValueError, match="sink_storage"):
             varlen_api._run_out_fake(
                 q,
@@ -816,7 +1043,7 @@ def test_run_out_fake_enforces_contracts_and_supports_symint(monkeypatch):
                 cu_q,
                 cu_k,
                 q,
-                lse,
+                lse.narrow(1, 0, 32),
                 scratch,
                 None,
                 None,

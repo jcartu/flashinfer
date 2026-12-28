@@ -32,8 +32,11 @@ from ._tuning import (
     TUNING,
     IsoCastConfig,
     IsoCastQuery,
+    _MAX_CUDA_GRID_Y,
+    _MAX_EXACT_TOKENS,
     _MAX_K_LOC,
     _MAX_M1_SPLITS,
+    _MAX_UNPAGED_PAGES,
     _device_sm_count,
     bytes_per_page,
     max_split_caps,
@@ -750,23 +753,118 @@ def _storage_span(tensor: torch.Tensor) -> tuple[int, int] | None:
     return (start, end)
 
 
+def _periodic_4d_params(tensor: torch.Tensor) -> tuple[int, int, int, int] | None:
+    """Return ``(base, count, period, width)`` in bytes for regular non-overlapping 4D views."""
+    if tensor.ndim != 4 or tensor.numel() == 0:
+        return None
+    if tensor.stride(3) != 1 or tensor.stride(2) != tensor.shape[3]:
+        return None
+    s1 = int(tensor.stride(1))
+    s0 = int(tensor.stride(0))
+    if s1 < int(tensor.shape[2]) * int(tensor.shape[3]):
+        return None
+    if tensor.shape[0] > 1 and s0 != int(tensor.shape[1]) * s1:
+        return None
+    es = tensor.element_size()
+    base = int(tensor.data_ptr())
+    count = int(tensor.shape[0]) * int(tensor.shape[1])
+    period = s1 * es
+    width = int(tensor.shape[2]) * int(tensor.shape[3]) * es
+    return (base, count, period, width)
+
+
+def _periodic_same_period_overlap(
+    a: tuple[int, int, int, int], b: tuple[int, int, int, int]
+) -> bool:
+    """Exact O(1) overlap test for two equal-period non-overlapping 1D block sequences."""
+    a0, na, p, wa = a
+    b0, nb, pb, wb = b
+    if p != pb or p <= 0:
+        raise ValueError(f"expected equal positive periods, got {p} and {pb}")
+    if b0 + (nb - 1) * p + wb <= a0 or a0 + (na - 1) * p + wa <= b0:
+        return False
+    q, r = divmod(b0 - a0, p)
+    if r < wa and max(0, -q) < min(nb, na - q):
+        return True
+    if r > 0 and (p - r) < wb and max(0, -(q + 1)) < min(nb, na - q - 1):
+        return True
+    return False
+
+
+def _periodic_general_overlap(
+    a: tuple[int, int, int, int], b: tuple[int, int, int, int]
+) -> bool:
+    """Exact two-pointer overlap test for two non-overlapping periodic 1D block sequences."""
+    a0, na, pa, wa = a
+    b0, nb, pb, wb = b
+    if b0 + (nb - 1) * pb + wb <= a0 or a0 + (na - 1) * pa + wa <= b0:
+        return False
+    i = (b0 - a0 - wa) // pa + 1 if b0 >= a0 + wa else 0
+    j = (a0 - b0 - wb) // pb + 1 if a0 >= b0 + wb else 0
+    while i < na and j < nb:
+        a_lo = a0 + i * pa
+        a_hi = a_lo + wa
+        b_lo = b0 + j * pb
+        b_hi = b_lo + wb
+        if a_lo < b_hi and b_lo < a_hi:
+            return True
+        if a_hi <= b_lo:
+            i += (b_lo - a_hi) // pa + 1
+        else:
+            j += (a_lo - b_hi) // pb + 1
+    return False
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.numel() == 0 or b.numel() == 0:
+        return False
+    a_span = _storage_span(a)
+    b_span = _storage_span(b)
+    if a_span is None or b_span is None:
+        return False
+    if a_span[0] >= b_span[1] or b_span[0] >= a_span[1]:
+        return False
+    pa = _periodic_4d_params(a)
+    pb = _periodic_4d_params(b)
+    if pa is not None and pb is not None:
+        if pa[2] == pb[2]:
+            return _periodic_same_period_overlap(pa, pb)
+        return _periodic_general_overlap(pa, pb)
+    if pa is not None and b.is_contiguous():
+        b_len = b_span[1] - b_span[0]
+        if b_len <= pa[2]:
+            return _periodic_same_period_overlap(pa, (b_span[0], 1, pa[2], b_len))
+        return True
+    if pb is not None and a.is_contiguous():
+        a_len = a_span[1] - a_span[0]
+        if a_len <= pb[2]:
+            return _periodic_same_period_overlap((a_span[0], 1, pb[2], a_len), pb)
+        return True
+    return True
+
+
 def _check_no_alias(
     out_name: str,
     out_tensor: torch.Tensor,
     operands: tuple[tuple[str, torch.Tensor | None], ...],
 ) -> None:
-    out_span = _storage_span(out_tensor)
-    if out_span is None:
+    if out_tensor.numel() == 0:
         return
-    o_lo, o_hi = out_span
     for op_name, op_tensor in operands:
         if op_tensor is None or op_tensor.device != out_tensor.device:
             continue
-        op_span = _storage_span(op_tensor)
-        if op_span is None:
-            continue
-        if o_lo < op_span[1] and op_span[0] < o_hi:
+        if _tensors_overlap(out_tensor, op_tensor):
             raise ValueError(f"{out_name} must not alias {op_name}")
+
+
+def _check_writable_no_alias(
+    writables: tuple[tuple[str, torch.Tensor | None], ...],
+    inputs: tuple[tuple[str, torch.Tensor | None], ...],
+) -> None:
+    for idx, (out_name, out_tensor) in enumerate(writables):
+        if out_tensor is None or out_tensor.numel() == 0:
+            continue
+        _check_no_alias(out_name, out_tensor, (*writables[idx + 1 :], *inputs))
 
 
 def _check_device_dtype(
@@ -924,6 +1022,7 @@ class PreparedIsoCast:
         if (
             k_exact.stride(2) != query.head_dim
             or k_exact.stride(3) != 1
+            or k_exact.stride(1) < 0
             or k_exact.stride(1) % query.head_dim != 0
             or v_exact.stride(1) != k_exact.stride(1)
             or v_exact.stride(2) != query.head_dim
@@ -1010,6 +1109,13 @@ class PreparedIsoCast:
                 or v_new.shape != k_new.shape
             ):
                 raise ValueError("k_new/v_new shape mismatch")
+            if (
+                k_exact.shape[0] * query.num_kv_heads > 1
+                and k_exact.stride(1) < k_exact.shape[2] * query.head_dim
+            ):
+                raise ValueError(
+                    "k_exact/v_exact head stride must be non-overlapping when appending k_new/v_new"
+                )
 
         n_slots = int(k_exact.shape[0]) if k_ex_slot_ids is not None else batch
         if signs_q is not None:
@@ -1030,10 +1136,8 @@ class PreparedIsoCast:
                 raise ValueError("omega_rms shape mismatch")
 
         ws = _unpack_scratch(scratch, self.scratch_specs())
-        alias_inputs: tuple[tuple[str, torch.Tensor | None], ...] = (
+        read_only_inputs: tuple[tuple[str, torch.Tensor | None], ...] = (
             ("q", q),
-            ("k_exact", k_exact),
-            ("v_exact", v_exact),
             ("pool.plane_p1", pool.plane_p1),
             ("pool.cell_stats", pool.cell_stats),
             ("pool.plane_mo", pool.plane_mo),
@@ -1052,11 +1156,20 @@ class PreparedIsoCast:
             ("k_ex_slot_ids", k_ex_slot_ids),
             *tuple((f"scratch[{k}]", v) for k, v in ws.items()),
         )
-        _check_no_alias("output", output, alias_inputs)
-        if output_lse is not None:
-            _check_no_alias(
-                "output_lse", output_lse, (("output", output), *alias_inputs)
+        writables: tuple[tuple[str, torch.Tensor | None], ...] = (
+            ("output", output),
+            ("output_lse", output_lse),
+        )
+        if k_new is not None:
+            writables = (*writables, ("k_exact", k_exact), ("v_exact", v_exact))
+            alias_inputs = read_only_inputs
+        else:
+            alias_inputs = (
+                ("k_exact", k_exact),
+                ("v_exact", v_exact),
+                *read_only_inputs,
             )
+        _check_writable_no_alias(writables, alias_inputs)
         scale = (
             (query.head_dim**-0.5) if softmax_scale is None else float(softmax_scale)
         )
@@ -1177,6 +1290,10 @@ class PreparedIsoCast:
             k_loc=k_loc,
             page_tiled=cfg.page_tiled,
         )
+        if m2 > _MAX_CUDA_GRID_Y:
+            raise ValueError(
+                f"Pass-2 grid.y={m2} exceeds CUDA grid limit {_MAX_CUDA_GRID_Y}"
+            )
         eps, kappa_t2, alpha_mo, eps_mo_mult = mode_routing_params(query.mode)
 
         k_ex_t = binding.k_exact if binding.k_exact.numel() > 0 else self.dummy_buf
@@ -1371,9 +1488,11 @@ class PreparedIsoCast:
             raise ValueError("k_sb0 shape mismatch")
         if (
             k_sb0.stride(3) != 1
+            or k_sb0.stride(2) < 0
             or k_sb0.stride(2) % d != 0
+            or k_sb0.stride(1) < 0
             or k_sb0.stride(1) % d != 0
-            or (b > 1 and k_sb0.stride(0) % d != 0)
+            or (b > 1 and (k_sb0.stride(0) < 0 or k_sb0.stride(0) % d != 0))
         ):
             raise ValueError("k_sb0 stride layout violates IsoCast v3 ABI")
         _check_device_dtype("signs", signs, device=dev, dtype=torch.float32, align=8)
@@ -1414,9 +1533,11 @@ class PreparedIsoCast:
                 raise ValueError("q_sb0 shape mismatch")
             if (
                 q_sb0.stride(3) != 1
+                or q_sb0.stride(2) < 0
                 or q_sb0.stride(2) % d != 0
+                or q_sb0.stride(1) < 0
                 or q_sb0.stride(1) % d != 0
-                or (b > 1 and q_sb0.stride(0) % d != 0)
+                or (b > 1 and (q_sb0.stride(0) < 0 or q_sb0.stride(0) % d != 0))
             ):
                 raise ValueError("q_sb0 stride layout violates IsoCast v3 ABI")
             g = int(q_sb0.shape[1] // h_kv)
@@ -1424,6 +1545,15 @@ class PreparedIsoCast:
             q_h_str = int(q_sb0.stride(1) // d)
             q_t_str = int(q_sb0.stride(2) // d)
             has_q = 1
+
+        _check_writable_no_alias(
+            (
+                ("lam_d_out", lam_d_out),
+                ("signs_q_out", signs_q_out),
+                ("signs_k_out", signs_k_out),
+            ),
+            (("k_sb0", k_sb0), ("q_sb0", q_sb0), ("signs", signs)),
+        )
 
         with torch.cuda.device(dev):
             from b12x._lib.utils.device import current_cuda_stream
@@ -1511,11 +1641,17 @@ class PreparedIsoCast:
         for nm, tin in (("k_in", k_in), ("v_in", v_in)):
             if (
                 tin.stride(3) != 1
+                or tin.stride(2) < 0
                 or tin.stride(2) % d != 0
+                or tin.stride(1) < 0
                 or tin.stride(1) % d != 0
-                or (b > 1 and tin.stride(0) % d != 0)
+                or (b > 1 and (tin.stride(0) < 0 or tin.stride(0) % d != 0))
             ):
                 raise ValueError(f"{nm} stride layout violates IsoCast v3 ABI")
+        if t_ex > _MAX_EXACT_TOKENS:
+            raise ValueError(
+                f"k_in/v_in token count {t_ex} exceeds CUDA grid limit {_MAX_EXACT_TOKENS}"
+            )
         if t_ex == 0:
             return
         _check_device_dtype("signs", signs, device=dev, dtype=torch.float32, align=8)
@@ -1543,7 +1679,9 @@ class PreparedIsoCast:
             or v_out.stride(3) != 1
             or k_out.stride(2) != d
             or v_out.stride(2) != d
+            or k_out.stride(1) < 0
             or k_out.stride(1) % d != 0
+            or (b * h_kv > 1 and k_out.stride(1) < k_out.shape[2] * d)
             or v_out.stride(1) != k_out.stride(1)
             or (
                 b > 1
@@ -1605,7 +1743,9 @@ class PreparedIsoCast:
                 or v_raw_out.stride(3) != 1
                 or k_raw_out.stride(2) != d
                 or v_raw_out.stride(2) != d
+                or k_raw_out.stride(1) < 0
                 or k_raw_out.stride(1) % d != 0
+                or (b * h_kv > 1 and k_raw_out.stride(1) < k_raw_out.shape[2] * d)
                 or v_raw_out.stride(1) != k_raw_out.stride(1)
                 or (
                     b > 1
@@ -1620,6 +1760,29 @@ class PreparedIsoCast:
                 )
             raw_tok_stride = int(k_raw_out.stride(1) // d)
             has_raw = 1
+
+        k_out_written = k_out[:b, :, out_off : out_off + t_ex, :]
+        v_out_written = v_out[:b, :, out_off : out_off + t_ex, :]
+        k_raw_written = (
+            None if k_raw_out is None else k_raw_out[:b, :, raw_off : raw_off + t_ex, :]
+        )
+        v_raw_written = (
+            None if v_raw_out is None else v_raw_out[:b, :, raw_off : raw_off + t_ex, :]
+        )
+        _check_writable_no_alias(
+            (
+                ("k_out", k_out_written),
+                ("v_out", v_out_written),
+                ("k_raw_out", k_raw_written),
+                ("v_raw_out", v_raw_written),
+            ),
+            (
+                ("k_in", k_in),
+                ("v_in", v_in),
+                ("signs", signs),
+                ("signs_k", signs_k),
+            ),
+        )
 
         with torch.cuda.device(dev):
             from b12x._lib.utils.device import current_cuda_stream
@@ -1727,9 +1890,11 @@ class PreparedIsoCast:
         for nm, tin in (("k_far_raw", k_far_raw), ("v_far_raw", v_far_raw)):
             if (
                 tin.stride(3) != 1
+                or tin.stride(2) < 0
                 or tin.stride(2) % d != 0
+                or tin.stride(1) < 0
                 or tin.stride(1) % d != 0
-                or (b > 1 and tin.stride(0) % d != 0)
+                or (b > 1 and (tin.stride(0) < 0 or tin.stride(0) % d != 0))
             ):
                 raise ValueError(f"{nm} stride layout violates IsoCast v3 ABI")
         num_sb = far_span // PAGE_TOKENS
@@ -1937,8 +2102,10 @@ def make_plan(caps, *, invocation=None, override=None) -> Plan:
         ).to_dict()
 
     def _pack_compile_cfg(config: IsoCastConfig) -> dict[str, object]:
-        # Only bisect_cap_1cta_sm affects pack cubins.
+        # Only bisect_cap_1cta_sm affects pack cubins; keep page_tiled valid
+        # for compile_isocast_pack's validate_config check at >16383 pages.
         return IsoCastConfig(
+            page_tiled=query.max_pages_per_req > _MAX_UNPAGED_PAGES,
             bisect_cap_1cta_sm=config.bisect_cap_1cta_sm,
         ).to_dict()
 

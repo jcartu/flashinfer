@@ -47,6 +47,9 @@ _M_FAR_SCALE: dict[str, tuple[int, int]] = {
 
 _MAX_M1_SPLITS = 384
 _MAX_K_LOC = 64
+_MAX_CUDA_GRID_Y = 65535
+_MAX_UNPAGED_PAGES = _MAX_CUDA_GRID_Y // 4
+_MAX_EXACT_TOKENS = _MAX_CUDA_GRID_Y * 4
 
 
 def mode_routing_params(mode: str) -> tuple[float, float, float, float]:
@@ -195,16 +198,17 @@ def validate_query(query: IsoCastQuery) -> None:
         )
     if query.max_batch <= 0:
         raise ValueError(f"max_batch must be positive, got {query.max_batch}")
-    if query.max_pages_per_req <= 0:
+    if query.mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {query.mode!r}")
+    max_pages = _MAX_UNPAGED_PAGES if query.mode == "ceiling" else _MAX_CUDA_GRID_Y
+    if query.max_pages_per_req <= 0 or query.max_pages_per_req > max_pages:
         raise ValueError(
-            f"max_pages_per_req must be positive, got {query.max_pages_per_req}"
+            f"max_pages_per_req must be in [1, {max_pages}] for mode={query.mode!r}, got {query.max_pages_per_req}"
         )
     if query.max_exact_tokens < 0:
         raise ValueError(
             f"max_exact_tokens must be nonnegative, got {query.max_exact_tokens}"
         )
-    if query.mode not in MODES:
-        raise ValueError(f"mode must be one of {MODES}, got {query.mode!r}")
     if not isinstance(query.paged, bool):
         raise TypeError("paged must be bool")
     if not query.paged:
@@ -367,7 +371,9 @@ def default_config(query: IsoCastQuery, device=None) -> IsoCastConfig:
     p2_wave = (sms * 6) if query.head_dim == 256 else (sms * 8)
     min_p2_waves = 12 if query.group_size > 4 else 5
     page_tiled = (eps > 0.0) and (
-        query.max_bh * ((query.max_cells_per_req + 15) // 16) >= min_p2_waves * p2_wave
+        query.max_pages_per_req > _MAX_UNPAGED_PAGES
+        or query.max_bh * ((query.max_cells_per_req + 15) // 16)
+        >= min_p2_waves * p2_wave
     )
     reduce_block_size = 32 if m1 <= 32 else 256
     bisect_cap = (
@@ -406,6 +412,11 @@ def validate_config(
     eps, _, _, _ = mode_routing_params(query.mode)
     if eps == 0.0 and config.page_tiled:
         raise ValueError("page_tiled=True is invalid in ceiling mode (eps == 0.0)")
+    if not config.page_tiled and query.max_pages_per_req > _MAX_UNPAGED_PAGES:
+        raise ValueError(
+            f"page_tiled=False supports at most {_MAX_UNPAGED_PAGES} pages per request "
+            f"(Pass-2 grid.y <= {_MAX_CUDA_GRID_Y}), got {query.max_pages_per_req}"
+        )
     if config.reduce_block_size not in REDUCE_BLOCK_SIZES:
         raise ValueError(
             f"reduce_block_size must be one of {REDUCE_BLOCK_SIZES}, got {config.reduce_block_size}"
@@ -437,6 +448,7 @@ def _parameters(query: IsoCastQuery, device):
         predicates=(
             lambda p: query.max_exact_tokens > 0 or not p["decouple_exact"],
             lambda p: eps > 0.0 or not p["page_tiled"],
+            lambda p: p["page_tiled"] or query.max_pages_per_req <= _MAX_UNPAGED_PAGES,
             lambda p: query.include_pack or not p["bisect_cap_1cta_sm"],
         ),
         efficiency_predicates=(
