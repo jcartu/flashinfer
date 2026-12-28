@@ -233,7 +233,9 @@ def test_cute_dsl_sm12x_fc2_finalize_fp8_ignores_nan_poisoned_tail(
     # Pad a_sf width to cover the allocated tail (zeroed scales like production sf1.zero_()).
     num_experts = len(counts)
     sf_cols = compute_padded_offset(total_rows, num_experts) + tile_m
-    a_sf_padded = torch.zeros((a_sf.shape[0], sf_cols), dtype=torch.float32, device="cuda")
+    a_sf_padded = torch.zeros(
+        (a_sf.shape[0], sf_cols), dtype=torch.float32, device="cuda"
+    )
     a_sf_padded[:, : a_sf.shape[1]].copy_(a_sf)
 
     out_clean = torch.zeros((num_tokens, hidden), dtype=torch.bfloat16, device="cuda")
@@ -289,7 +291,16 @@ def test_cute_dsl_sm12x_fc2_finalize_fp8_valid_nan_still_propagates():
     out = torch.zeros((routed_rows, 512), dtype=torch.bfloat16, device="cuda")
 
     cute_dsl_sm12x_fc2_finalize_fp8(
-        a_valid, a_sf, b, b_sf, offsets, tok, wts, routed_rows, out=out, tile=(64, 128, 128)
+        a_valid,
+        a_sf,
+        b,
+        b_sf,
+        offsets,
+        tok,
+        wts,
+        routed_rows,
+        out=out,
+        tile=(64, 128, 128),
     )
     torch.cuda.synchronize()
     assert bool(torch.isnan(out[0]).any().item())
@@ -341,9 +352,13 @@ def test_cute_dsl_sm12x_fp8_fc1_to_fc2_pipeline_ignores_nan_poisoned_q1_tail():
         .contiguous()
     )
 
-    route_idx = torch.randint(0, num_experts, (tokens, top_k), device=device, dtype=torch.int32)
+    route_idx = torch.randint(
+        0, num_experts, (tokens, top_k), device=device, dtype=torch.int32
+    )
     route_idx[-8:] = -1  # Unrouted tail rows left unwritten in q1 by FC1
-    route_w = torch.full((tokens, top_k), 1.0 / top_k, device=device, dtype=torch.float32)
+    route_w = torch.full(
+        (tokens, top_k), 1.0 / top_k, device=device, dtype=torch.float32
+    )
 
     shape13, shape2 = fp8_q0_route_workspace_shapes(tokens, hidden, top_k, num_experts)
     sf1_shape = tuple(int(d) for d in out_sf_shape(total_pairs, inter, num_experts))

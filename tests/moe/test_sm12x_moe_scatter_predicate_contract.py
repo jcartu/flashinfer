@@ -63,7 +63,9 @@ def _check_true_branch_dominance(
 
 def test_sm12x_moe_scatter_predicates_padded_rows() -> None:
     """Verify stage_scatter_meta and smem_to_gmem_scatter strictly guard padded rows on < m_valid."""
-    tree = ast.parse(_EPILOGUE_PATH.read_text(encoding="utf-8"), filename=str(_EPILOGUE_PATH))
+    tree = ast.parse(
+        _EPILOGUE_PATH.read_text(encoding="utf-8"), filename=str(_EPILOGUE_PATH)
+    )
 
     stage_fn = _find_func(tree, "stage_scatter_meta")
     stage_hits = _check_true_branch_dominance(

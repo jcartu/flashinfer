@@ -464,7 +464,9 @@ def test_fc2_finalize_mxfp8_mxfp4_ignores_nan_poisoned_tail(tile_m, case_name):
     # Extend packed uint8 scale tensor across the allocated tail.
     sf_i32 = a_sf.view(torch.int32)
     extra_cols = compute_padded_offset(total_rows, len(counts)) + tile_m
-    sf_padded = torch.zeros((sf_i32.shape[0], extra_cols), dtype=torch.int32, device="cuda")
+    sf_padded = torch.zeros(
+        (sf_i32.shape[0], extra_cols), dtype=torch.int32, device="cuda"
+    )
     sf_padded[:, : sf_i32.shape[1]].copy_(sf_i32)
     sf_u8 = sf_padded.view(torch.uint8)
 
